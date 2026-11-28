@@ -14,6 +14,7 @@ param(
     [string]$FailureFile = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'github-pr.ps1')
 
 # Each runs as its own BlackPearl.DesktopChecks process after the main desktop suite.
 $desktopSuites = @(
@@ -58,6 +59,8 @@ function Invoke-ShipScriptChecks {
     Invoke-Check 'Shipping script checks' $shell @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'ship-checks.ps1'))
 }
 
+# Run by hand, the checks wait for their turn like ship.ps1's (github-pr.ps1).
+$turn = Enter-ManualReleaseCheckTurn "BlackPearl release-checks.ps1 -Lane $Lane in $($PWD.Path)"
 try {
     switch ($Lane) {
         'desktop' { Invoke-MainDesktopSuite; Invoke-DesktopSuites }
@@ -91,3 +94,4 @@ catch {
     if ($FailureFile) { "$_" | Set-Content -LiteralPath $FailureFile }
     throw
 }
+finally { Exit-ReleaseCheckTurn $turn }

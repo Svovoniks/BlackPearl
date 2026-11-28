@@ -43,7 +43,7 @@ Write-Host "Head: $head (branch $($pull.head.ref))"
 Write-Host "Base: $base$(if ($base -cne (Invoke-Native git @('-C', $root, 'rev-parse', 'origin/master')).Trim()) { ' - behind origin/master; merging will require an update' })"
 Write-Host "CI: $($state.State) - $($state.Detail)"
 $local = Get-CheckState (Get-CheckRecordPath $root $head)
-Write-Host "Release checks on this computer: $($local.State)$(if ($local.State -eq 'failed') { " - $($local.Error) $(Format-CheckEvidence $local)" })"
+Write-Host "Release checks on this computer: $(Format-CheckProgress $local)$(if ($local.State -eq 'failed') { " - $($local.Error) $(Format-CheckEvidence $local)" })"
 Write-Host "Review worktree: $checkout"
 Write-Host "Diff: git -C '$checkout' diff $base $head"
 Write-Host ''
