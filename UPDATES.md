@@ -64,8 +64,18 @@ directory, so every worktree sees them. Pushing a newer commit of the same branc
 stops the checks of the older one. A commit whose checks already passed or are
 still running is not checked again.
 
+Release checks on one computer take turns, these and BlackPearl Mobile's alike: a run waits,
+shown as `queued behind <the run it waits for>`, until the run before it ends. Two runs
+at once each take about twice as long, and the desktop app's startup gate
+(`scripts/desktop-main-suite.ps1`) fails on every attempt while another run builds
+or tests beside it. The turn is an exclusive open of `blackpearl-release-checks.lock`
+(in `%LOCALAPPDATA%`, elsewhere the temp folder), so the system gives it up when its
+run ends, however it ends. A run that waits 3 hours for its turn fails, naming the run
+that holds it. Only runs of a `ship.ps1` that has this queue take turns: a branch from
+before it runs its checks at once, until it merges `master`.
+
 **Status** (`-Status`, optionally `-Pr N`). Shows the head's release checks
-(running, passed, failed with the error and log, or interrupted), the workflow,
+(queued, running, passed, failed with the error and log, or interrupted), the workflow,
 and the review verdict.
 
 **Review.** `scripts/review-pr.ps1 -Pr N` checks out the head in a fresh temp
