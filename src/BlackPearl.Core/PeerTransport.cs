@@ -147,6 +147,8 @@ public sealed class PeerTransport : IDisposable
     internal bool IsInterrupted => Volatile.Read(ref disposed) != 0 || Volatile.Read(ref controlClosed) != 0 || Volatile.Read(ref mediaInterrupted) != 0;
     private int disposed;
     public Func<string, IMediaSource?>? ResolveMedia { get; set; }
+    // How long a media read waits for its answer. Checks shorten it to see a slow read handled.
+    internal TimeSpan RangeTimeout { get; set; } = TimeSpan.FromSeconds(25);
     // How fast what this app reads from the other member arrives.
     public TransferMeter Received { get; } = new();
     public event Action<string, string>? Signal;
@@ -392,9 +394,10 @@ public sealed class PeerTransport : IDisposable
             }
             else controls!.Send(text);
         }
-        // The peer can close the channel between the open check and the send; callers handle that as a lost connection.
-        // The library's exception types are internal, so they are recognised by namespace.
-        catch (Exception ex) when (ex.GetType().Namespace == "DataChannelDotnet.Exceptions")
+        // The peer can close the channel between the open check and the send, and this transport can be disposed there
+        // from another thread, which makes the channel throw ObjectDisposedException. Callers handle either as a lost
+        // connection. The library's exception types are internal, so they are recognised by namespace.
+        catch (Exception ex) when (ex is ObjectDisposedException || ex.GetType().Namespace == "DataChannelDotnet.Exceptions")
         { throw new IOException("Room controls closed while sending. Rejoin the room.", ex); }
     }
     private void SendReply(RangeReply reply) => channel?.Send(Wire.Serialize(new WireMessage("bytes", Data: Wire.Serialize(reply))));
@@ -473,7 +476,7 @@ public sealed class PeerTransport : IDisposable
         {
             // Old hosts ignore this optional field and return their JSON reply.
             channel!.Send(Wire.Serialize(new WireMessage("read", Data: Wire.Serialize(new RangeRequest(id, media, offset, count, Binary: true)))));
-            var bytes = await range.Completion.Task.WaitAsync(TimeSpan.FromSeconds(25), ct);
+            var bytes = await range.Completion.Task.WaitAsync(RangeTimeout, ct);
             if (bytes.Length != count) throw new IOException("Incomplete peer range");
             return bytes;
         }
