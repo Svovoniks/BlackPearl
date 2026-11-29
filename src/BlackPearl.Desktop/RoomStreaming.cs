@@ -52,6 +52,7 @@ public partial class MainWindow
     private void OnRoleChanged(RoomClient client, bool mine)
     {
         ResetRoomPlaybackTracking();
+        CancelStreamSwitch();
         EndGuestFollowing();
         // Queues shared by, or with, the previous arrangement no longer apply.
         ClearHostQueues();
@@ -86,6 +87,7 @@ public partial class MainWindow
     private void InitializeRoomStreaming() => streamEndTimer.Tick += (_, _) => { streamEndTimer.Stop(); if (room is { } client && client.Snapshot?.Media is null && loadedMedia is null) _ = Guard(() => EmptyRoomPlayer(client)); };
     private void RoomVideoEnded()
     {
+        CancelStreamSwitch(); ReleaseHeldFrame();
         if (loadedMedia is null && !ready) return;
         ResetRoomPlaybackTracking();
         player?.SetPause(true);
