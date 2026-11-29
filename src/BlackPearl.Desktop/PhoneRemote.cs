@@ -29,12 +29,13 @@ public partial class MainWindow
 
     // Whether closing BlackPearl starts the phone host (PhoneHost.cs), worked out before closing stops the link. Not when
     // it closes to install an update, which needs every copy of the app gone, or when Windows is signing out.
-    // A sign-out the user cancels leaves the flag behind, so it counts for a minute.
+    // A sign-out the user cancels leaves the flag behind, so it counts for a minute. Any window of the library may start
+    // it, not only the one holding the library: with two closing together, the last to let go starts it (WindowClosing).
     private bool closingForUpdate;
     private long sessionEndingAt = long.MinValue / 2;
     private bool SessionEnding => Environment.TickCount64 - sessionEndingAt < 60000;
     private bool KeepsPhonesAfterClosing => PhoneRemoteEnabled && PhoneRemoteSettings.WhileClosed(library) && !closingForUpdate && !SessionEnding &&
-        OpenFileHandoff.Claimed && PhoneRemoteSettings.HostKey(library) is not null && PhoneRemoteSettings.HasPhones(library);
+        PhoneRemoteSettings.HostKey(library) is not null && PhoneRemoteSettings.HasPhones(library);
 
     // Keeps the sign-in entry in step with the settings, off the UI thread.
     private void SyncPhoneHostStartup() { var store = library; _ = Task.Run(() => PhoneHostStartup.Sync(store)); }

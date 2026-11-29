@@ -272,6 +272,13 @@ static class PhoneRemoteFixture
             && PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 6) == TimeSpan.FromMinutes(30)
             && PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 1000) == TimeSpan.FromMinutes(30),
             "a copy replaced again and again waits twice as long each time, up to half an hour");
+        // While two copies fight, each one's link stays up only as long as the other's wait. One that held the phone
+        // remote for longer than that, such as for days, starts counting again when a copy opened briefly replaces it.
+        check(PhoneRemoteHost.ReplacedInARow(0, TimeSpan.Zero, TimeSpan.FromMinutes(30)) == 1
+            && PhoneRemoteHost.ReplacedInARow(5, TimeSpan.FromMinutes(31), TimeSpan.FromMinutes(30)) == 6
+            && PhoneRemoteHost.ReplacedInARow(5, TimeSpan.FromMinutes(61), TimeSpan.FromMinutes(30)) == 1
+            && PhoneRemoteHost.ReplacedInARow(9, TimeSpan.FromDays(3), TimeSpan.FromMinutes(30)) == 1,
+            "a copy that held the phone remote for long waits a minute again when it is replaced");
         {
             var pairKey = PersistentRooms.NewKey();
             PhoneRemoteHost Copy(string name) => new(new PhoneRemoteOptions { Server = url, HostKey = pairKey, PcName = name, AppVersion = "0.0.0-test", Store = new MemoryStore(),

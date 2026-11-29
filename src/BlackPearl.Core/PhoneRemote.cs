@@ -165,7 +165,8 @@ public sealed class PhoneRemoteOptions
     // Whether paired phones may start videos and change queues on their own; sent in welcome.
     public bool CanStart { get; init; } = true;
     // How long a PC replaced by another copy of its library waits before taking the phone remote back. Each time it is
-    // replaced again before anything else ends its link, it waits twice as long, up to ReplacedWaitLimit.
+    // replaced again before anything else ends its link, it waits twice as long, up to ReplacedWaitLimit. A link that
+    // stayed up for longer than twice that limit starts the count again.
     public TimeSpan ReplacedWait { get; init; } = TimeSpan.FromMinutes(1);
     public TimeSpan ReplacedWaitLimit { get; init; } = TimeSpan.FromMinutes(30);
     // What this PC offers beyond the remote, sent in welcome: "library" (browse), "watch" (play on the phone). Every PC
@@ -508,6 +509,11 @@ public sealed class PhoneRemoteHost : IDisposable
     // PC's id from each other less and less often, rather than every minute for as long as both are open.
     public static TimeSpan ReplacedDelay(TimeSpan first, TimeSpan limit, int times) =>
         TimeSpan.FromTicks(Math.Min(limit.Ticks, first.Ticks * (1L << Math.Clamp(times - 1, 0, 20))));
+    // How many times in a row, counting this one, after a link that was up for [up]. Two copies replacing each other keep
+    // each one's link up only for the other's wait, at most the limit. One that stayed up longer than twice the limit
+    // wasn't in such a fight: a PC that held the phone remote for days and is then replaced by a copy opened for a few
+    // minutes waits one minute, not half an hour.
+    public static int ReplacedInARow(int before, TimeSpan up, TimeSpan limit) => (up > limit * 2 ? 0 : before) + 1;
 
     private async Task RunAsync(CancellationToken ct)
     {
@@ -516,6 +522,7 @@ public sealed class PhoneRemoteHost : IDisposable
         while (!ct.IsCancellationRequested)
         {
             bool refused = false, replaced = false;
+            var readyAt = (long?)null;
             try
             {
                 using var socket = new ClientWebSocket();
@@ -539,6 +546,7 @@ public sealed class PhoneRemoteHost : IDisposable
                                 var welcome = Wire.Read<RemoteWelcome>(message.Data ?? "{}");
                                 lock (gate) { iceServers = welcome.IceServers ?? []; forceRelay = welcome.ForceRelay; }
                                 delay = TimeSpan.FromSeconds(1);
+                                readyAt ??= Environment.TickCount64;
                                 ServerState("ready", "Ready", true);
                                 break;
                             // A sender named as a home-network connection would have the PC's answers go there instead.
@@ -557,7 +565,9 @@ public sealed class PhoneRemoteHost : IDisposable
                             // one library on this PC don't get here: only the one holding the library runs the remote.
                             case "closed":
                                 replaced = true;
-                                var wait = ReplacedDelay(options.ReplacedWait, options.ReplacedWaitLimit, ++replacedInARow);
+                                replacedInARow = ReplacedInARow(replacedInARow,
+                                    TimeSpan.FromMilliseconds(readyAt is { } at ? Environment.TickCount64 - at : 0), options.ReplacedWaitLimit);
+                                var wait = ReplacedDelay(options.ReplacedWait, options.ReplacedWaitLimit, replacedInARow);
                                 ServerState("replaced", "Another BlackPearl with this library is using the phone remote. This one tries again in " + Minutes(wait) + ".", false);
                                 break;
                         }

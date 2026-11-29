@@ -2684,7 +2684,8 @@ public partial class MainWindow : Window
         {
             // Playback position and the room session are saved; a video opened now can start its own window.
             OpenFileHandoff.Release();
-            // Not while another window of this library is open: it takes the phones over instead.
+            // Not while another window of this library is open: it takes the phones over instead, or starts the host
+            // itself as it closes. Two windows letting go at once may both start it; the host runs once per library.
             if (keepPhones && !PhoneHost.AppOpen) PhoneHost.Start();
             pictureInPictureWindow?.Close();
             Video.MediaPlayer = null;
