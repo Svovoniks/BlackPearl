@@ -50,6 +50,8 @@ public partial class MainWindow
     private string SavedServerAddress => ServerSettings.Saved(library);
     private string SavedDisplayName => library.Setting("name") ?? Environment.UserName;
     private bool SavedAutoArtwork => library.Setting("artwork") != "false";
+    // TMDB through the room server when this network blocks TMDB: on unless turned off (Core's TmdbRelay).
+    private bool SavedTmdbRelay => library.Setting("tmdb-relay") != "false";
 
     // Listing every culture takes tens of milliseconds, so it runs in the background while the window is built.
     private static readonly Task<(LocaleChoice[] Languages, LocaleChoice[] Countries)> localeChoices = Task.Run(() =>
@@ -77,7 +79,7 @@ public partial class MainWindow
         foreach (var box in new[] { DisplayNameBox, ServerBox, MetadataRefreshDays }) box.TextChanged += PreferencesChanged;
         PreferredAudioLanguages.TextChanged += PreferencesChanged;
         PreferredSubtitleLanguages.TextChanged += PreferencesChanged;
-        foreach (var box in new[] { AutoArtwork, ImportMissing, ImportUpcoming, SaveNfo, DisplaySpecials, GroupShows, NeverRefresh })
+        foreach (var box in new[] { AutoArtwork, TmdbRelayBox, ImportMissing, ImportUpcoming, SaveNfo, DisplaySpecials, GroupShows, NeverRefresh })
         { box.Checked += PreferencesChanged; box.Unchecked += PreferencesChanged; }
         MetadataLanguage.SelectionChanged += PreferencesChanged;
         MetadataCountry.SelectionChanged += PreferencesChanged;
@@ -92,6 +94,8 @@ public partial class MainWindow
             metadataLocaleRefresh.Stop();
             _ = Guard(async () => { await FetchArtwork(lifetime.Token, followUp: true); await RefreshLibrary(); });
         };
+        TmdbRelay.Changed += () => Dispatcher.BeginInvoke(new Action(ShowTmdbRelayState));
+        ConfigureTmdbRelay();
         preferencesReady = true;
         ShowPreferenceSection("Folders");
     }
@@ -101,7 +105,7 @@ public partial class MainWindow
         try
         {
             DisplayNameBox.Text = SavedDisplayName; ServerBox.Text = SavedServerAddress;
-            AutoArtwork.IsChecked = SavedAutoArtwork;
+            AutoArtwork.IsChecked = SavedAutoArtwork; TmdbRelayBox.IsChecked = SavedTmdbRelay;
             MetadataToken.Password = savedMetadataToken;
             LoadTrackPreferences();
             LoadVoicePreferenceControls();
@@ -136,7 +140,7 @@ public partial class MainWindow
     {
         audio = PreferredAudioLanguages.Text, subtitles = PreferredSubtitleLanguages.Text,
         subtitleRules = subtitleRuleDrafts.Select(rule => new { rule.AudioLanguage, rule.SubtitleLanguages }).ToArray(),
-        name = DisplayNameBox.Text, server = ServerBox.Text, artwork = AutoArtwork.IsChecked,
+        name = DisplayNameBox.Text, server = ServerBox.Text, artwork = AutoArtwork.IsChecked, tmdbRelay = TmdbRelayBox.IsChecked,
         providers = providerChoices.Select(p => new { p.Id, p.Enabled }).ToArray(), language = MetadataLanguage.SelectedValue,
         country = MetadataCountry.SelectedValue, days = MetadataRefreshDays.Text, never = NeverRefresh.IsChecked,
         missing = ImportMissing.IsChecked, upcoming = ImportUpcoming.IsChecked, nfo = SaveNfo.IsChecked,
@@ -252,6 +256,9 @@ public partial class MainWindow
         // Phones reach this PC through the room server, so the phone remote moves with it.
         SyncPhoneRemote();
         library.Setting("artwork", AutoArtwork.IsChecked == true ? "true" : "false");
+        library.Setting("tmdb-relay", TmdbRelayBox.IsChecked == true ? "true" : "false");
+        // The relay is on the room server, so it moves with it too.
+        ConfigureTmdbRelay();
         // Missing and upcoming episodes follow their settings now rather than at the next scan.
         if (SavedAutoArtwork && (before.ImportMissing != (ImportMissing.IsChecked == true) || before.ImportUpcoming != (ImportUpcoming.IsChecked == true)))
             _ = Guard(async () => { await FetchArtwork(); await RefreshLibrary(); });
@@ -263,6 +270,20 @@ public partial class MainWindow
         preferencesAutoSave.Stop(); // Normalising the key's text above restarts the pause, with nothing left to apply.
         MetadataKeyStatus.Text = savedMetadataToken.Length > 0 ? "Personal key saved securely." : TmdbCredentials.DefaultStatus;
         return true;
+    }
+    private void ConfigureTmdbRelay() { TmdbRelay.Configure(SavedServerAddress, SavedTmdbRelay); ShowTmdbRelayState(); }
+    // Shown only once TMDB could not be reached directly: what BlackPearl does about it.
+    private void ShowTmdbRelayState()
+    {
+        var server = TmdbRelay.Server is { } address ? new Uri(address).Host : "the room server";
+        TmdbRelayStatus.Text = TmdbRelay.State switch
+        {
+            TmdbRelayState.Relayed => $"TMDB can't be reached on this network, so BlackPearl is reaching it through {server}.",
+            TmdbRelayState.Unreachable when SavedTmdbRelay => $"TMDB can't be reached right now, directly or through {server}.",
+            TmdbRelayState.Unreachable => "TMDB can't be reached on this network right now.",
+            _ => "",
+        };
+        TmdbRelayStatus.Visibility = TmdbRelayStatus.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
     private void JoinFromWelcome(object sender, RoutedEventArgs e)
     {

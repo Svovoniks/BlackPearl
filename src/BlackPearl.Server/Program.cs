@@ -85,9 +85,14 @@ builder.Services.AddRateLimiter(options =>
                 Interlocked.Exchange(ref rateLimited, 0), rejected.HttpContext.Request.Path.Value ?? "");
         return ValueTask.CompletedTask;
     };
+    // A library scan relayed to TMDB asks many times a second, so /tmdb has its own, larger allowance per address: a burst of
+    // 60, then 30 a second, with a short queue the app's pacing rarely reaches.
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-        RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-            _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+        ctx.Request.Path.StartsWithSegments("/tmdb")
+            ? RateLimitPartition.GetTokenBucketLimiter("tmdb " + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+                _ => new TokenBucketRateLimiterOptions { TokenLimit = 60, TokensPerPeriod = 30, ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 60, AutoReplenishment = true })
+            : RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
 });
 var app = builder.Build();
 // A task that failed with nobody awaiting it is a bug; say so in the service's log as well as in any error report.
@@ -199,9 +204,17 @@ string[] IceServers(string peer)
 }
 bool forceRelay = Config("FORCE_RELAY") == "true";
 var remoteLinks = new RemoteLinks(IceServers, forceRelay, remoteLog);
+// TMDB for apps on networks that block it (TmdbRelay.cs). On unless BLACKPEARL_TMDB_RELAY is false.
+var tmdbRelay = TmdbRelayService.Create(Config, app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("BlackPearl.TmdbRelay"));
+if (tmdbRelay is not null)
+{
+    app.Map("/tmdb/{**path}", (RequestDelegate)tmdbRelay.Serve);
+    _ = tmdbRelay.ReportHourly(app.Lifetime.ApplicationStopping);
+}
 // protocol is the newest the service speaks, which newer apps require; protocols lists every one it still serves.
 // remote is the phone remote protocol (PHONE-REMOTE.md) this service introduces phones and PCs with.
 app.MapGet("/health", () => Results.Ok(new { status = "ok", protocol = RoomProtocol.Version, protocols = roomProtocols, persistentRooms = true, remote = PhoneRemoteProtocol.Version,
+    tmdbRelay = tmdbRelay is not null,
     relayConfigured = cloudflare?.HasRelay == true || !string.IsNullOrEmpty(Config("TURN")),
     stunConfigured = cloudflare is not null || !string.IsNullOrEmpty(Config("STUN")) }));
 // Who is in each room right now, for people who hold its invitation. The app shows it before they enter.

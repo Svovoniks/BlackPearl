@@ -25,6 +25,8 @@ static partial class ServerLog
     public static partial void Starting(ILogger logger, string version, string protocols, int remote, int saved, int members, int banned);
     [LoggerMessage(EventId = 2, Level = LogLevel.Warning, Message = "Turned away {Count} requests over the per-address limit since the last such line (latest: {Path})")]
     public static partial void RateLimited(ILogger logger, long count, string path);
+    [LoggerMessage(EventId = 3, Level = LogLevel.Information, Message = "Relayed {Requests} TMDB requests for {Addresses} addresses in the last hour; {Failed} failed")]
+    public static partial void TmdbRelayed(ILogger logger, long requests, int addresses, long failed);
 
     // Rooms.
     [LoggerMessage(EventId = 10, Level = LogLevel.Information, Message = "[{Connection}] Created {Kind} room {Room} (protocol {Protocol})")]

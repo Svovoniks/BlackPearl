@@ -14,6 +14,15 @@ if (args.FirstOrDefault() == "--tmdb-access")
     Console.WriteLine($"{checks} TMDB access and retention checks passed."); return;
 }
 
+// TMDB through the room server: --tmdb-relay [server dll]. Without a server build, only the app's side is checked.
+if (args.FirstOrDefault() == "--tmdb-relay")
+{
+    var checks = 0;
+    await TmdbRelayFixture.Run(File.Exists(".tools/dotnet/dotnet.exe") ? Path.GetFullPath(".tools/dotnet/dotnet.exe") : Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+        args.ElementAtOrDefault(1) is { } dll ? Path.GetFullPath(dll) : null, Path.GetFullPath(Path.Combine("artifacts", "tmdb-relay-" + Guid.NewGuid().ToString("N"))), (condition, name) =>
+        { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); checks++; });
+    Console.WriteLine($"{checks} TMDB relay checks passed."); return;
+}
 if (args.FirstOrDefault() == "--tmdb-live-probe")
 {
     if (!TmdbCredentials.HasBundledKey) throw new Exception("This build has no bundled credential.");
@@ -822,6 +831,7 @@ await GuestLibraryPeerFixture.RunIsolated(sdkPath, start.ArgumentList[0], root, 
 VoiceFixture.RunUnits(Check);
 await VoiceFixture.RunIsolated(sdkPath, start.ArgumentList[0], root, Check);
 await RoomServerFixture.Run(sdkPath, start.ArgumentList[0], Path.Combine(root, "room-server"), Check);
+await TmdbRelayFixture.Run(sdkPath, start.ArgumentList[0], Path.Combine(root, "tmdb-relay"), Check);
 await HostlessRoomFixture.Run(sdkPath, start.ArgumentList[0], Path.Combine(root, "hostless-rooms"), Check);
 await PhoneRemoteFixture.Run(sdkPath, start.ArgumentList[0], Path.Combine(root, "phone-remote"), Check);
 await ServerLogFixture.Run(sdkPath, start.ArgumentList[0], Path.Combine(root, "server-log"), Check);

@@ -990,6 +990,10 @@
         </StackPanel><CheckBox Content="{Binding Name}" IsChecked="{Binding Enabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Click="PreferencesChanged" Margin="0" VerticalAlignment="Center"/></DockPanel></DataTemplate></ListBox.ItemTemplate>
        </ListBox>
        <TextBlock Text="Providers receive title searches, never video files. Disable all to use local metadata." Style="{StaticResource Hint}" Margin="0,10,0,0"/>
+       <!-- TMDB through the room server, for networks that block it (Core's TmdbRelay). Its state shows below while it matters. -->
+       <CheckBox x:Name="TmdbRelayBox" Content="Reach TMDB through the room server when this network blocks it" Margin="0,14,0,6"/>
+       <TextBlock Text="Used only while TMDB can't be reached directly. The server then passes on the TMDB searches, and keeps none of them." Style="{StaticResource Hint}"/>
+       <TextBlock x:Name="TmdbRelayStatus" TextWrapping="Wrap" FontSize="13" LineHeight="20" AutomationProperties.LiveSetting="Polite" Visibility="Collapsed" Margin="0,8,0,0"/>
       </StackPanel></local:Stone>
       <local:Stone Style="{StaticResource Card}"><StackPanel>
        <TextBlock Text="Region" Style="{StaticResource CardTitle}"/>

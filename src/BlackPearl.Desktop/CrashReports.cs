@@ -281,7 +281,23 @@ public static class CrashReports
         MetadataReports.Abandoned = on ? (trace, failed) => (trace as ITransactionTracer)?.Finish(failed ? SpanStatus.InternalError : SpanStatus.Cancelled) : null;
         MetadataReports.Failures = on ? MetadataFailed : null;
         MetadataReports.Runs = on ? MetadataRunEnded : null;
+        TmdbRelay.Reports = on ? TmdbRelayed : null;
         HookPhoneLink(on);
+    }
+
+    // The first time in an app run that TMDB could be reached only through the room server: how many people's networks block
+    // TMDB, and how, which the failure reports alone no longer show once the relay carries their lookups.
+    private static void TmdbRelayed(TmdbRelayReport report)
+    {
+        if (!enabled) return;
+        SentrySdk.CaptureMessage("TMDB reached through the room server's relay", scope =>
+        {
+            scope.Level = SentryLevel.Info;
+            scope.SetTag("metadata.provider", "tmdb");
+            scope.SetTag("metadata.network", report.Failure);
+            scope.SetTag("metadata.dns", report.Dns);
+            scope.SetFingerprint(["tmdb-relayed"]);
+        });
     }
 
     // Phone links (PHONE-REMOTE.md, "Measuring the link"): one trace for each link's setup, from the phone's offer to its hello,
@@ -380,6 +396,10 @@ public static class CrashReports
             scope.SetTag("metadata.stage", failure.Stage);
             scope.SetTag("metadata.provider", provider);
             if (status is not null) scope.SetTag("http.status", status);
+            // How the request failed to arrive, and for TMDB whether its relay was tried (TmdbRelay), which tell a blocked
+            // provider from one that is down.
+            if (InternetConnection.Unreached(error)) scope.SetTag("metadata.network", NetworkFailure.Describe(error));
+            if (provider == "tmdb") scope.SetTag("metadata.relay", TmdbRelay.State.ToString().ToLowerInvariant());
             scope.SetFingerprint(fingerprint);
             if (FileNamesAllowed && failure.File is { } file) scope.SetExtra("file", file);
         });

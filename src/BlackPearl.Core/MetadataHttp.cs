@@ -48,12 +48,9 @@ internal static class MetadataHttp
             {
                 using var lease = gate is null ? null : await gate.Enter(ct);
                 var started = System.Diagnostics.Stopwatch.StartNew();
-                HttpResponseMessage received;
-                try
-                {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    received = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                }
+                HttpResponseMessage received; bool relayed;
+                // TMDB's requests go through the room server when this network blocks TMDB (TmdbRelay); others go as they are.
+                try { (received, relayed) = await TmdbRelay.SendAsync(http, url, ct); }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
                 {
                     MetadataDiagnostics.Record("metadata-http-failure", new { Request = MetadataDiagnostics.Request(url), Attempt = attempt + 1,
@@ -65,7 +62,7 @@ internal static class MetadataHttp
                     TimeSpan.FromMilliseconds(response.StatusCode == HttpStatusCode.TooManyRequests ? 2000 * (attempt + 1) : 250 * (attempt + 1));
                 if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
                 MetadataDiagnostics.Record("metadata-http-response", new { Request = MetadataDiagnostics.Request(url), Attempt = attempt + 1,
-                    Status = (int)response.StatusCode, ElapsedMs = started.ElapsedMilliseconds,
+                    Status = (int)response.StatusCode, ElapsedMs = started.ElapsedMilliseconds, Relayed = relayed ? true : (bool?)null,
                     ContentType = response.Content.Headers.ContentType?.MediaType, ContentLength = response.Content.Headers.ContentLength,
                     Location = response.Headers.Location is { } location ? MetadataDiagnostics.Request(new Uri(uri, location).AbsoluteUri) : null,
                     RetryDelayMs = delay.TotalMilliseconds, WillRetry = attempt < 2 && (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500) });
@@ -88,7 +85,7 @@ internal static class MetadataHttp
                     {
                         response.EnsureSuccessStatusCode();
                         var maximum = image ? MaximumImageBytes : MaximumBytes;
-                        if (image && response.RequestMessage?.RequestUri is { } finalUri && !ArtworkHost(finalUri)) throw new IOException("Unsupported artwork redirect host or scheme.");
+                        if (image && !relayed && response.RequestMessage?.RequestUri is { } finalUri && !ArtworkHost(finalUri)) throw new IOException("Unsupported artwork redirect host or scheme.");
                         if (response.Content.Headers.ContentLength > maximum) throw new IOException(image ? "Artwork response exceeds 20 MB." : "Metadata response exceeds 10 MB.");
                         await using var stream = await response.Content.ReadAsStreamAsync(ct); using var buffer = new MemoryStream();
                         var chunk = new byte[32768]; int read;
