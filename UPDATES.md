@@ -339,7 +339,11 @@ the pieces in `%TEMP%\BlackPearl\stream-cache\*.segments`, read ahead to the end
 as with a file, and play them from a local playlist. ffmpeg runs from the piece
 somebody asks for, so a seek converts from there; it holds five minutes ahead of
 the furthest request. Changing the quality, audio track or subtitles makes a new
-stream, which viewers reopen at the room's position. As a video that will be
+stream, which viewers reopen at the room's position. A viewer playing the file when
+the first stream is offered goes on playing it while the stream's next pieces are
+fetched, then opens the stream where one of them begins, timed to reach it as the
+room does (`RoomStreamSwitch.cs`). The file's last picture is shown meanwhile, and
+the room does not pause; from one stream to another, viewers reopen as before. As a video that will be
 converted starts, the streamer first offers a stream marked `Preparing`, within
 1.5 seconds of the video: viewers wait for the stream instead of opening the
 file and switching a moment later. If the stream is not ready 5 seconds after

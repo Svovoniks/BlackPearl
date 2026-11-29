@@ -303,7 +303,7 @@ public partial class MainWindow : Window
                     Dispatcher.BeginInvoke(DispatcherPriority.Background, () => { trackRefreshQueued = 0; if (!closing && ready) RefreshTracks(); });
             }
             // Each new video output starts without the subtitle lift; it comes from LibVLC's thread.
-            player.Vout += (_, _) => Dispatcher.BeginInvoke(() => { if (!closing) SubtitleOutputChanged(); });
+            player.Vout += (_, e) => Dispatcher.BeginInvoke(() => { if (closing) return; SubtitleOutputChanged(); if (e.Count > 0) VideoOutputStarted(); });
             player.ESAdded += (_, _) => TracksChanged(); player.ESDeleted += (_, _) => TracksChanged(); player.ESSelected += (_, _) => TracksChanged();
             // A phone playing the sound follows the picture: from LibVLC's thread, as it happens.
             // Each video starts quiet again while a phone has the sound, before the 250 ms tick would notice.
@@ -1487,9 +1487,11 @@ public partial class MainWindow : Window
                 SharedControls.IsEnabled = room.Identity?.Host == true; SharedControls.IsChecked = snapshot.SharedControls; RefreshSharedControlsChip();
                 if (room.Identity?.Host != true && !snapshot.SharedControls) { playbackPause.Clear(); playbackIntent.Clear(); }
                 if (snapshot.Playback is not null) AcceptState(snapshot.Playback);
+                DropStaleStreamSwitch(snapshot);
                 // The same video offered as another stream, or as the file again, is opened anew; playback continues from the room's position.
+                // A converted stream of the video that plays is switched to without stopping it (RoomStreamSwitch).
                 if (snapshot.Media is not null && (snapshot.Media.Id != loadedMedia || room.Identity?.Host != true && (snapshot.Stream?.MediaId == snapshot.Media.Id ? snapshot.Stream.Id : null) != loadedStream))
-                { streamEndTimer.Stop(); await LoadRoomMedia(snapshot.Media); }
+                { if (!SwitchesToStreamSmoothly(room, snapshot)) { streamEndTimer.Stop(); await LoadRoomMedia(snapshot.Media); } }
                 else if (snapshot.Media is null) RoomVideoEnded();
                 if (ready) RefreshTracks();
                 UpdateSessionControls();
@@ -1615,31 +1617,46 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
-    private async Task LoadRoomMedia(SharedMedia media)
+    // prepared: a converted stream this viewer switches to from what it plays (RoomStreamSwitch). Its first pieces are
+    // here already, so the room keeps playing and the player starts at the room's position.
+    private async Task LoadRoomMedia(SharedMedia media, PreparedSwitch? prepared = null)
     {
-        PlaybackDiagnostics.Record("media-load-start", new { media.Extension, bytes = media.Length });
+        PlaybackDiagnostics.Record("media-load-start", new { media.Extension, bytes = media.Length, switched = prepared is not null });
         var client = room; if (client is null) return;
+        if (prepared is null) { CancelStreamSwitch(); streamSwitchSkipped = null; ReleaseHeldFrame(); }
+        else prepared.Settled = true;
         var opening = CrashReports.PlaybackOpening(media.Extension, "room"); var requested = false;
         var generation = ++loadGeneration; loadedMedia = media.Id;
         // The host plays its own file: whether it was watched as it loads decides if this playing is a rewatch.
         if (client.Identity?.Host == true && playingItem is { } hosted) playbackStart = (generation, hosted.Id, WasWatched(hosted.Id));
         // Whoever plays the video plays its file; everyone else plays the converted stream when one is offered.
-        var converted = client.Identity?.Host != true && client.Snapshot?.Stream is { } offered && offered.MediaId == media.Id ? offered : null;
+        var converted = prepared?.Stream ?? (client.Identity?.Host != true && client.Snapshot?.Stream is { } offered && offered.MediaId == media.Id ? offered : null);
         loadedStream = converted?.Id;
         ResetRoomTracks();
         mediaLoadCancellation?.Cancel();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         mediaLoadCancellation = cancellation;
         var locked = false;
+        // Until the player has the prepared bridge, it is this method's to close.
+        var preparedBridge = prepared?.Bridge;
         try
         {
             await loading.WaitAsync(cancellation.Token); locked = true;
             if (!await EnsurePlayer() || client != room || generation != loadGeneration) return;
+            // A switch keeps the room's playback as it was applied: only a drift beyond the usual corrections seeks.
+            var appliedBefore = appliedGeneration;
             ready = false; buffering = new(); appliedGeneration = readyGeneration = -1; bridge?.CancelPendingReads(); await StopNativePlayback();
             playbackRecovery.Clear(); readAheadMediaBytes = null;
             cancellation.Token.ThrowIfCancellationRequested();
-            if (target?.Playing == true) SendReadiness("buffering");
-            if (bridge is not null) await bridge.DisposeAsync(); bridge = null; RefreshBufferedBar();
+            if (target?.Playing == true && prepared is null) SendReadiness("buffering");
+            if (prepared is not null)
+            {
+                // The old source's server stops in the background; the player does not wait for it.
+                if (bridge is { } previous) _ = previous.DisposeAsync().AsTask();
+                bridge = null;
+            }
+            else if (bridge is not null) await bridge.DisposeAsync();
+            bridge = null; RefreshBufferedBar();
             // The converted stream is on its way: opening the file now would only be replaced a moment later.
             if (converted is { Preparing: true })
             {
@@ -1647,17 +1664,23 @@ public partial class MainWindow : Window
                 PlaybackDiagnostics.Record("media-input", new { waitingFor = converted.Quality });
                 return;
             }
-            var source = await client.GetSourceAsync(media, cancellation.Token);
+            var source = prepared is not null ? null : await client.GetSourceAsync(media, cancellation.Token);
             if (client != room || generation != loadGeneration) return;
             Uri? streamUri = null;
-            if (source is not ILocalMediaSource && converted is not null)
+            if (prepared is not null)
+            {
+                // The pieces downloaded before are this stream's from now on; those of a stream played before are let go.
+                if (prepared.Store is { } store) { CloseStreamPieces(); streamPieces = (prepared.Stream.Id, store); }
+                bridge = prepared.Bridge; streamUri = prepared.Url; preparedBridge = null;
+            }
+            else if (source is not ILocalMediaSource && converted is not null)
             {
                 var remote = new RemoteStream(converted, (resource, offset, count, token) => client.ReadStreamAsync(converted, resource, offset, count, token), StreamPiecesFor(converted));
                 bridge = new(); streamUri = await bridge.StartAsync(remote);
             }
             else if (source is not ILocalMediaSource)
             {
-                bridge = new(); streamUri = await bridge.StartAsync(source, StreamCacheFor(media));
+                bridge = new(); streamUri = await bridge.StartAsync(source!, StreamCacheFor(media));
             }
             else CloseStreamCache();
             // The host owns the file already. Feeding it back through HTTP adds
@@ -1676,17 +1699,34 @@ public partial class MainWindow : Window
             // The avformat demuxer provides a regularly advancing timeline.
             if (converted is null && media.Extension.Equals(".avi", StringComparison.OrdinalIgnoreCase)) vlcMedia.AddOption(":demux=avformat");
             vlcMedia.AddOption(":sub-autodetect-file=0");
+            // The player starts the stream at the piece that holds this time. A piece's own start is aimed a little past,
+            // so that rounding never lands on the piece before.
+            if (prepared is not null) vlcMedia.AddOption(":start-time=" + ((prepared.StartMs + (prepared.Paused ? 0 : 50)) / 1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (client != room || generation != loadGeneration) return;
             RoomHeading.Text = client.Snapshot?.Name ?? media.Title; RoomSubtitle.Text = media.Title + " · " + StreamCaption(client);
             ShowKnownMusic();
-            await PrepareVideoSurface(openPlayer: RoomPage.Visibility == Visibility.Visible);
+            // The player is on screen already when it switches.
+            if (prepared is null) await PrepareVideoSurface(openPlayer: RoomPage.Visibility == Visibility.Visible);
             if (client != room || generation != loadGeneration) return;
             var started = player!.Play(vlcMedia); requested = true;
             PlaybackDiagnostics.Record("media-play-request", new { started });
+            if (prepared is not null && target is { } applied)
+            {
+                // A paused room's exact position is sought once the player is open. A playing one carries on as applied:
+                // the first times libVLC reports for a stream it has just opened can be a second or more off, so they
+                // are waited out as after a seek, and only a drift beyond the usual speed corrections seeks.
+                if (prepared.Paused) appliedRevision = -1;
+                else { appliedGeneration = appliedBefore; settling.Seek(applied.Revision, prepared.StartMs, Environment.TickCount64); }
+            }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception ex) { PlaybackDiagnostics.Record("media-load-failed", new { error = ex.GetType().Name, media.Extension }); CrashReports.PlaybackFailed(opening); if (generation == loadGeneration) loadedMedia = null; throw; }
-        finally { if (locked) loading.Release(); if (mediaLoadCancellation == cancellation) mediaLoadCancellation = null; if (!requested) CrashReports.PlaybackAbandoned(opening); }
+        finally
+        {
+            if (locked) loading.Release(); if (mediaLoadCancellation == cancellation) mediaLoadCancellation = null; if (!requested) CrashReports.PlaybackAbandoned(opening);
+            // A switch that ended before the player took its stream lets go of what was prepared for it.
+            if (prepared is not null && preparedBridge is not null) { prepared.Settled = false; ReleasePrepared(prepared); }
+        }
     }
     private async Task PrepareVideoSurface(bool openPlayer = true)
     {
@@ -1730,6 +1770,7 @@ public partial class MainWindow : Window
         }
         UpdateRoomPlaybackStatus();
         CloseIdleBuffers();
+        ExpireHeldFrame();
         if (player is null || nativeStopCount > 0) return;
         FitPictureInPictureToVideo();
         PollBufferedRecovery();
@@ -2174,6 +2215,7 @@ public partial class MainWindow : Window
         RoomPlaybackNotice.Visibility = Visibility.Collapsed;
         RoomPlaybackNoticeText.Text = "";
         streamEndTimer.Stop(); followedStreamer = null; browsingStreamerLibrary = false;
+        CancelStreamSwitch(); streamSwitchSkipped = null; ReleaseHeldFrame();
         pendingSeek = null; seeking = false; playbackPause.Clear(); playbackIntent.Clear(); appliedGeneration = readyGeneration = -1; ++loadGeneration; var old = room; room = null; target = null; loadedMedia = null; ready = false;
         mediaLoadCancellation?.Cancel();
         bridge?.CancelPendingReads();
