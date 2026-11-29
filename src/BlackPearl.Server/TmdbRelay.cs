@@ -40,8 +40,11 @@ sealed partial class TmdbRelayService
     /// <summary>The relay, or null when BLACKPEARL_TMDB_RELAY is false. BLACKPEARL_TMDB_API and BLACKPEARL_TMDB_IMAGES move
     /// it to other hosts, which checks use.</summary>
     public static TmdbRelayService? Create(Func<string, string?> config, ILogger log) =>
-        config("TMDB_RELAY") is { } on && on.Equals("false", StringComparison.OrdinalIgnoreCase) ? null
+        !Enabled(config) ? null
             : new(config("TMDB_API") ?? "https://api.themoviedb.org", config("TMDB_IMAGES") ?? "https://image.tmdb.org", log);
+
+    /// <summary>Whether /tmdb is served: unless BLACKPEARL_TMDB_RELAY is false. The rate limits read it too.</summary>
+    public static bool Enabled(Func<string, string?> config) => !(config("TMDB_RELAY") is { } on && on.Equals("false", StringComparison.OrdinalIgnoreCase));
 
     // A path TMDB serves: letters, digits and . _ - between slashes, with no empty or dot-only segment.
     [GeneratedRegex(@"\A(?:/(?!\.+(?:/|\z))[A-Za-z0-9._-]+)+\z")]

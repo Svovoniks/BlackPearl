@@ -281,7 +281,8 @@ public static class CrashReports
         MetadataReports.Abandoned = on ? (trace, failed) => (trace as ITransactionTracer)?.Finish(failed ? SpanStatus.InternalError : SpanStatus.Cancelled) : null;
         MetadataReports.Failures = on ? MetadataFailed : null;
         MetadataReports.Runs = on ? MetadataRunEnded : null;
-        TmdbRelay.Reports = on ? TmdbRelayed : null;
+        // Only the window's: the hourly background check is a run of its own, and would send one an hour.
+        TmdbRelay.Reports = on && process == "app" ? TmdbRelayed : null;
         HookPhoneLink(on);
     }
 
@@ -289,8 +290,7 @@ public static class CrashReports
     // TMDB, and how, which the failure reports alone no longer show once the relay carries their lookups.
     private static void TmdbRelayed(TmdbRelayReport report)
     {
-        // Only the window's: the hourly background check is a run of its own, and would send one an hour.
-        if (!enabled || process != "app") return;
+        if (!enabled) return;
         SentrySdk.CaptureMessage("TMDB reached through the room server's relay", scope =>
         {
             scope.Level = SentryLevel.Info;

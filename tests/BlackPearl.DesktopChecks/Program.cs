@@ -40,9 +40,12 @@ static class Program
         Environment.SetEnvironmentVariable("BLACKPEARL_FOLLOW_SYSTEM", "off");
         if (args.FirstOrDefault() == "--background-relay")
         {
-            // The background episode check's TMDB relay set-up on its own, on the library BLACKPEARL_DATA names.
+            // The background episode check's TMDB relay set-up on its own, on the library BLACKPEARL_DATA names. It changes that
+            // library's settings for a moment, so it never runs on the usual one.
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BLACKPEARL_DATA")))
+                throw new InvalidOperationException("Set BLACKPEARL_DATA to a scratch library (scripts/scratch-library.ps1) or an empty folder first.");
             var relayChecks = 0;
-            FollowingChecks.BackgroundRelay(new LibraryStore(BlackPearl.Desktop.Program.DataDirectory), (condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); relayChecks++; });
+            FollowingChecks.BackgroundRelay(new LibraryStore(BlackPearl.Desktop.Program.DataDirectory, deferRetention: true), (condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); relayChecks++; });
             Console.WriteLine($"{relayChecks} background relay checks passed."); return;
         }
         // A window closed here never starts the phone host or changes Windows' sign-in entry, even on a scratch copy of a

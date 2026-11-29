@@ -102,7 +102,19 @@ static class FollowingChecks
         var iconBox = Logical<CheckBox>(content.Content).First(x => (x.Content as string)?.Contains("icon on the desktop") == true);
         check(iconBox.IsChecked == false && Icons().Length == 0, "the desktop icon is off by default");
         iconBox.IsChecked = true; iconBox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-        Until(() => Icons().Length == 1);
+        // The window writes the icon off the UI thread (Following.SyncDesktopIcon), so the file can be there a moment before the
+        // shortcut in it is whole: read then, its picture came back as ",0" on CI. Wait for a whole one.
+        static string? Picture(string path)
+        {
+            try
+            {
+                dynamic reader = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!; dynamic written = reader.CreateShortcut(path);
+                try { return (string)written.IconLocation; }
+                finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(written); System.Runtime.InteropServices.Marshal.FinalReleaseComObject(reader); }
+            }
+            catch (Exception) { return null; }
+        }
+        Until(() => Icons() is [var written] && Picture(written) is { Length: > 2 });
         check(FollowStore.Settings(store).DesktopIcon && Icons() is [var icon] && Path.GetFileName(icon).StartsWith("1 new episode - BlackPearl"),
             "with the option on, a waiting episode puts an icon on the desktop that says how many are waiting");
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;

@@ -73,8 +73,8 @@ if (builder.Configuration[AppEnvironment.Prefix + "SENTRY_DSN"] is { Length: > 0
     });
 // Requests over the limit are counted, and logged at most once a minute, so a flood can't flood the log as well.
 long rateLimited = 0, rateLimitLogged = 0;
-// Whether /tmdb is served (TmdbRelay.cs), read here as well because the rate limits are set up before the app is built.
-var tmdbRelayOn = !string.Equals(builder.Configuration[AppEnvironment.Prefix + "TMDB_RELAY"] is { Length: > 0 } relaySetting ? relaySetting : builder.Configuration[AppEnvironment.FormerPrefix + "TMDB_RELAY"], "false", StringComparison.OrdinalIgnoreCase);
+// Whether /tmdb is served (TmdbRelay.cs): the rate limits are set up before the relay is.
+var tmdbRelayOn = TmdbRelayService.Enabled(Config);
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = 429;
