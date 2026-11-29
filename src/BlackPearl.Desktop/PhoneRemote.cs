@@ -29,12 +29,13 @@ public partial class MainWindow
 
     // Whether closing BlackPearl starts the phone host (PhoneHost.cs), worked out before closing stops the link. Not when
     // it closes to install an update, which needs every copy of the app gone, or when Windows is signing out.
-    // A sign-out the user cancels leaves the flag behind, so it counts for a minute.
+    // A sign-out the user cancels leaves the flag behind, so it counts for a minute. Any window of the library may start
+    // it, not only the one holding the library: with two closing together, the last to let go starts it (WindowClosing).
     private bool closingForUpdate;
     private long sessionEndingAt = long.MinValue / 2;
     private bool SessionEnding => Environment.TickCount64 - sessionEndingAt < 60000;
     private bool KeepsPhonesAfterClosing => PhoneRemoteEnabled && PhoneRemoteSettings.WhileClosed(library) && !closingForUpdate && !SessionEnding &&
-        OpenFileHandoff.Claimed && PhoneRemoteSettings.HostKey(library) is not null && PhoneRemoteSettings.HasPhones(library);
+        PhoneRemoteSettings.HostKey(library) is not null && PhoneRemoteSettings.HasPhones(library);
 
     // Keeps the sign-in entry in step with the settings, off the UI thread.
     private void SyncPhoneHostStartup() { var store = library; _ = Task.Run(() => PhoneHostStartup.Sync(store)); }
@@ -50,6 +51,9 @@ public partial class MainWindow
             StopPhoneRemote();
             return;
         }
+        // Another window of this library runs the phone remote: two would take the PC's id on the room server from each
+        // other every minute, and the phones with it. This one takes the library over once that window closes.
+        if (!OpenFileHandoff.Claimed) { StopPhoneRemote(); return; }
         if (phoneRemote is not null && phoneRemoteServer == server) return;
         StopPhoneRemote();
         var hostKey = library.Setting("phoneRemoteHostKey");
@@ -77,6 +81,25 @@ public partial class MainWindow
         phoneRemoteTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background, (_, _) => { SyncPhoneSound(); PublishPhoneRemoteState(); RefreshPhoneFirewall(); }, Dispatcher);
         phoneRemoteTimer.Start();
         RenderPhoneRemote();
+    }
+
+    // A window opened while another one has the library: it asks every two seconds whether that one has let go, then
+    // takes over videos opened from Explorer and the phone remote. The claim and its release happen on this thread.
+    private DispatcherTimer? libraryWait;
+    private void WaitForLibrary()
+    {
+        if (OpenFileHandoff.Claimed) return;
+        if (libraryWait is not null) return;
+        libraryWait = new DispatcherTimer(TimeSpan.FromSeconds(2), DispatcherPriority.Background, (_, _) =>
+        {
+            if (closing) { libraryWait?.Stop(); return; }
+            if (!OpenFileHandoff.Claim()) return;
+            libraryWait?.Stop(); libraryWait = null;
+            PlaybackDiagnostics.Record("library-taken-over", new { phoneRemote = PhoneRemoteEnabled });
+            if (Application.Current is App app) app.TakeOpenedFiles(this);
+            SyncPhoneRemote(); RenderPhoneRemote(force: true);
+        }, Dispatcher);
+        libraryWait.Start();
     }
 
     private void StopPhoneRemote()
@@ -331,7 +354,7 @@ public partial class MainWindow
         var phones = remote?.Phones ?? new LibraryPhoneStore(library).Load();
         var connected = remote?.Connected.Select(s => (s.PhoneId, s.Relayed)).ToArray() ?? [];
         if (force) RefreshPhoneFirewall(soon: true);
-        var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
+        var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, claimed = OpenFileHandoff.Claimed, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
             lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
         if (!force && key == phoneRemoteKey) return;
         phoneRemoteKey = key;
@@ -385,7 +408,8 @@ public partial class MainWindow
         pair.SetResourceReference(StyleProperty, "Primary");
         pair.Click += (_, _) => ShowPairing();
         DockPanel.SetDock(pair, Dock.Right); status.Children.Add(pair);
-        var statusText = !enabled ? "Off. Phones can't connect." : remote is null ? "Enter a valid BlackPearl server above to use the phone remote."
+        var statusText = !enabled ? "Off. Phones can't connect." : !OpenFileHandoff.Claimed ? "Your other BlackPearl window has the phone remote. This window takes it over when that one closes."
+            : remote is null ? "Enter a valid BlackPearl server above to use the phone remote."
             : remote.ServerReady ? $"Ready. Phones reach this PC through {new Uri(SavedServerAddress).Host}." : remote.Status;
         var statusLine = Line(statusText); statusLine.Margin = new Thickness(0, 0, 12, 0); statusLine.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLiveSetting(statusLine, AutomationLiveSetting.Polite);

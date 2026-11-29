@@ -51,33 +51,58 @@ public sealed class DiagnosticLog : IAsyncDisposable
         try { await entries.Writer.WriteAsync(new(null, marker)); await marker.Task; }
         catch (ChannelClosedException) { }
     }
+    // Several processes write one log: windows of the same library, the phone host, the hourly episode check. Each
+    // burst is written under a lock they share, to the end of the file as it is then, with the file opened for that
+    // burst only. A handle kept open has its own place in the file, so two of them wrote over each other's lines, and
+    // one that another process had rotated away went on writing into the rotated file.
     private async Task WriteAsync()
     {
-        FileStream? stream = null;
         try
         {
             Directory.CreateDirectory(DirectoryPath);
             var path = Path.Combine(DirectoryPath, "diagnostics.jsonl");
-            FileStream Open() => new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
-            PruneOldMetadata();
-            var retentionCheckedAt = Wire.Now;
-            stream = Open();
-            await foreach (var entry in entries.Reader.ReadAllAsync())
+            using var shared = new Mutex(false, @"Local\BlackPearl-log-" + Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(DirectoryPath.ToUpperInvariant())))[..32]);
+            var retentionCheckedAt = 0L; // The first burst prunes, as starting did before.
+            var burst = new List<Entry>();
+            await foreach (var first in entries.Reader.ReadAllAsync())
             {
-                if (Wire.Now - retentionCheckedAt > (long)TimeSpan.FromHours(1).TotalMilliseconds)
-                {
-                    await stream.DisposeAsync(); PruneOldMetadata(); stream = Open(); retentionCheckedAt = Wire.Now;
-                }
-                if (entry.Json is null)
-                {
-                    try { await stream.FlushAsync(); }
-                    finally { entry.Flushed?.TrySetResult(); }
-                    continue;
-                }
+                burst.Clear(); burst.Add(first);
+                while (burst.Count < 512 && entries.Reader.TryRead(out var next)) burst.Add(next);
+                var prune = Wire.Now - retentionCheckedAt > (long)TimeSpan.FromHours(1).TotalMilliseconds;
+                if (prune) retentionCheckedAt = Wire.Now;
+                try { Write(shared, path, burst, prune); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Interlocked.Add(ref dropped, burst.Count(entry => entry.Json is not null)); }
+                finally { foreach (var entry in burst) entry.Flushed?.TrySetResult(); }
+            }
+        }
+        catch { entries.Writer.TryComplete(); }
+        finally
+        {
+            while (entries.Reader.TryRead(out var entry)) entry.Flushed?.TrySetResult();
+        }
+    }
+    // Synchronous from taking the lock to letting it go: a mutex is let go on the thread that took it.
+    private void Write(Mutex shared, string path, List<Entry> burst, bool prune)
+    {
+        bool locked;
+        // A process that ended while holding it leaves it to the next one. One that holds it for long, such as a
+        // process stopped in a debugger, costs this burst its place in line, not the burst itself.
+        try { locked = shared.WaitOne(TimeSpan.FromSeconds(2)); }
+        catch (AbandonedMutexException) { locked = true; }
+        FileStream? stream = null;
+        try
+        {
+            if (prune) PruneOldMetadata();
+            FileStream Open() => new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            stream = Open();
+            foreach (var entry in burst)
+            {
+                if (entry.Json is null) continue;
                 var bytes = System.Text.Encoding.UTF8.GetBytes(entry.Json + "\n");
                 if (stream.Length > 0 && stream.Length + bytes.Length > maximumBytes)
                 {
-                    await stream.DisposeAsync();
+                    stream.Dispose(); stream = null;
                     for (var index = retainedFiles - 1; index >= 1; index--)
                     {
                         var from = index == 1 ? path : path + "." + (index - 1);
@@ -86,16 +111,14 @@ public sealed class DiagnosticLog : IAsyncDisposable
                     if (retainedFiles == 1) File.Delete(path);
                     stream = Open();
                 }
-                await stream.WriteAsync(bytes);
-                // Flush once a burst has been written rather than after every entry.
-                if (!entries.Reader.TryPeek(out _)) await stream.FlushAsync();
+                stream.Write(bytes);
             }
+            stream.Flush();
         }
-        catch { entries.Writer.TryComplete(); }
         finally
         {
-            if (stream is not null) { try { await stream.DisposeAsync(); } catch { } }
-            while (entries.Reader.TryRead(out var entry)) entry.Flushed?.TrySetResult();
+            stream?.Dispose();
+            if (locked) shared.ReleaseMutex();
         }
     }
     private void PruneOldMetadata()

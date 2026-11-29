@@ -9,7 +9,9 @@ using BlackPearl.Core;
 namespace BlackPearl.Desktop;
 
 // Opening a video from Explorer while BlackPearl runs hands the path to the running app, which shares the library
-// database, instead of starting a second copy. Each data directory has its own instance.
+// database, instead of starting a second copy. Each data directory has its own instance. Starting BlackPearl itself
+// again opens another window on the same library, so several videos can play at once; only the running app takes
+// videos from Explorer and runs the phone remote, and the next window takes both over when it closes.
 public static class OpenFileHandoff
 {
     private static Mutex? instance;
@@ -26,25 +28,30 @@ public static class OpenFileHandoff
             try { return Path.GetFullPath(arg); } catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
         }).FirstOrDefault(path => path is not null && File.Exists(path));
 
-    // True when this process is the data directory's running app.
-    public static bool Claimed => instance is not null;
+    // True when this process is the data directory's running app: it owns the mutex. Every other window of the
+    // library keeps a handle to it without owning it, so the phone host (PhoneHost.AppOpen) sees the library open
+    // while any window is, and a later window can take ownership over once the running app lets go (Claim again).
+    private static bool owned;
+    public static bool Claimed => owned;
     public static bool Claim()
     {
-        instance = new Mutex(true, @"Local\" + Name, out var created);
-        if (created) return true;
-        try { if (instance.WaitOne(0)) return true; } catch (AbandonedMutexException) { return true; }
-        instance.Dispose(); instance = null;
-        return false;
+        if (owned) return true;
+        instance ??= new Mutex(false, @"Local\" + Name);
+        try { owned = instance.WaitOne(0); }
+        // The running app ended without letting go, such as in a crash: the library is this process's now.
+        catch (AbandonedMutexException) { owned = true; }
+        return owned;
     }
     // A closing app stops taking videos at once, and gives up the data directory once it has saved where playback
     // stopped, so a video opened while it shuts down starts its own window instead of waiting for the old process
-    // to exit. Release runs on the thread that claimed it.
+    // to exit. Release runs on the thread that claimed it, and closes this window's handle too.
     public static void StopListening() => listening?.Cancel();
     public static void Release()
     {
         StopListening();
         if (instance is null) return;
-        try { instance.ReleaseMutex(); } catch (ApplicationException) { }
+        if (owned) { try { instance.ReleaseMutex(); } catch (ApplicationException) { } }
+        owned = false;
         instance.Dispose(); instance = null;
     }
 

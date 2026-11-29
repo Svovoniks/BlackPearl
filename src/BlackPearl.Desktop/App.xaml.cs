@@ -59,13 +59,16 @@ public partial class App : Application
         }
         // A video opened at launch starts in the player; the library loads behind it.
         var window = new MainWindow(openedFile); MainWindow = window;
-        if (primary) OpenFileHandoff.Listen(path => window.Dispatcher.BeginInvoke(() =>
-        {
-            if (path == OpenFileHandoff.DownloadsRequest) window.ShowDownloads(); else window.OpenFile(path);
-        }), handoff.Token);
+        if (primary) TakeOpenedFiles(window);
         window.Show();
         if (Program.OpenDownloads) window.ShowDownloads();
     }
+    // Videos opened from Explorer, and notifications' Review buttons, come to this window: the library's running app,
+    // from launch or once the window that was took it over (MainWindow.WaitForLibrary).
+    internal void TakeOpenedFiles(MainWindow window) => OpenFileHandoff.Listen(path => window.Dispatcher.BeginInvoke(() =>
+    {
+        if (path == OpenFileHandoff.DownloadsRequest) window.ShowDownloads(); else window.OpenFile(path);
+    }), handoff.Token);
     // The focus rings App.xaml defines, which keyboard focus keeps; any other focus visual is taken off.
     public static bool IsAppFocusRing(Style style) => Current?.Resources is { } resources &&
         (ReferenceEquals(style, resources["FocusRing"]) || ReferenceEquals(style, resources["SoftFocusRing"]) || ReferenceEquals(style, resources["ChipFocusRing"]) || ReferenceEquals(style, resources["WellFocusRing"]) || ReferenceEquals(style, resources["ThreadFocusRing"]) || ReferenceEquals(style, resources["ThreadOptionFocusRing"]));
