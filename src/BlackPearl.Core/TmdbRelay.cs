@@ -28,6 +28,8 @@ public static class TmdbRelay
 {
     /// <summary>Set on every answer the relay gives about TMDB. An answer without it is from a server that has no relay.</summary>
     public const string Header = "X-BlackPearl-Relay";
+    /// <summary>The header's value when the server could not reach TMDB either: no help, so read as no relay.</summary>
+    public const string Unreachable = "unreachable";
     // How long the relay is used once it has worked, and how long it is left alone once it hasn't.
     internal static TimeSpan Stick { get; set; } = TimeSpan.FromHours(1);
     internal static TimeSpan Rest { get; set; } = TimeSpan.FromMinutes(5);
@@ -60,7 +62,10 @@ public static class TmdbRelay
     internal static bool Covers(Uri uri) => uri.Scheme == "https" && uri.Host is "api.themoviedb.org" or "image.tmdb.org" && uri.IsDefaultPort;
     // TMDB's API is under /3/ and its images under /t/p/, so one prefix carries both.
     private static string Through(string relay, Uri uri) => relay + "/tmdb" + uri.PathAndQuery;
-    private static bool FromRelay(HttpResponseMessage response) => response.Headers.Contains(Header);
+    // An answer about TMDB from the relay: TMDB's own, or the relay's to come back later. Not one saying the server can't reach
+    // TMDB either, which would leave Settings saying TMDB is reached through the server while every lookup fails.
+    private static bool FromRelay(HttpResponseMessage response) =>
+        response.Headers.TryGetValues(Header, out var values) && !values.Contains(Unreachable);
     private static bool Unreached(Exception error, CancellationToken ct) => !ct.IsCancellationRequested && NetworkFailure.Unreached(error);
     private static async Task<HttpResponseMessage> Get(HttpClient http, string url, CancellationToken ct)
     {
@@ -121,7 +126,8 @@ public static class TmdbRelay
         }
     }
 
-    // The relay's answer, or null when the server could not be reached or has no relay.
+    // The relay's answer, or null when the server could not be reached, has no relay, can't reach TMDB either, or failed in
+    // any other way, so the direct request's error is the one reported.
     private static async Task<HttpResponseMessage?> TryRelay(HttpClient http, string url, CancellationToken ct)
     {
         try
@@ -131,7 +137,7 @@ public static class TmdbRelay
             response.Dispose();
             return null;
         }
-        catch (Exception ex) when (Unreached(ex, ct)) { return null; }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException) { return null; }
     }
 
     private static void Set(TmdbRelayState state)

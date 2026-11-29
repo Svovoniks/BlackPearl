@@ -17,6 +17,9 @@ internal static class ServerSettings
     public const string Default = "https://backrooms.svovolabs.com";
     private static readonly string[] Retired = ["https://watchroom-rooms.svovoniks.chatgpt.site", "https://31-76-63-229.sslip.io"];
     public static string Saved(LibraryStore library) => library.Setting("server") is { Length: > 0 } saved && !Retired.Contains(saved) ? saved : Default;
+    // TMDB through the room server when this network blocks TMDB (Core's TmdbRelay): on unless Settings turned it off.
+    public static bool TmdbRelayAllowed(LibraryStore library) => library.Setting("tmdb-relay") != "false";
+    public static void ConfigureTmdbRelay(LibraryStore library) => TmdbRelay.Configure(Saved(library), TmdbRelayAllowed(library));
 }
 
 public partial class MainWindow
@@ -50,8 +53,7 @@ public partial class MainWindow
     private string SavedServerAddress => ServerSettings.Saved(library);
     private string SavedDisplayName => library.Setting("name") ?? Environment.UserName;
     private bool SavedAutoArtwork => library.Setting("artwork") != "false";
-    // TMDB through the room server when this network blocks TMDB: on unless turned off (Core's TmdbRelay).
-    private bool SavedTmdbRelay => library.Setting("tmdb-relay") != "false";
+    private bool SavedTmdbRelay => ServerSettings.TmdbRelayAllowed(library);
 
     // Listing every culture takes tens of milliseconds, so it runs in the background while the window is built.
     private static readonly Task<(LocaleChoice[] Languages, LocaleChoice[] Countries)> localeChoices = Task.Run(() =>
@@ -271,7 +273,7 @@ public partial class MainWindow
         MetadataKeyStatus.Text = savedMetadataToken.Length > 0 ? "Personal key saved securely." : TmdbCredentials.DefaultStatus;
         return true;
     }
-    private void ConfigureTmdbRelay() { TmdbRelay.Configure(SavedServerAddress, SavedTmdbRelay); ShowTmdbRelayState(); }
+    private void ConfigureTmdbRelay() { ServerSettings.ConfigureTmdbRelay(library); ShowTmdbRelayState(); }
     // Shown only once TMDB could not be reached directly: what BlackPearl does about it.
     private void ShowTmdbRelayState()
     {

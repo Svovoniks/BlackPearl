@@ -154,7 +154,13 @@ internal static class FollowSystem
 // with no window and exit when done; Review opens the app at Settings > Downloads instead.
 internal static class BackgroundFollow
 {
-    private static LibraryStore Library() => new(Program.DataDirectory, deferRetention: true);
+    // Background checks look up seasons on TMDB too, so they reach it through the room server as the app does (ServerSettings).
+    private static LibraryStore Library()
+    {
+        var library = new LibraryStore(Program.DataDirectory, deferRetention: true);
+        ServerSettings.ConfigureTmdbRelay(library);
+        return library;
+    }
     internal static EpisodeFollowing Engine(LibraryStore library, IReadOnlyList<AcquisitionPlugin>? plugins = null, string? token = null)
     {
         plugins ??= ContentAcquisition.Discover(Program.PluginsDirectory).Plugins;

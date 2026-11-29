@@ -60,6 +60,14 @@ sealed partial class TmdbRelayService
         // relay as "no relay here" rather than as TMDB saying a title does not exist.
         response.Headers[BlackPearl.Core.TmdbRelay.Header] = "tmdb";
         Count(context);
+        try { await Relay(context, target, isApi); }
+        // The app went away, such as a lookup it cancelled: nothing to answer.
+        catch (Exception ex) when (ex is OperationCanceledException or IOException && context.RequestAborted.IsCancellationRequested) { }
+    }
+
+    async Task Relay(HttpContext context, string target, bool isApi)
+    {
+        var response = context.Response;
         using var lease = await overall.AcquireAsync(1, context.RequestAborted);
         if (!lease.IsAcquired) { response.StatusCode = 429; response.Headers.RetryAfter = "1"; return; }
         using var request = new HttpRequestMessage(HttpMethod.Get, target);
@@ -69,7 +77,12 @@ sealed partial class TmdbRelayService
         HttpResponseMessage upstream;
         try { upstream = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, context.RequestAborted); }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !context.RequestAborted.IsCancellationRequested)
-        { Interlocked.Increment(ref failures); response.StatusCode = 502; return; }
+        {
+            // This server can't reach TMDB either, which the app reads as no relay rather than as a relay that works.
+            Interlocked.Increment(ref failures);
+            response.Headers[BlackPearl.Core.TmdbRelay.Header] = BlackPearl.Core.TmdbRelay.Unreachable;
+            response.StatusCode = 502; return;
+        }
         using (upstream)
         {
             var status = (int)upstream.StatusCode;
@@ -78,16 +91,22 @@ sealed partial class TmdbRelayService
             if (upstream.Content.Headers.ContentType is { } type) response.ContentType = type.ToString();
             if (upstream.Content.Headers.ContentLength is { } length) response.ContentLength = length;
             if (upstream.Headers.RetryAfter is { } retry) response.Headers.RetryAfter = retry.ToString();
-            await using var body = await upstream.Content.ReadAsStreamAsync(context.RequestAborted);
-            var buffer = new byte[32768]; long sent = 0; int read;
-            while ((read = await body.ReadAsync(buffer, context.RequestAborted)) > 0)
+            try
             {
-                if ((sent += read) > MaximumBytes) { Interlocked.Increment(ref failures); context.Abort(); return; }
-                await response.Body.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
+                await using var body = await upstream.Content.ReadAsStreamAsync(context.RequestAborted);
+                var buffer = new byte[32768]; long sent = 0; int read;
+                while ((read = await body.ReadAsync(buffer, context.RequestAborted)) > 0)
+                {
+                    if ((sent += read) > MaximumBytes) { Interlocked.Increment(ref failures); context.Abort(); return; }
+                    await response.Body.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
+                }
             }
+            // TMDB's answer broke off after it began: the status is already sent, so the connection is cut, which the app
+            // reads as a failed request.
+            catch (Exception ex) when (ex is HttpRequestException or IOException && !context.RequestAborted.IsCancellationRequested)
+            { Interlocked.Increment(ref failures); context.Abort(); }
         }
     }
-
     // Addresses are kept only as hashes, and only until the hour's line is written.
     void Count(HttpContext context)
     {

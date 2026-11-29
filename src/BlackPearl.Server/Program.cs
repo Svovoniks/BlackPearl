@@ -78,6 +78,13 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = 429;
     options.OnRejected = (rejected, _) =>
     {
+        // A relayed TMDB request over its limit is still the relay's answer: marked, with when to come back, so the app backs off
+        // rather than taking it for a server without the relay (TmdbRelay.cs).
+        if (rejected.HttpContext.Request.Path.StartsWithSegments("/tmdb"))
+        {
+            rejected.HttpContext.Response.Headers[BlackPearl.Core.TmdbRelay.Header] = "tmdb";
+            rejected.HttpContext.Response.Headers.RetryAfter = "1";
+        }
         Interlocked.Increment(ref rateLimited);
         var now = Environment.TickCount64; var last = Volatile.Read(ref rateLimitLogged);
         if ((last == 0 || now - last >= 60000) && Interlocked.CompareExchange(ref rateLimitLogged, now, last) == last)

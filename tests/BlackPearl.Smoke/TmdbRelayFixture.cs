@@ -12,7 +12,7 @@ static class TmdbRelayFixture
     // TMDB's hosts refuse connections, the way a network that blocks them does; the relay answers for them.
     private sealed class Network : HttpMessageHandler
     {
-        public bool Blocked = true, RelayUp = true, RelayMarks = true;
+        public bool Blocked = true, RelayUp = true, RelayMarks = true, RelayCannotReach;
         public readonly List<string> Requests = [];
         public readonly List<string?> RelayAuthorization = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -30,6 +30,12 @@ static class TmdbRelayFixture
                 if (!RelayUp) throw new HttpRequestException(HttpRequestError.NameResolutionError, "No such host is known.", new SocketException((int)SocketError.HostNotFound));
                 lock (Requests) RelayAuthorization.Add(request.Headers.Authorization?.ToString());
                 if (!RelayMarks) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                if (RelayCannotReach)
+                {
+                    var unreachable = new HttpResponseMessage(HttpStatusCode.BadGateway);
+                    unreachable.Headers.Add(TmdbRelay.Header, TmdbRelay.Unreachable);
+                    return Task.FromResult(unreachable);
+                }
                 return Task.FromResult(Answer(uri, relayed: true));
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
@@ -59,7 +65,11 @@ static class TmdbRelayFixture
             await Fallback(check);
             if (serverDll is not null) await Server(sdk, serverDll, directory, check);
         }
-        finally { TmdbRelay.Configure(null, true); TmdbRelay.ResetForCheck(); TmdbRelay.Stick = TimeSpan.FromHours(1); TmdbRelay.Rest = TimeSpan.FromMinutes(5); }
+        finally
+        {
+            TmdbRelay.Configure(null, true); TmdbRelay.ResetForCheck(); TmdbRelay.Stick = TimeSpan.FromHours(1); TmdbRelay.Rest = TimeSpan.FromMinutes(5);
+            try { Directory.Delete(directory, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     private static async Task Fallback(Action<bool, string> check)
@@ -137,6 +147,14 @@ static class TmdbRelayFixture
             "relay: a server without it is read as no relay, not as TMDB's 404");
         network.RelayMarks = true;
 
+        // A server that can't reach TMDB either is no help: read as no relay, so Settings never claims it works.
+        TmdbRelay.ResetForCheck(); network.RelayCannotReach = true; network.Clear();
+        Exception? neither = null;
+        try { await Get(http, search); } catch (Exception ex) { neither = ex; }
+        check(neither is HttpRequestException { StatusCode: null, HttpRequestError: HttpRequestError.ConnectionError } && TmdbRelay.State == TmdbRelayState.Unreachable,
+            "relay: a server that can't reach TMDB either is read as no relay, and the direct error is reported");
+        network.RelayCannotReach = false;
+
         // A request that reached TMDB is not relayed, whatever it answered.
         TmdbRelay.ResetForCheck(); network.Clear(); network.Blocked = false;
         await Get(http, "https://api.themoviedb.org/3/tv/1?api_key=fixture-key");
@@ -197,12 +215,12 @@ static class TmdbRelayFixture
             static void Write(HttpListenerResponse response, string type, byte[] body) { response.ContentType = type; response.ContentLength64 = body.Length; response.OutputStream.Write(body); }
         });
 
-        async Task<(Process Process, string Url)> Start(bool on)
+        async Task<(Process Process, string Url)> Start(bool on, string? api = null)
         {
             var url = $"http://localhost:{FreePort()}";
             var start = new ProcessStartInfo(sdk) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             start.Environment["BLACKPEARL_DATA"] = Path.Combine(directory, on ? "server" : "server-off");
-            start.Environment["BLACKPEARL_TMDB_API"] = upstreamUrl; start.Environment["BLACKPEARL_TMDB_IMAGES"] = upstreamUrl;
+            start.Environment["BLACKPEARL_TMDB_API"] = api ?? upstreamUrl; start.Environment["BLACKPEARL_TMDB_IMAGES"] = upstreamUrl;
             if (!on) start.Environment["BLACKPEARL_TMDB_RELAY"] = "false";
             start.ArgumentList.Add(serverDll); start.ArgumentList.Add("--urls"); start.ArgumentList.Add(url);
             var process = Process.Start(start)!;
@@ -261,6 +279,14 @@ static class TmdbRelayFixture
             check(burst.All(x => x.IsSuccessStatusCode), "relay server: 50 relayed requests at once are not turned away by the room service's limit");
             foreach (var reply in burst) reply.Dispose();
             using (var stillRooms = await http.GetAsync(relay + "/health")) check(stillRooms.IsSuccessStatusCode, "relay server: relayed requests don't use up the address's room service allowance");
+            // Past the address's allowance, the relay still answers as the relay, so apps sharing an address back off rather than
+            // taking it for a server without one.
+            var flood = await Task.WhenAll(Enumerable.Range(0, 200).Select(i => http.GetAsync(relay + "/tmdb/3/tv/" + i + "?api_key=k1")));
+            check(flood.Any(x => x.StatusCode == HttpStatusCode.TooManyRequests) &&
+                flood.Where(x => x.StatusCode == HttpStatusCode.TooManyRequests).All(x => x.Headers.Contains(TmdbRelay.Header) && x.Headers.RetryAfter is not null),
+                "relay server: requests over the address's limit are turned away marked as the relay's, with when to come back");
+            foreach (var reply in flood) reply.Dispose();
+            await Task.Delay(2500);
 
             // The app end to end: TMDB refused, the relay on this server carries the search.
             using var blocked = new BlockedTmdb();
@@ -271,6 +297,18 @@ static class TmdbRelayFixture
                 "relay server: an app whose network refuses TMDB finds titles through its room server");
         }
         finally { try { server.Kill(true); } catch (Exception) { } server.Dispose(); }
+
+        // A server that can't reach TMDB either says so, which the app reads as no relay.
+        var (stranded, strandedUrl) = await Start(on: true, api: $"http://localhost:{FreePort()}/");
+        try
+        {
+            using var http = new HttpClient();
+            using var reply = await http.GetAsync(strandedUrl + "/tmdb/3/search/tv?query=x");
+            check(reply.StatusCode == HttpStatusCode.BadGateway && reply.Headers.TryGetValues(TmdbRelay.Header, out var marks) && marks.Single() == TmdbRelay.Unreachable,
+                "relay server: when it can't reach TMDB either, it answers 502 marked as unreachable");
+
+        }
+        finally { try { stranded.Kill(true); } catch (Exception) { } stranded.Dispose(); }
 
         var (off, offUrl) = await Start(on: false);
         try
