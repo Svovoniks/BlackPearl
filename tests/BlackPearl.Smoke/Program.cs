@@ -33,6 +33,14 @@ if (args.FirstOrDefault() == "--tmdb-live-probe")
     Console.WriteLine("PASS: bundled BlackPearl credential authenticates a live TMDB title search without a personal key."); return;
 }
 
+if (args.FirstOrDefault() == "--peer-media")
+{
+    var checks = 0;
+    await PeerMediaFixture.Run((condition, name) =>
+    { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); checks++; });
+    Console.WriteLine($"{checks} peer media checks passed."); return;
+}
+
 if (args.FirstOrDefault() == "--room-playback-status")
 {
     var checks = 0;
