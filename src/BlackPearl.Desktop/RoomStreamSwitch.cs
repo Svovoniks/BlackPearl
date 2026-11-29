@@ -5,21 +5,24 @@ using BlackPearl.Core;
 
 namespace BlackPearl.Desktop;
 
-// A viewer moving to a converted stream of the video it already plays: from the file, when whoever plays it chooses a
-// lower quality, or from another converted stream, when the quality or the tracks change. Opening the stream at once
-// stopped this viewer's picture for 3 to 4 seconds while its first pieces converted, and paused the room for everyone
-// meanwhile. Instead, what plays goes on playing while the pieces of the next few seconds are fetched, and the player
-// changes over where a piece begins. Every piece begins with a keyframe at its own time, so the player starts exactly
-// there, at the room's position: the picture holds for about a quarter of a second, and nobody else waits.
+// A viewer moving from the file it plays to a converted stream of it, when whoever plays it chooses a lower quality.
+// Opening the stream at once stopped this viewer's picture for 3 to 4 seconds while its first pieces converted, and
+// paused the room for everyone meanwhile. Instead, the file goes on playing while the pieces of the next few seconds are
+// fetched, and the player changes over where a piece begins. Every piece begins with a keyframe at its own time, so the
+// player starts exactly there, at the room's position: the last picture holds for under half a second, and nobody else
+// waits.
 public partial class MainWindow
 {
-    // The stream being prepared, and a stream the switch gave up on for this video (it then plays what it plays).
+    // The stream being prepared, and a stream the switch gave up on at one revision of the room's playback: the file then
+    // plays on, until a seek or another change of the playback tries again.
     private PreparedSwitch? streamSwitch;
-    private string? streamSwitchSkipped;
+    private (string Stream, long Revision)? streamSwitchSkipped;
     // How long the change takes, from taking the held picture to the next source's first; learned from each switch.
     private long switchLeadMs = 400, switchStartedAt, heldFrameSince;
     // The pieces around the moment of the change are fetched within this time, or the stream is opened as before.
     private const int SwitchPrepareMs = 30000;
+    // The free space the switch's piece store keeps on its drive; the checks raise it to have every piece turned down.
+    private long switchReserveBytes = StreamCache.ReserveBytes;
 
     private sealed class PreparedSwitch(RoomStream stream, SharedMedia media, RoomClient client, int generation)
     {
@@ -47,9 +50,12 @@ public partial class MainWindow
         var offered = snapshot.Media is { } media && snapshot.Stream is { } stream && stream.MediaId == media.Id ? stream : null;
         if (streamSwitch is { } pending && pending.Client != client) CancelStreamSwitch();
         if (offered is null || client.Identity?.Host == true) return false;
-        if (streamSwitchSkipped == offered.Id || streamSwitch?.Stream.Id == offered.Id) return true;
-        // Only a video that is already playing here, or paused, changes over; one still opening opens the stream instead.
-        if (offered.Preparing || offered.Segments <= 0 || !ready || player is null || nativeStopCount > 0 || audioPlayback || snapshot.Media!.Id != loadedMedia ||
+        if (streamSwitch?.Stream.Id == offered.Id) return true;
+        if (streamSwitchSkipped is { } skipped && skipped.Stream == offered.Id && skipped.Revision == target?.Revision) return true;
+        streamSwitchSkipped = null;
+        // Only the file, already playing here or paused, changes over; a video still opening opens the stream instead. Another
+        // converted stream is reopened as before: the streamer stops converting the old one, which soon runs out.
+        if (loadedStream is not null || offered.Preparing || offered.Segments <= 0 || !ready || player is null || nativeStopCount > 0 || audioPlayback || snapshot.Media!.Id != loadedMedia ||
             loadedStream == offered.Id || target?.MediaId != offered.MediaId ||
             player.State is LibVLCSharp.Shared.VLCState.Error or LibVLCSharp.Shared.VLCState.Ended or LibVLCSharp.Shared.VLCState.Stopped) return false;
         var prepared = new PreparedSwitch(offered, snapshot.Media, client, loadGeneration);
@@ -94,19 +100,20 @@ public partial class MainWindow
     {
         var stream = prepared.Stream; var token = prepared.Cancellation.Token; var client = prepared.Client;
         var began = Environment.TickCount64;
-        PlaybackDiagnostics.Record("stream-switch", new { state = "preparing", quality = stream.Quality, from = loadedStream is null ? "file" : "stream" });
+        PlaybackDiagnostics.Record("stream-switch", new { state = "preparing", quality = stream.Quality });
         try
         {
             // The pieces already downloaded for this stream, as after a reconnect, are used again.
             var kept = streamPieces is { } held && held.StreamId == stream.Id && held.Store.Segments == stream.Segments ? held.Store : null;
-            if (kept is null) prepared.Store = SegmentStore.TryCreate(StreamCacheDirectory, stream.Segments);
+            if (kept is null) prepared.Store = SegmentStore.TryCreate(StreamCacheDirectory, stream.Segments, switchReserveBytes);
             var store = kept ?? prepared.Store;
             prepared.Remote = new RemoteStream(stream, (resource, offset, count, ct) => client.ReadStreamAsync(stream, resource, offset, count, ct), store);
             prepared.Bridge = new MediaBridge();
             prepared.Url = await prepared.Bridge.StartAsync(prepared.Remote);
-            // Without a file for the pieces, the few kept in memory are what the player starts with.
+            // A piece read for this switch is held even where the store turned it down, as on a nearly full disk: the stream
+            // then keeps the last few in memory, and asking for it again would return at once, round and round.
             var fetched = new HashSet<int>();
-            bool Held(int index) => index >= stream.Segments || store?.Has(index) == true || store is null && fetched.Contains(index);
+            bool Held(int index) => index >= stream.Segments || fetched.Contains(index) || store?.Has(index) == true;
             async Task Fetch(params int[] indexes)
             {
                 foreach (var index in indexes)
@@ -125,11 +132,12 @@ public partial class MainWindow
                 }
                 if (target is not { } state || state.MediaId != prepared.Media.Id) return;
                 var position = SyncMath.TargetPosition(state, client.ServerNowMs);
-                // The player reads a stream's first piece when it opens it, before it goes to the start time.
+                // The player reads a stream's first piece when it opens it, before it goes to the start time. That piece is asked
+                // for first, so the converter goes on from the piece of the change to the next ones without starting over.
                 if (!state.Playing)
                 {
                     var at = (int)Math.Clamp(position / stream.SegmentMs, 0, stream.Segments - 1);
-                    if (!Held(at) || !Held(0)) { await FetchSafely(() => Fetch(at, 0)); continue; }
+                    if (!Held(at) || !Held(0)) { await FetchSafely(() => Fetch(0, at)); continue; }
                     prepared.StartMs = position; prepared.Paused = true;
                     break;
                 }
@@ -139,10 +147,10 @@ public partial class MainWindow
                 {
                     // The video ends before another piece of the stream begins: it ends as it plays.
                     PlaybackDiagnostics.Record("stream-switch", new { state = "near the end" });
-                    streamSwitchSkipped = stream.Id;
+                    streamSwitchSkipped = (stream.Id, state.Revision);
                     return;
                 }
-                if (!Held(next) || !Held(next + 1) || !Held(0)) { await FetchSafely(() => Fetch(next, next + 1, 0)); continue; }
+                if (!Held(next) || !Held(next + 1) || !Held(0)) { await FetchSafely(() => Fetch(0, next, next + 1)); continue; }
                 var boundary = (long)next * stream.SegmentMs;
                 // Waits for the moment the change begins. A pause, a seek or any other change of the room's playback plans again.
                 var revision = state.Revision;

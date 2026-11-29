@@ -443,40 +443,62 @@ static class StreamQualityChecks
             // The streamer chooses a lower quality again while the film plays. Opening the new stream at once stopped the
             // viewer's picture for seconds and paused the room for everyone. The viewer goes on playing the file while the
             // pieces of the next seconds are fetched, and changes over where one begins, at the room's position.
-            host.Send(new("playback", Data: Wire.Serialize(new PlaybackState(0, offered.MediaId, true, 10000, 0, Seek: true))));
-            await Task.Delay(300); HostReady();
-            await Wait(() => player.IsPlaying && player.Time is > 10500 and < 20000 && (bool)Field("ready")!, "the room seeks back, and the viewer plays the file there");
-            await Task.Delay(1000);
-            var lower = offered with { Id = Guid.NewGuid().ToString("N"), Quality = "720p", Height = 720, VideoKbps = StreamQuality.Find("720p")!.VideoKbps };
-            using var lowerStore = SegmentStore.TryCreate(Path.Combine(directory, "host-lower"), lower.Segments)!;
-            using var lowerConverter = new StreamConverter(ffmpeg!, new StreamInput(film, probe, 0, null), lower, lowerStore);
-            var revision = host.Snapshot!.Playback!.Revision;
-            host.HostedStream = lowerConverter; host.Send(new("stream", Data: Wire.Serialize(lower)));
-            await Wait(() => Field("streamSwitch") is not null, "the viewer prepares the new stream");
-            check(Field("bridge") is MediaBridge { PlaysConvertedStream: false } && Field("loadedStream") is null && player.IsPlaying, "and goes on playing the file meanwhile");
-            var heldShown = 0L; var heldSince = 0L; System.Windows.Media.Imaging.BitmapSource? held = null; var roomPaused = false;
-            var heldFrame = Control<System.Windows.Controls.Image>("HeldFrame");
-            var switching = Stopwatch.StartNew();
-            while ((string?)Field("loadedStream") != lower.Id || !(bool)Field("ready")!)
+            await SwitchToLower("720p", "8-held-frame.png", fullDisk: false);
+            // With the disk short of space the pieces' file turns every piece down, and the stream keeps the last few in
+            // memory. Asking for a piece already read then returned at once, round and round on the window's thread, until
+            // the switch gave up after 30 seconds and paused the room.
+            typeof(MainWindow).GetField("switchReserveBytes", flags)!.SetValue(window, long.MaxValue / 4);
+            try { await SwitchToLower("480p", "9-held-frame-full-disk.png", fullDisk: true); }
+            finally { typeof(MainWindow).GetField("switchReserveBytes", flags)!.SetValue(window, StreamCache.ReserveBytes); }
+
+            async Task SwitchToLower(string quality, string shot, bool fullDisk)
             {
-                if (switching.Elapsed > TimeSpan.FromSeconds(45)) throw new TimeoutException("Timeout: the viewer changes over to the new stream");
-                if (host.Snapshot?.Playback is not { Playing: true, Stop: null } || host.Snapshot.Playback.Revision != revision) roomPaused = true;
-                if (heldFrame.Visibility == Visibility.Visible) { if (heldSince == 0) heldSince = Environment.TickCount64; held ??= heldFrame.Source as System.Windows.Media.Imaging.BitmapSource; }
-                await Task.Delay(10);
+                var label = fullDisk ? " (with the disk full)" : "";
+                host.Send(new("playback", Data: Wire.Serialize(new PlaybackState(0, offered.MediaId, true, 10000, 0, Seek: true))));
+                await Task.Delay(300); HostReady();
+                await Wait(() => player.IsPlaying && player.Time is > 10500 and < 20000 && (bool)Field("ready")!, "the room seeks back, and the viewer plays the file there" + label);
+                await Task.Delay(1000);
+                var lower = offered with { Id = Guid.NewGuid().ToString("N"), Quality = quality, Height = int.Parse(quality.TrimEnd('p')), VideoKbps = StreamQuality.Find(quality)!.VideoKbps };
+                using var lowerStore = SegmentStore.TryCreate(Path.Combine(directory, "host-" + quality), lower.Segments)!;
+                using var lowerConverter = new StreamConverter(ffmpeg!, new StreamInput(film, probe, 0, null), lower, lowerStore);
+                var revision = host.Snapshot!.Playback!.Revision;
+                host.HostedStream = lowerConverter; host.Send(new("stream", Data: Wire.Serialize(lower)));
+                await Wait(() => Field("streamSwitch") is not null, "the viewer prepares the new stream" + label);
+                check(Field("bridge") is MediaBridge { PlaysConvertedStream: false } && Field("loadedStream") is null && player.IsPlaying, "and goes on playing the file meanwhile" + label);
+                var heldShown = 0L; var heldSince = 0L; System.Windows.Media.Imaging.BitmapSource? held = null; var roomPaused = false;
+                var heldFrame = Control<System.Windows.Controls.Image>("HeldFrame");
+                var switching = Stopwatch.StartNew();
+                while ((string?)Field("loadedStream") != lower.Id || !(bool)Field("ready")!)
+                {
+                    if (switching.Elapsed > TimeSpan.FromSeconds(45)) throw new TimeoutException("Timeout: the viewer changes over to the new stream");
+                    if (host.Snapshot?.Playback is not { Playing: true, Stop: null } || host.Snapshot.Playback.Revision != revision) roomPaused = true;
+                    if (heldFrame.Visibility == Visibility.Visible) { if (heldSince == 0) heldSince = Environment.TickCount64; held ??= heldFrame.Source as System.Windows.Media.Imaging.BitmapSource; }
+                    await Task.Delay(10);
+                }
+                check(true, $"the viewer changes over to the new stream{label} ({switching.ElapsedMilliseconds} ms after it was offered)");
+                while (heldFrame.Visibility == Visibility.Visible && Environment.TickCount64 - heldSince < 5000) await Task.Delay(10);
+                if (heldSince > 0) heldShown = Environment.TickCount64 - heldSince;
+                if (held is not null) { var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder(); encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(held)); using var file = File.Create(Path.Combine(shots, shot)); encoder.Save(file); }
+                check(held is { PixelWidth: > 100 } && heldShown is > 0 and < 3000, $"the file's last picture is shown while the player changes over{label} ({heldShown} ms, {held?.PixelWidth}x{held?.PixelHeight})");
+                if (fullDisk) check(Field("streamPieces") is ValueTuple<string, SegmentStore> full && full.Item1 == lower.Id && full.Item2.Count == 0, "the pieces' file took none of the stream's pieces");
+                await Task.Delay(2500);
+                // A converted stream's time moves on about once a second; the room's sync reads it through its own estimate.
+                long Offset() => ((PlaybackPosition)Field("playbackPosition")!).Estimate(player.Time, player.IsPlaying, player.Rate, Environment.TickCount64) -
+                    SyncMath.TargetPosition(host.Snapshot!.Playback!, host.ServerNowMs);
+                var first = Offset(); var settled = first; var settling = Stopwatch.StartNew();
+                Console.WriteLine($"Switch to {lower.Quality}: player {first:+#;-#;0} ms from the room 2.5 s after the change ({player.Time} ms last reported); the change took about {Field("switchLeadMs")} ms");
+                // An opening slower than the one planned for, as on a busy PC, starts the stream a few hundred milliseconds
+                // late; the room's sync then plays a little faster until it is back, as with any small drift, without a seek.
+                while (Math.Abs(settled) >= 300 && settling.Elapsed < TimeSpan.FromSeconds(10)) { await Task.Delay(250); settled = Offset(); }
+                if (host.Snapshot!.Playback is not { Playing: true, Stop: null } || host.Snapshot.Playback.Revision != revision) roomPaused = true;
+                check(!roomPaused, "the room plays on for everyone while the viewer changes over" + label);
+                check(Field("bridge") is MediaBridge { PlaysConvertedStream: true } && player.IsPlaying && Math.Abs(first) < 1200 && Math.Abs(settled) < 300,
+                    $"the viewer plays the new stream at the room's position{label} ({first:+#;-#;0} ms after 2.5 s, {settled:+#;-#;0} ms after {2500 + settling.ElapsedMilliseconds} ms)");
+                // The streamer goes back to the file before its converter closes.
+                host.HostedStream = null; host.Send(new("stream"));
+                await Wait(() => Field("bridge") is MediaBridge { PlaysConvertedStream: false } && (bool)Field("ready")! && Field("loadedStream") is null, "when the stream is withdrawn the viewer opens the file again" + label);
+                HostReady();
             }
-            check(true, $"the viewer changes over to the new stream ({switching.ElapsedMilliseconds} ms after it was offered)");
-            while (heldFrame.Visibility == Visibility.Visible && Environment.TickCount64 - heldSince < 5000) await Task.Delay(10);
-            if (heldSince > 0) heldShown = Environment.TickCount64 - heldSince;
-            if (held is not null) { var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder(); encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(held)); using var file = File.Create(Path.Combine(shots, "8-held-frame.png")); encoder.Save(file); }
-            check(held is { PixelWidth: > 100 } && heldShown is > 0 and < 3000, $"the file's last picture is shown while the player changes over ({heldShown} ms, {held?.PixelWidth}x{held?.PixelHeight})");
-            await Task.Delay(2500);
-            var roomAt = SyncMath.TargetPosition(host.Snapshot!.Playback!, host.ServerNowMs);
-            if (host.Snapshot.Playback is not { Playing: true, Stop: null } || host.Snapshot.Playback.Revision != revision) roomPaused = true;
-            // A converted stream's time moves on about once a second; the room's sync reads it through its own estimate.
-            var estimated = ((PlaybackPosition)Field("playbackPosition")!).Estimate(player.Time, player.IsPlaying, player.Rate, Environment.TickCount64);
-            Console.WriteLine($"Switch to {lower.Quality}: room at {roomAt} ms, player at {estimated} ms ({player.Time} ms last reported); change took about {Field("switchLeadMs")} ms");
-            check(!roomPaused, "the room plays on for everyone while the viewer changes over");
-            check(Field("bridge") is MediaBridge { PlaysConvertedStream: true } && player.IsPlaying && Math.Abs(estimated - roomAt) < 500, $"the viewer plays the new stream at the room's position ({estimated - roomAt:+#;-#;0} ms)");
         }
         finally
         {
