@@ -2686,6 +2686,9 @@ public partial class MainWindow : Window
             OpenFileHandoff.Release();
             // Not while another window of this library is open: it takes the phones over instead, or starts the host
             // itself as it closes. Two windows letting go at once may both start it; the host runs once per library.
+            // Asking opens the library's mutex for an instant, so two windows asking at the same moment can each see the
+            // other's question as a window: one that sees another open asks again a moment later.
+            if (keepPhones && PhoneHost.AppOpen) await Task.Delay(500);
             if (keepPhones && !PhoneHost.AppOpen) PhoneHost.Start();
             pictureInPictureWindow?.Close();
             Video.MediaPlayer = null;

@@ -71,10 +71,11 @@ reason telling which side to update. `/health` lists `"remote":1` when the serve
 One connection holds a PC id at a time, so only one BlackPearl process of a library connects. Starting BlackPearl
 again opens another window on the same library, for a second video; only the window that holds the library (the one
 videos opened from Explorer go to) runs the phone remote, and Settings › Profile in the others says so. When that
-window closes, the next one takes the library over within two seconds and connects, and the phone host doesn't start
-while a window is still open. A copy of the library on another PC has the same id: the PC that is replaced waits a
-minute before taking the id back, and twice as long each time it is replaced again, up to half an hour, so two copies
-left open don't take the phones from each other every minute.
+window closes, the next one takes the library over within two seconds and connects. The phone host starts only once
+no window is left: the last window to close starts it. A copy of the library on another PC has the same id: the PC
+that is replaced waits a minute before taking the id back, and twice as long each time it is replaced again, up to
+half an hour, so two copies left open don't take the phones from each other every minute. A PC that kept the id for
+over an hour before being replaced waits a minute again.
 
 Limits: 8 phone connections per PC at a time, and the same message rate limits as rooms.
 
