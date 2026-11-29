@@ -81,6 +81,8 @@ static class FollowingChecks
         var enabled = Logical<CheckBox>(content.Content).First();
         check(enabled.IsChecked == true && Logical<RadioButton>(content.Content).First(x => (string)x.Content == "Ask me first").IsChecked == true, "auto-download is on and asks first");
 
+        BackgroundRelay(store, check);
+
         // A countdown notification's Review link pauses the countdown; the app then opens at Downloads.
         FollowStore.Update(store, "show-follow-check", x => x with { Episodes = [x.Episodes[0] with { StartAt = Wire.Now + 300_000 }] });
         check(!BackgroundFollow.Activate(FollowNotifications.Link(FollowSystem.Scheme, "open", token)) &&
@@ -133,5 +135,32 @@ static class FollowingChecks
         store.Save(file with { Available = false }); store.RemoveUnavailable([file.Id]); folders.Remove(root);
         Await(Call("RefreshLibrary"));
         Call("ShowPage", "Library");
+    }
+
+    // The hourly background check looks up seasons on TMDB, so it sets up the relay from the library's settings as the window
+    // does. With auto-download off it stops right after reading the library, which is where that happens. The store must be
+    // the library at Program.DataDirectory. Also on its own: --background-relay.
+    internal static void BackgroundRelay(LibraryStore store, Action<bool, string> check)
+    {
+        var followSettings = FollowStore.Settings(store);
+        var savedServer = store.Setting("server"); var savedRelay = store.Setting("tmdb-relay");
+        try
+        {
+            FollowStore.SaveSettings(store, followSettings with { Enabled = false });
+            store.Setting("server", "https://relay-check.example"); store.Setting("tmdb-relay", "true");
+            TmdbRelay.Configure(null, false);
+            BackgroundFollow.CheckAsync(default).GetAwaiter().GetResult();
+            var configured = TmdbRelay.Server == "https://relay-check.example" && TmdbRelay.Allowed;
+            store.Setting("tmdb-relay", "false"); TmdbRelay.Configure(null, true);
+            BackgroundFollow.CheckAsync(default).GetAwaiter().GetResult();
+            check(configured && TmdbRelay.Server == "https://relay-check.example" && !TmdbRelay.Allowed,
+                "the background episode check reaches TMDB through the room server as the window does, and follows the switch");
+        }
+        finally
+        {
+            FollowStore.SaveSettings(store, followSettings);
+            store.Setting("server", savedServer ?? ""); store.Setting("tmdb-relay", savedRelay ?? "");
+            ServerSettings.ConfigureTmdbRelay(store);
+        }
     }
 }

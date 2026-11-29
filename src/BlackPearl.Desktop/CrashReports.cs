@@ -289,7 +289,8 @@ public static class CrashReports
     // TMDB, and how, which the failure reports alone no longer show once the relay carries their lookups.
     private static void TmdbRelayed(TmdbRelayReport report)
     {
-        if (!enabled) return;
+        // Only the window's: the hourly background check is a run of its own, and would send one an hour.
+        if (!enabled || process != "app") return;
         SentrySdk.CaptureMessage("TMDB reached through the room server's relay", scope =>
         {
             scope.Level = SentryLevel.Info;

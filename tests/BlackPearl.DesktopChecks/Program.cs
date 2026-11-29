@@ -38,6 +38,13 @@ static class Program
             Console.WriteLine($"{cacheChecks} crash report cache checks passed."); return;
         }
         Environment.SetEnvironmentVariable("BLACKPEARL_FOLLOW_SYSTEM", "off");
+        if (args.FirstOrDefault() == "--background-relay")
+        {
+            // The background episode check's TMDB relay set-up on its own, on the library BLACKPEARL_DATA names.
+            var relayChecks = 0;
+            FollowingChecks.BackgroundRelay(new LibraryStore(BlackPearl.Desktop.Program.DataDirectory), (condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); relayChecks++; });
+            Console.WriteLine($"{relayChecks} background relay checks passed."); return;
+        }
         // A window closed here never starts the phone host or changes Windows' sign-in entry, even on a scratch copy of a
         // library with the phone remote on, whose phones would otherwise reach the copy.
         Environment.SetEnvironmentVariable("BLACKPEARL_PHONE_HOST", "off");

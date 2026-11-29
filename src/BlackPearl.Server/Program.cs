@@ -73,6 +73,8 @@ if (builder.Configuration[AppEnvironment.Prefix + "SENTRY_DSN"] is { Length: > 0
     });
 // Requests over the limit are counted, and logged at most once a minute, so a flood can't flood the log as well.
 long rateLimited = 0, rateLimitLogged = 0;
+// Whether /tmdb is served (TmdbRelay.cs), read here as well because the rate limits are set up before the app is built.
+var tmdbRelayOn = !string.Equals(builder.Configuration[AppEnvironment.Prefix + "TMDB_RELAY"] is { Length: > 0 } relaySetting ? relaySetting : builder.Configuration[AppEnvironment.FormerPrefix + "TMDB_RELAY"], "false", StringComparison.OrdinalIgnoreCase);
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = 429;
@@ -80,7 +82,7 @@ builder.Services.AddRateLimiter(options =>
     {
         // A relayed TMDB request over its limit is still the relay's answer: marked, with when to come back, so the app backs off
         // rather than taking it for a server without the relay (TmdbRelay.cs).
-        if (rejected.HttpContext.Request.Path.StartsWithSegments("/tmdb"))
+        if (tmdbRelayOn && rejected.HttpContext.Request.Path.StartsWithSegments("/tmdb"))
         {
             rejected.HttpContext.Response.Headers[BlackPearl.Core.TmdbRelay.Header] = "tmdb";
             rejected.HttpContext.Response.Headers.RetryAfter = "1";
@@ -95,7 +97,7 @@ builder.Services.AddRateLimiter(options =>
     // A library scan relayed to TMDB asks many times a second, so /tmdb has its own, larger allowance per address: a burst of
     // 60, then 30 a second, with a short queue the app's pacing rarely reaches.
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-        ctx.Request.Path.StartsWithSegments("/tmdb")
+        tmdbRelayOn && ctx.Request.Path.StartsWithSegments("/tmdb")
             ? RateLimitPartition.GetTokenBucketLimiter("tmdb " + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
                 _ => new TokenBucketRateLimiterOptions { TokenLimit = 60, TokensPerPeriod = 30, ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 60, AutoReplenishment = true })
             : RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",

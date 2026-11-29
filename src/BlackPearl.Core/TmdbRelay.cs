@@ -41,6 +41,8 @@ public static class TmdbRelay
     public static TmdbRelayState State { get; private set; }
     /// <summary>The room server the relay is on, as <see cref="Configure"/> set it.</summary>
     public static string? Server { get { lock (gate) return server; } }
+    /// <summary>Whether the relay may be used, as <see cref="Configure"/> set it.</summary>
+    public static bool Allowed { get { lock (gate) return allowed; } }
     /// <summary>Raised on any thread when <see cref="State"/> changes.</summary>
     public static event Action? Changed;
     /// <summary>Called once an app run, the first time the relay carries TMDB. The desktop app sends it as a crash report.</summary>
