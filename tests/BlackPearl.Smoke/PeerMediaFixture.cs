@@ -56,6 +56,68 @@ static class PeerMediaFixture
             cancellation.Cancel(); await pump;
         }
         await SendWhileDisposed(check);
+        await FileBesideConversion(check);
+    }
+    // A viewer changing to a lower quality fetches the converted stream's pieces while the file plays on. A piece that is
+    // still converting is answered only after the converter's few seconds, then asked for again. The host answered its
+    // reads strictly in the order they came, so the file's reads waited behind each of those: on 2026-11-29 a viewer's file
+    // fell from 9-15 Mbit/s to about 1 Mbit/s the moment the switch began, and the room stalled for 85 seconds. Here the
+    // viewer reads the file in order, as the player does, while asking again and again for a piece that never converts.
+    private static async Task FileBesideConversion(Action<bool, string> check)
+    {
+        using var host = new PeerTransport([]); using var guest = new PeerTransport([]);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var signals = Channel.CreateUnbounded<Action>();
+        host.Signal += (type, data) => signals.Writer.TryWrite(() => guest.ReceiveSignal(type, data));
+        guest.Signal += (type, data) => signals.Writer.TryWrite(() => host.ReceiveSignal(type, data));
+        var pump = Task.Run(async () => { try { await foreach (var action in signals.Reader.ReadAllAsync(cancellation.Token)) action(); } catch (OperationCanceledException) { } });
+        var file = new BytesSource(); var converting = new Converting();
+        host.ResolveMedia = id => id == file.Media.Id ? file : id == converting.Media.Id ? converting : null;
+        host.StartOffer();
+        await Task.WhenAll(host.Ready, guest.Ready).WaitAsync(cancellation.Token);
+
+        async Task<(long Bytes, long SlowestMs)> ReadFile(TimeSpan length)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew(); long bytes = 0, slowest = 0;
+            while (clock.Elapsed < length)
+            {
+                var began = clock.ElapsedMilliseconds;
+                // Four reads at a time, as the player's input keeps a few on their way.
+                var reads = Enumerable.Range(0, 4).Select(i => guest.ReadAsync(file.Media.Id, i % 2 * 32768, 32768, cancellation.Token)).ToArray();
+                await Task.WhenAll(reads);
+                bytes += reads.Length * 32768; slowest = Math.Max(slowest, clock.ElapsedMilliseconds - began);
+            }
+            return (bytes, slowest);
+        }
+        var alone = await ReadFile(TimeSpan.FromSeconds(4));
+        using var asking = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+        var piece = Task.Run(async () =>
+        {
+            while (!asking.IsCancellationRequested)
+                try { await guest.ReadAsync(converting.Media.Id, 0, 8, asking.Token); }
+                catch (PeerBusyException) { await Task.Delay(100, asking.Token); }
+        });
+        await Task.Delay(300);
+        var beside = await ReadFile(TimeSpan.FromSeconds(12));
+        asking.Cancel();
+        try { await piece; } catch (OperationCanceledException) { }
+        Console.WriteLine($"File reads: {alone.Bytes * 8 / 4 / 1000} kbit/s alone (slowest {alone.SlowestMs} ms), {beside.Bytes * 8 / 12 / 1000} kbit/s beside a piece still converting (slowest {beside.SlowestMs} ms); the piece was asked for {converting.Asked} times");
+        // At least a third of the rate the file had alone, and no read waiting a converter's answer.
+        check(converting.Asked >= 2 && beside.SlowestMs < 1000 && beside.Bytes / 12.0 >= alone.Bytes / 4.0 / 3,
+            $"a piece still converting does not hold up the file's reads behind it ({beside.SlowestMs} ms slowest, {converting.Asked} asks)");
+        cancellation.Cancel(); await pump;
+    }
+    // Like StreamConverter's piece: it answers after its few seconds that it is still converting.
+    private sealed class Converting : IMediaSource
+    {
+        public int Asked;
+        public SharedMedia Media { get; } = new("stream/converting/3/size", "", 8, ".ts");
+        public async Task<byte[]> ReadAsync(long offset, int count, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Asked);
+            await Task.Delay(5000, ct);
+            throw new PeerBusyException("That part of the stream is still being converted.");
+        }
     }
     // A send can pass the open check just before another thread disposes the transport, as when the room drops a member
     // while the app is sending them library pages. The channel then throws ObjectDisposedException, which callers such as

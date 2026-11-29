@@ -1778,7 +1778,7 @@ public partial class MainWindow : Window
         StartReadAhead();
         buffering.Recover(Environment.TickCount64);
         if (room is not null && !room.IsPeerRecovering && ready && buffering.Poll(target?.WantsPlayback == true, Environment.TickCount64))
-        { readyGeneration = -1; SendReadiness("buffering"); }
+        { readyGeneration = -1; SendReadiness("buffering"); FileStalledDuringSwitch(); }
         ReportReady();
         UpdateSessionControls();
         RefreshVolumeIndicator();
