@@ -46,7 +46,8 @@ contains the latest `origin/master` and has no uncommitted tracked changes.
 **Open or update a pull request** (default mode). The script rejects branches whose
 diff from `origin/master` touches anything other than release source paths:
 `sites`, `artifacts/`, `.tools/`, databases, credentials, local HTML reports,
-generated media, top-level dotfiles such as `.gitignore`, and `.github/` outside
+generated media, top-level dotfiles such as `.gitignore` (but not `.gitattributes` or the
+`.nomedia` library marker), and `.github/` outside
 `workflows/` are refused. Change those by hand, outside this flow. It picks a version above both the latest public release
 and `master`, and commits `Set version X` on the branch if needed. A branch that
 already has such a version keeps it across review rounds. The script pushes the
