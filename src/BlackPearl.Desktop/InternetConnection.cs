@@ -1,7 +1,6 @@
 using System.Diagnostics;
-using System.Net.Http;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using BlackPearl.Core;
 
 namespace BlackPearl.Desktop;
 
@@ -55,16 +54,6 @@ internal static class InternetConnection
         }
     }
 
-    /// <summary>A request that never reached the server: its name didn't resolve, no connection was made, or it timed out.
-    /// A server that answered, even with an error, did reach it.</summary>
-    internal static bool Unreached(Exception error)
-    {
-        for (Exception? e = error; e is not null; e = e.InnerException)
-        {
-            if (e is HttpRequestException { StatusCode: not null }) return false;
-            if (e is HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError }
-                or SocketException or TimeoutException) return true;
-        }
-        return false;
-    }
+    /// <summary>A request that never reached the server (<see cref="NetworkFailure.Unreached"/>).</summary>
+    internal static bool Unreached(Exception error) => NetworkFailure.Unreached(error);
 }

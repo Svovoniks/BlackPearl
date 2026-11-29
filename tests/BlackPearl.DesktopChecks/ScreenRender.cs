@@ -352,6 +352,14 @@ static class ScreenRender
             foreach (var section in new[] { "Plugins", "Downloads", "Profile", "Metadata", "Playback", "Appearance", "Updates" })
             {
                 Call("ShowPreferenceSection", section); await Capture($"{theme}-settings-{section.ToLowerInvariant()}");
+                // The TMDB relay's line under the providers, in each state that shows one.
+                if (section == "Metadata")
+                {
+                    var setRelay = typeof(BlackPearl.Core.TmdbRelay).GetMethod("Set", BindingFlags.NonPublic | BindingFlags.Static)!;
+                    foreach (var state in new[] { BlackPearl.Core.TmdbRelayState.Relayed, BlackPearl.Core.TmdbRelayState.Unreachable })
+                    { setRelay.Invoke(null, [state]); await Settle(300); await Capture($"{theme}-settings-metadata-relay-{state.ToString().ToLowerInvariant()}"); }
+                    setRelay.Invoke(null, [BlackPearl.Core.TmdbRelayState.Direct]); await Settle(300);
+                }
                 // The phone remote's pairing window, a separate window, when the library has the phone remote on.
                 if (section == "Profile" && typeof(MainWindow).GetField("phoneRemote", flags)!.GetValue(window) is not null)
                 {
