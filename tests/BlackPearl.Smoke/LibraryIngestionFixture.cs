@@ -81,6 +81,12 @@ static class LibraryIngestionFixture
             FileNames.AffectsLibrary(Path.Combine(root, "New Film 2025.mkv"), false, root: root), "changes inside a .nomedia folder don't start a library scan");
         check(FileNames.AffectsLibrary(mark, false, root: root) && FileNames.AffectsLibrary(mark, true, root: root), "adding or removing a .nomedia file starts a library scan");
         check(!FileNames.HiddenByNoMedia(chosenFilm, chosen), "a .nomedia file above the library folder doesn't hide it");
+        // A missing file in that chosen folder stays as unavailable with its progress, as in any other folder.
+        var chosenId = store.ByPath(chosenFilm)!.Id; store.Setting("position:" + chosenId, "2000"); File.Delete(chosenFilm);
+        await store.ScanAsync(roots);
+        check(store.Get(chosenId) is { Available: false } && store.Setting("position:" + chosenId) == "2000",
+            "a missing file in a library folder chosen inside a .nomedia folder keeps its record and progress");
+        await File.WriteAllBytesAsync(chosenFilm, [0]);
         File.Delete(mark);
         await store.ScanAsync(roots);
         check(store.All().Count == 4, "removing the .nomedia file lists the folder's videos again");

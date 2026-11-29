@@ -909,8 +909,9 @@ public sealed partial class LibraryStore
                     // hidden; a clip the parser no longer counts as a show's becomes a hidden extra again.
                     var root = roots.Where(r => IsWithin(stored.Path, r.Path)).OrderByDescending(r => r.Path.Length).FirstOrDefault();
                     var extra = stored.IsExtra || FileNames.IsExtra(stored.Path, root?.Path) && (!stored.IsBonus || FileNames.Parse(stored.Path, root?.Kind ?? "Mixed", root?.Path).IsExtra);
-                    // One in a folder marked ".nomedia" leaves the library, as one in an excluded folder does.
-                    var unlisted = hidden.Any(folder => IsWithin(stored.Path, folder));
+                    // One in a folder marked ".nomedia" leaves the library, as one in an excluded folder does. Only marks in its own
+                    // library folder count: a library folder chosen inside a marked one keeps a missing file's record and progress.
+                    var unlisted = root is not null && hidden.Any(folder => IsWithin(stored.Path, folder) && IsWithin(folder, root.Path));
                     var missing = stored with { IsExtra = extra, Available = !unlisted && extra && File.Exists(stored.Path) };
                     if (missing != stored) { Save(missing); changes++; }
                     if (unlisted) notVideos.Add(stored.Id);
@@ -1101,14 +1102,15 @@ public static partial class FileNames
         var extension = System.IO.Path.GetExtension(path);
         if (InPackageFolder(path)) return false;
         if (System.IO.Path.GetFileName(path).Equals(NoMediaFile, StringComparison.OrdinalIgnoreCase)) return true;
-        if (root is not null && HiddenByNoMedia(path, root)) return false;
-        if (MusicFiles.Extensions.Contains(extension)) return music;
+        // Looked for only once a change would otherwise count, so other files' changes cost no more than before.
+        bool Shown() => root is null || !HiddenByNoMedia(path, root);
+        if (MusicFiles.Extensions.Contains(extension)) return music && Shown();
         // Saving TypeScript source often renames a temporary file onto it.
-        if (!deleted && IsTransportStreamName(path)) return ReadTransportStream(path) != false;
-        if (Extensions.Contains(extension)) return true;
+        if (!deleted && IsTransportStreamName(path)) return Shown() && ReadTransportStream(path) != false;
+        if (Extensions.Contains(extension)) return Shown();
         // A deleted folder can no longer be checked, so only skip names that look like a known non-video file.
-        if (deleted) return !IgnoredChanges.Contains(extension);
-        return Directory.Exists(path);
+        if (deleted) return !IgnoredChanges.Contains(extension) && Shown();
+        return Directory.Exists(path) && Shown();
     }
     private const string PlainExtras = @"(?:bd |dvd )?extras|trailers|featurettes|behind the scenes";
     // These are also ordinary names for a person, a show or a film, so they only count inside a folder that holds a title's videos or seasons.
