@@ -265,6 +265,26 @@ static class PhoneRemoteFixture
             check(twin.ServerReady && !host.ServerReady, "the two copies don't keep replacing each other");
         }
         check(await Until(() => host.ServerReady, 15000), "the first copy takes the phone remote back once the other has gone");
+        // Two copies that both stay open took the PC's id from each other every minute for hours, each phone connection
+        // going to whichever had it. Each wait after being replaced again is twice the last.
+        check(PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 1) == TimeSpan.FromMinutes(1)
+            && PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 3) == TimeSpan.FromMinutes(4)
+            && PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 6) == TimeSpan.FromMinutes(30)
+            && PhoneRemoteHost.ReplacedDelay(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(30), 1000) == TimeSpan.FromMinutes(30),
+            "a copy replaced again and again waits twice as long each time, up to half an hour");
+        {
+            var pairKey = PersistentRooms.NewKey();
+            PhoneRemoteHost Copy(string name) => new(new PhoneRemoteOptions { Server = url, HostKey = pairKey, PcName = name, AppVersion = "0.0.0-test", Store = new MemoryStore(),
+                ReplacedWait = TimeSpan.FromSeconds(2) });
+            using var first = Copy("First");
+            first.Start();
+            check(await Until(() => first.ServerReady, 10000), "a copy reaches the room server on its own");
+            using var second = Copy("Second");
+            second.Start();
+            check(await Until(() => first.Status.Contains("again in 2 seconds", StringComparison.Ordinal), 10000)
+                && await Until(() => first.Status.Contains("again in 4 seconds", StringComparison.Ordinal), 15000),
+                "two copies that both stay open take the phone remote from each other less and less often");
+        }
 
         await using (var removed = await FakePhone.Connect(url, pcId, phoneId, secret))
             check(await removed.Rejection() == "unknown-phone", "a removed phone is told it was removed");

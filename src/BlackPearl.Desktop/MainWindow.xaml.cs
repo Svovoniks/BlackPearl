@@ -2631,7 +2631,7 @@ public partial class MainWindow : Window
         InitializeCaption(new WindowInteropHelper(this).Handle);
         InitializePictureInPicture(new WindowInteropHelper(this).Handle);
         InitializeMediaControls();
-        SyncPhoneRemote(); SyncPhoneHostStartup();
+        SyncPhoneRemote(); SyncPhoneHostStartup(); WaitForLibrary();
         if (Application.Current is { } app) app.SessionEnding += (_, _) => sessionEndingAt = Environment.TickCount64;
         ApplyTitleBarTheme();
         Activated += (_, _) => ApplyTitleBarTheme();
@@ -2684,7 +2684,8 @@ public partial class MainWindow : Window
         {
             // Playback position and the room session are saved; a video opened now can start its own window.
             OpenFileHandoff.Release();
-            if (keepPhones) PhoneHost.Start();
+            // Not while another window of this library is open: it takes the phones over instead.
+            if (keepPhones && !PhoneHost.AppOpen) PhoneHost.Start();
             pictureInPictureWindow?.Close();
             Video.MediaPlayer = null;
             var native = player; var engine = vlc; player = null; vlc = null;

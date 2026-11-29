@@ -164,8 +164,10 @@ public sealed class PhoneRemoteOptions
     public required IPairedPhoneStore Store { get; init; }
     // Whether paired phones may start videos and change queues on their own; sent in welcome.
     public bool CanStart { get; init; } = true;
-    // How long a PC replaced by another copy of its library waits before taking the phone remote back.
+    // How long a PC replaced by another copy of its library waits before taking the phone remote back. Each time it is
+    // replaced again before anything else ends its link, it waits twice as long, up to ReplacedWaitLimit.
     public TimeSpan ReplacedWait { get; init; } = TimeSpan.FromMinutes(1);
+    public TimeSpan ReplacedWaitLimit { get; init; } = TimeSpan.FromMinutes(30);
     // What this PC offers beyond the remote, sent in welcome: "library" (browse), "watch" (play on the phone). Every PC
     // also lists "ping" (PHONE-REMOTE.md, "Checking the link").
     public IReadOnlyList<string> Features { get; init; } = [];
@@ -502,9 +504,15 @@ public sealed class PhoneRemoteHost : IDisposable
             kind = signal.Kind is "sdp" or "ice" ? signal.Kind : "other", reason });
     }
 
+    // The wait after being replaced [times] times in a row: two copies of a library that both keep running then take the
+    // PC's id from each other less and less often, rather than every minute for as long as both are open.
+    public static TimeSpan ReplacedDelay(TimeSpan first, TimeSpan limit, int times) =>
+        TimeSpan.FromTicks(Math.Min(limit.Ticks, first.Ticks * (1L << Math.Clamp(times - 1, 0, 20))));
+
     private async Task RunAsync(CancellationToken ct)
     {
         var delay = TimeSpan.FromSeconds(1);
+        var replacedInARow = 0;
         while (!ct.IsCancellationRequested)
         {
             bool refused = false, replaced = false;
@@ -545,10 +553,12 @@ public sealed class PhoneRemoteHost : IDisposable
                                 break;
                             // This PC's id connected again from elsewhere: another BlackPearl with this library, such as a
                             // copy of it on another PC. Taking the id straight back would have the two replace each
-                            // other every second, so this one waits.
+                            // other every second, so this one waits, and longer each time it is replaced again. Windows of
+                            // one library on this PC don't get here: only the one holding the library runs the remote.
                             case "closed":
                                 replaced = true;
-                                ServerState("replaced", "Another BlackPearl with this library is using the phone remote. This one tries again in a minute.", false);
+                                var wait = ReplacedDelay(options.ReplacedWait, options.ReplacedWaitLimit, ++replacedInARow);
+                                ServerState("replaced", "Another BlackPearl with this library is using the phone remote. This one tries again in " + Minutes(wait) + ".", false);
                                 break;
                         }
                     }
@@ -567,11 +577,15 @@ public sealed class PhoneRemoteHost : IDisposable
                     : "Can't reach the room server. Phones can't connect until it's back.", false, PhoneRemoteDiagnostics.Describe(ex));
             }
             catch (ArgumentException ex) { ServerState("invalid-address", ex.Message, false); refused = true; }
-            try { await Task.Delay(refused ? TimeSpan.FromMinutes(2) : replaced ? options.ReplacedWait : delay, ct); }
+            if (!replaced) replacedInARow = 0;
+            try { await Task.Delay(refused ? TimeSpan.FromMinutes(2) : replaced ? ReplacedDelay(options.ReplacedWait, options.ReplacedWaitLimit, replacedInARow) : delay, ct); }
             catch (OperationCanceledException) { break; }
             delay = TimeSpan.FromSeconds(Math.Min(60, delay.TotalSeconds * 2));
         }
     }
+
+    private static string Minutes(TimeSpan wait) => wait.TotalMinutes is var minutes and > 1.5 ? $"{Math.Round(minutes)} minutes"
+        : wait.TotalSeconds > 50 ? "a minute" : $"{Math.Max(1, Math.Round(wait.TotalSeconds))} seconds";
 
     private static readonly HttpClient health = new() { Timeout = TimeSpan.FromSeconds(10) };
     private async Task<bool> ServesRoomsOnly(CancellationToken ct)

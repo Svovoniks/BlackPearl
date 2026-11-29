@@ -138,6 +138,15 @@ if (args.FirstOrDefault() == "--filename-schemas")
     Console.WriteLine($"{checks} filename schema checks passed."); return;
 }
 
+// The diagnostics log on its own: --diagnostic-log.
+if (args.FirstOrDefault() == "--diagnostic-log")
+{
+    var checks = 0;
+    await DiagnosticLogFixture.Run(Path.GetFullPath("artifacts/diagnostic-log-" + Guid.NewGuid().ToString("N")), (condition, name) =>
+    { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); checks++; });
+    Console.WriteLine($"{checks} diagnostic log checks passed."); return;
+}
+
 if (args.FirstOrDefault() == "--metadata-diagnostics")
 {
     var checks = 0;

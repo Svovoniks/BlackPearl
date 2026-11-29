@@ -20,6 +20,39 @@ static class DiagnosticLogFixture
             check(files.SelectMany(ReadLines).All(line => { using var json = JsonDocument.Parse(line); return json.RootElement.GetProperty("kind").GetString() == "fixture"; }),
                 "rotation retains complete structured records");
         }
+        // Several BlackPearl processes write one log at once: two windows of the library, the phone host, the hourly
+        // episode check. Each kept its own place in the file and wrote over the other's lines, so a second window's
+        // first minutes were lost and lines were cut in half.
+        var sharedDirectory = Path.Combine(root, "shared");
+        await using (var first = new DiagnosticLog(sharedDirectory))
+        await using (var second = new DiagnosticLog(sharedDirectory))
+        {
+            for (var index = 0; index < 400; index++)
+            {
+                (index % 2 == 0 ? first : second).Record("fixture", new { index, detail = new string('x', 60) });
+                if (index % 25 == 0) await Task.WhenAll(first.FlushAsync(), second.FlushAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            await Task.WhenAll(first.FlushAsync(), second.FlushAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            var indexes = Indexes(ReadLines(Path.Combine(sharedDirectory, "diagnostics.jsonl")));
+            check(indexes is { } all && all.Order().SequenceEqual(Enumerable.Range(0, 400)), "two processes writing one diagnostics log keep every line whole and none overwritten");
+        }
+        // And one of them rotating the log doesn't make the other write into the rotated file or rotate it again at once.
+        var sharedRotation = Path.Combine(root, "shared-rotation");
+        await using (var first = new DiagnosticLog(sharedRotation, maximumBytes: 4096, retainedFiles: 4))
+        await using (var second = new DiagnosticLog(sharedRotation, maximumBytes: 4096, retainedFiles: 4))
+        {
+            for (var index = 0; index < 60; index++)
+            {
+                (index % 2 == 0 ? first : second).Record("fixture", new { index, detail = new string('x', 100) });
+                if (index % 5 == 0) await Task.WhenAll(first.FlushAsync(), second.FlushAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            await Task.WhenAll(first.FlushAsync(), second.FlushAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            var files = Directory.GetFiles(sharedRotation);
+            var indexes = Indexes(files.SelectMany(ReadLines).ToArray());
+            check(files.All(path => new FileInfo(path).Length <= 4096) && indexes is { } kept && kept.Distinct().Count() == kept.Length && kept.Contains(59)
+                && Enumerable.Range(kept.Min(), 60 - kept.Min()).All(kept.Contains),
+                "two processes rotating one diagnostics log keep its size limit and every line since the oldest one kept");
+        }
         // The latest entries also stay in memory, for crash reports: the newest 256, oldest first.
         await using (var log = new DiagnosticLog(Path.Combine(root, "recent")))
         {
@@ -47,6 +80,17 @@ static class DiagnosticLogFixture
         check(ReportText.Scrub("Invitation 0123456789ABCDEF01234567 expired") == "Invitation <id> expired", "crash reports drop invitations and keys");
         check(ReportText.Scrub("Index was outside the bounds of the array.") == "Index was outside the bounds of the array." && ReportText.Scrub("Took 12:34:56") == "Took 12:34:56",
             "crash reports keep ordinary error text and times");
+    }
+    // Each line's data.index, or null when a line isn't a whole record.
+    private static int[]? Indexes(string[] lines)
+    {
+        var indexes = new List<int>();
+        foreach (var line in lines)
+        {
+            try { using var json = JsonDocument.Parse(line); indexes.Add(json.RootElement.GetProperty("data").GetProperty("index").GetInt32()); }
+            catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return null; }
+        }
+        return indexes.ToArray();
     }
     private static string[] ReadLines(string path)
     {

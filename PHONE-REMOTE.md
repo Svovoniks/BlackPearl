@@ -68,6 +68,14 @@ An error ends the connection with `{"type":"error","text":"<reason>"}`. A PC con
 `{"type":"closed","text":"<reason>"}` before it ends. A `number` other than 1 is refused with a
 reason telling which side to update. `/health` lists `"remote":1` when the server has this endpoint.
 
+One connection holds a PC id at a time, so only one BlackPearl process of a library connects. Starting BlackPearl
+again opens another window on the same library, for a second video; only the window that holds the library (the one
+videos opened from Explorer go to) runs the phone remote, and Settings › Profile in the others says so. When that
+window closes, the next one takes the library over within two seconds and connects, and the phone host doesn't start
+while a window is still open. A copy of the library on another PC has the same id: the PC that is replaced waits a
+minute before taking the id back, and twice as long each time it is replaced again, up to half an hour, so two copies
+left open don't take the phones from each other every minute.
+
 Limits: 8 phone connections per PC at a time, and the same message rate limits as rooms.
 
 ## Signed signals
@@ -605,6 +613,7 @@ session and a phone by the first 8 characters of their random ids, and never hol
 | Kind | When |
 | --- | --- |
 | `remote-start`, `remote-stop`, `remote-off` | The link to the room server starts or stops, or the phone remote is turned off |
+| `library-taken-over` | A window opened while another one had the library took it over once that one closed, and with it the phone remote (when on) |
 | `remote-server` | The room server link changes state: `ready` (with the attempts that failed before it), `lost`, `unreachable` (with the error), `refused`, `replaced`, `outdated-server`, `invalid-address`. A state that repeats is written once. |
 | `remote-signal-refused` | A signal the PC turned away, once per session and reason: `unknown-phone`, `pairing-expired`, `bad-signature`, `too-many-sessions`, and for signals sent again `wrong-session` (on the home network, not the session its connection handed out), `lan-session` (through the room server, a session handed out on the home network), `repeated-offer` (an offer seen before) |
 | `remote-session-opened` | A phone's offer starts a session: whether it pairs, replaces an earlier session, how many STUN and TURN servers it may use, and `via` (`server` or `lan`), with `relayIgnored` on the home network when the room server asks for relay only |
