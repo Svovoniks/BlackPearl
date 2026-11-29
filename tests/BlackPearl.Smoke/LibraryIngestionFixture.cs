@@ -59,10 +59,41 @@ static class LibraryIngestionFixture
         check(!FileNames.AffectsLibrary(source, false) && FileNames.AffectsLibrary(cut, false) && FileNames.AffectsLibrary(downloading, false) && FileNames.AffectsLibrary(source, true),
             "saving TypeScript source doesn't start a library scan, while a transport stream still does");
     }
+    // A folder holding ".nomedia" lists nothing from itself or below, such as a code checkout whose checks write test videos.
+    private static async Task NoMediaFolders(string directory, Action<bool, string> check)
+    {
+        var root = Path.Combine(directory, "Desktop"); var checkout = Path.Combine(root, "Checkout"); var fixtures = Path.Combine(checkout, "artifacts", "check", "library");
+        var film = Path.Combine(root, "Example Film 2021.mkv"); var fixture = Path.Combine(fixtures, "Night Signal (2024).mkv"); var top = Path.Combine(checkout, "Sample 2020.mkv");
+        // A folder added to the library on its own inside a marked one still lists its videos: it was chosen on purpose.
+        var chosen = Path.Combine(checkout, "Chosen"); var chosenFilm = Path.Combine(chosen, "Chosen Film 2019.mkv");
+        foreach (var file in new[] { film, fixture, top, chosenFilm }) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); await File.WriteAllBytesAsync(file, [0]); }
+        var store = new LibraryStore(Path.Combine(directory, "db"));
+        LibraryFolder[] roots = [new(root, "Mixed"), new(chosen, "Mixed")];
+        await store.ScanAsync(roots);
+        var listed = store.All().First(x => x.Path == fixture); store.Setting("position:" + listed.Id, "1000");
+        check(store.All().Count == 4, "videos in a folder without .nomedia are listed");
+        var mark = Path.Combine(checkout, FileNames.NoMediaFile); await File.WriteAllBytesAsync(mark, []);
+        await store.ScanAsync(roots);
+        var paths = store.All().Select(x => x.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        check(paths.SetEquals([film, chosenFilm]), "a .nomedia file hides its folder and the folders inside it, but not a library folder chosen inside it");
+        check(store.Setting("position:" + listed.Id) is null, "videos listed before a folder was marked .nomedia leave the library with their progress");
+        check(!FileNames.AffectsLibrary(Path.Combine(fixtures, "piece-30.ts"), false, root: root) && !FileNames.AffectsLibrary(fixture, true, root: root) &&
+            FileNames.AffectsLibrary(Path.Combine(root, "New Film 2025.mkv"), false, root: root), "changes inside a .nomedia folder don't start a library scan");
+        check(FileNames.AffectsLibrary(mark, false, root: root) && FileNames.AffectsLibrary(mark, true, root: root), "adding or removing a .nomedia file starts a library scan");
+        check(!FileNames.HiddenByNoMedia(chosenFilm, chosen), "a .nomedia file above the library folder doesn't hide it");
+        File.Delete(mark);
+        await store.ScanAsync(roots);
+        check(store.All().Count == 4, "removing the .nomedia file lists the folder's videos again");
+        // A library folder that itself holds .nomedia lists nothing.
+        await File.WriteAllBytesAsync(Path.Combine(root, FileNames.NoMediaFile), []);
+        await store.ScanAsync([new(root, "Mixed")]);
+        check(store.All().Count == 0, "a library folder holding .nomedia lists nothing");
+    }
     public static async Task Run(string directory, Action<bool, string> check)
     {
         Directory.CreateDirectory(directory);
         await CodeFiles(Path.Combine(directory, "code-files"), check);
+        await NoMediaFolders(Path.Combine(directory, "nomedia"), check);
         var gto = FileNames.Parse(Path.Combine(directory, "[Kanjouteki] GTO - Great Teacher Onizuka - E01v2 [1080p AI Upscale][x265].mkv"));
         check(gto.Series == "GTO - Great Teacher Onizuka" && gto.Episode == 1 && gto.Kind == "Anime", "versioned E01v2 release groups into its anime show");
         var outlaw = FileNames.Parse(Path.Combine(directory, "Outlaw Star - 01 (BDRip 1440x1080p x265 HEVC AC3, FLACx2 2.0x3)(Dual Audio)[sxales].mkv"));

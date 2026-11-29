@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -807,13 +808,28 @@ public sealed partial class LibraryStore
             var seen = new HashSet<string>();
             // Files new to the library this scan; one may be a known video that moved.
             var found = new List<MediaItem>();
-            // Records of files that turned out not to be videos.
+            // Records of files that turned out not to be videos, or that sit in a folder marked ".nomedia".
             var notVideos = new List<string>();
+            // Folders marked ".nomedia" this scan found: nothing inside them is read, and what the library listed from them leaves.
+            var hidden = new List<string>();
             foreach (var folder in roots)
             {
                 if (!Directory.Exists(folder.Path)) continue;
+                if (FileNames.HoldsNoMedia(folder.Path)) { hidden.Add(folder.Path); continue; }
                 var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System };
-                foreach (var file in new DirectoryInfo(folder.Path).EnumerateFiles("*", options))
+                var files = new FileSystemEnumerable<FileInfo>(folder.Path, (ref FileSystemEntry entry) => (FileInfo)entry.ToFileSystemInfo(), options)
+                {
+                    ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory,
+                    ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                    {
+                        // Nothing in a packages folder is listed (FileNames.InPackageFolder), so it isn't read either.
+                        if (entry.FileName.Equals("node_modules", StringComparison.OrdinalIgnoreCase)) return false;
+                        var directory = entry.ToFullPath();
+                        if (!FileNames.HoldsNoMedia(directory)) return true;
+                        hidden.Add(directory); return false;
+                    },
+                };
+                foreach (var file in files)
                 {
                     cancellation.ThrowIfCancellationRequested();
                     var path = file.FullName;
@@ -893,8 +909,11 @@ public sealed partial class LibraryStore
                     // hidden; a clip the parser no longer counts as a show's becomes a hidden extra again.
                     var root = roots.Where(r => IsWithin(stored.Path, r.Path)).OrderByDescending(r => r.Path.Length).FirstOrDefault();
                     var extra = stored.IsExtra || FileNames.IsExtra(stored.Path, root?.Path) && (!stored.IsBonus || FileNames.Parse(stored.Path, root?.Kind ?? "Mixed", root?.Path).IsExtra);
-                    var missing = stored with { IsExtra = extra, Available = extra && File.Exists(stored.Path) };
+                    // One in a folder marked ".nomedia" leaves the library, as one in an excluded folder does.
+                    var unlisted = hidden.Any(folder => IsWithin(stored.Path, folder));
+                    var missing = stored with { IsExtra = extra, Available = !unlisted && extra && File.Exists(stored.Path) };
                     if (missing != stored) { Save(missing); changes++; }
+                    if (unlisted) notVideos.Add(stored.Id);
                 }
             if (notVideos.Count > 0) lock (writeGate) changes += RemoveUnavailable(notVideos);
             changes += DropReplacedReleases(roots);
@@ -1033,6 +1052,18 @@ public static partial class FileNames
     // and no videos of anyone's. A library folder that holds a project, such as the Desktop, lists none of it.
     public static bool InPackageFolder(string path) =>
         path.Replace('/', '\\').Contains(@"\node_modules\", StringComparison.OrdinalIgnoreCase);
+    // A folder holding a ".nomedia" file lists nothing from itself or the folders inside it, as on Android. This app's own
+    // code carries one, so the test videos its checks write into a checkout stay out of a library that holds the Desktop.
+    public const string NoMediaFile = ".nomedia";
+    public static bool HoldsNoMedia(string directory) => File.Exists(System.IO.Path.Combine(directory, NoMediaFile));
+    // Whether a ".nomedia" file in the folder holding this path, or in one between it and the library folder, hides it.
+    // Folders above the library folder don't count: a folder added to the library was chosen on purpose.
+    public static bool HiddenByNoMedia(string path, string root)
+    {
+        for (var directory = System.IO.Path.GetDirectoryName(path); directory is not null && LibraryStore.IsWithin(directory, root); directory = System.IO.Path.GetDirectoryName(directory))
+            if (HoldsNoMedia(directory)) return true;
+        return false;
+    }
     public static bool IsTransportStreamName(string path) => System.IO.Path.GetExtension(path).Equals(".ts", StringComparison.OrdinalIgnoreCase);
     // A transport stream repeats its sync byte, 0x47, at the start of every 188-byte packet, or every 192 bytes when each
     // packet has a timestamp. A recording can begin partway through a packet, so four packets in a row anywhere in the
@@ -1063,11 +1094,14 @@ public static partial class FileNames
     private static readonly HashSet<string> IgnoredChanges = new(StringComparer.OrdinalIgnoreCase)
     { ".nfo", ".tmp", ".part", ".crdownload", ".download", ".partial", ".!qb", ".!ut", ".aria2", ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup",
       ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tbn", ".txt", ".url", ".ini", ".db", ".json", ".xml", ".log", ".torrent", ".parts" };
-    // Audio files count only in folders that list music, so a soundtrack saved beside a film doesn't start a scan.
-    public static bool AffectsLibrary(string path, bool deleted, bool music = false)
+    // Audio files count only in folders that list music, so a soundtrack saved beside a film doesn't start a scan. Given the
+    // library folder, changes inside a folder marked ".nomedia" start none either; adding or removing the mark itself does.
+    public static bool AffectsLibrary(string path, bool deleted, bool music = false, string? root = null)
     {
         var extension = System.IO.Path.GetExtension(path);
         if (InPackageFolder(path)) return false;
+        if (System.IO.Path.GetFileName(path).Equals(NoMediaFile, StringComparison.OrdinalIgnoreCase)) return true;
+        if (root is not null && HiddenByNoMedia(path, root)) return false;
         if (MusicFiles.Extensions.Contains(extension)) return music;
         // Saving TypeScript source often renames a temporary file onto it.
         if (!deleted && IsTransportStreamName(path)) return ReadTransportStream(path) != false;
