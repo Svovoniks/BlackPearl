@@ -451,6 +451,36 @@ static class StreamQualityChecks
             try { await SwitchToLower("480p", "9-held-frame-full-disk.png", fullDisk: true); }
             finally { typeof(MainWindow).GetField("switchReserveBytes", flags)!.SetValue(window, StreamCache.ReserveBytes); }
 
+            // The file stalls while the switch still waits for its pieces. The pieces and the file share one connection, and
+            // a viewer's room paused six times in 85 seconds while the switch kept fetching beside the starved file. The room
+            // waits for the viewer anyway once the file stalls, so the stream is opened at once instead. The film here is
+            // read ahead whole and cannot stall, so the window is told of the stall as its playback tick would tell it.
+            {
+                host.Send(new("playback", Data: Wire.Serialize(new PlaybackState(0, offered.MediaId, true, 10000, 0, Seek: true))));
+                await Task.Delay(300); HostReady();
+                await Wait(() => player.IsPlaying && player.Time is > 10500 and < 20000 && (bool)Field("ready")!, "the room seeks back, and the viewer plays the file there (stall)");
+                var stalled = offered with { Id = Guid.NewGuid().ToString("N"), Quality = "720p", Height = 720, VideoKbps = StreamQuality.Find("720p")!.VideoKbps };
+                using var stalledStore = SegmentStore.TryCreate(Path.Combine(directory, "host-stalled"), stalled.Segments)!;
+                using var stalledConverter = new StreamConverter(ffmpeg!, new StreamInput(film, probe, 0, null), stalled, stalledStore);
+                // No piece of it can be had yet, as with a converter that is behind.
+                host.HostedStream = null; host.Send(new("stream", Data: Wire.Serialize(stalled)));
+                await Wait(() => Field("streamSwitch") is not null, "the viewer prepares a stream whose pieces are not ready");
+                await Task.Delay(1500);
+                check(Field("streamSwitch") is not null && Field("loadedStream") is null && player.IsPlaying, "while none of its pieces arrives, the viewer plays the file on");
+                Call("FileStalledDuringSwitch");
+                var givingUp = Stopwatch.StartNew();
+                while (Field("streamSwitch") is not null && givingUp.ElapsedMilliseconds < 5000) await Task.Delay(10);
+                check(Field("streamSwitch") is null && givingUp.ElapsedMilliseconds < 1500, $"when the file stalls, the viewer stops waiting for the switch ({givingUp.ElapsedMilliseconds} ms)");
+                host.HostedStream = stalledConverter; HostReady();
+                await Wait(() => (string?)Field("loadedStream") == stalled.Id && (bool)Field("ready")!, "and opens the stream as before", 45);
+                HostReady();
+                await Wait(() => player.IsPlaying && Field("bridge") is MediaBridge { PlaysConvertedStream: true } &&
+                    Math.Abs(player.Time - SyncMath.TargetPosition(host.Snapshot!.Playback!, host.ServerNowMs)) < 2500, "where it plays at the room's position", 45);
+                host.HostedStream = null; host.Send(new("stream"));
+                await Wait(() => Field("bridge") is MediaBridge { PlaysConvertedStream: false } && (bool)Field("ready")! && Field("loadedStream") is null, "when the stream is withdrawn the viewer opens the file again (stall)");
+                HostReady();
+            }
+
             async Task SwitchToLower(string quality, string shot, bool fullDisk)
             {
                 var label = fullDisk ? " (with the disk full)" : "";

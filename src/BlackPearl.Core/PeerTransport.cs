@@ -405,8 +405,11 @@ public sealed class PeerTransport : IDisposable
     {
         try
         {
-            // Read a few queued ranges ahead so disk latency overlaps with sending; replies still go out in request order.
-            var reading = new Queue<(RangeRequest Request, CancellationTokenSource? Cancellation, Task<byte[]?> Bytes)>();
+            // Read a few queued ranges at once so disk latency overlaps with sending. Each reply goes out as its read ends:
+            // a converted stream's piece still converting answers only after a few seconds, and replies sent in request
+            // order held the file's reads behind it, which starved the file a viewer was watching while it changed quality.
+            var reading = new List<(RangeRequest Request, CancellationTokenSource? Cancellation, Task<byte[]?> Bytes)>();
+            Task<bool>? more = null;
             async Task<byte[]?> Read(RangeRequest request, CancellationTokenSource? cancellation)
             {
                 if (cancellation is null) return null;
@@ -416,14 +419,30 @@ public sealed class PeerTransport : IDisposable
             }
             while (true)
             {
-                if (reading.Count == 0 && !await requests.Reader.WaitToReadAsync(lifetime.Token)) break;
                 while (reading.Count < 4 && requests.Reader.TryRead(out var queued))
                 {
                     var active = serving.GetValueOrDefault(queued.Id);
-                    reading.Enqueue((queued, active, Read(queued, active)));
+                    reading.Add((queued, active, Read(queued, active)));
                 }
-                if (reading.Count == 0) continue;
-                var (request, cancellation, read) = reading.Dequeue();
+                if (reading.Count == 0)
+                {
+                    var wait = more ?? requests.Reader.WaitToReadAsync(lifetime.Token).AsTask(); more = null;
+                    if (!await wait) break;
+                    continue;
+                }
+                // A request that arrives while all reads in hand are slow is taken up too.
+                if (reading.Count < 4) more ??= requests.Reader.WaitToReadAsync(lifetime.Token).AsTask();
+                var waits = reading.Select(r => (Task)r.Bytes);
+                var ended = await Task.WhenAny(reading.Count < 4 ? waits.Append(more!) : waits);
+                if (ended == more)
+                {
+                    more = null;
+                    if (!await (Task<bool>)ended) break;
+                    continue;
+                }
+                var at = reading.FindIndex(r => r.Bytes == ended);
+                var (request, cancellation, read) = reading[at];
+                reading.RemoveAt(at);
                 if (!serving.ContainsKey(request.Id))
                 {
                     _ = read.ContinueWith((t, state) => { _ = t.Exception; (state as IDisposable)?.Dispose(); }, cancellation, TaskScheduler.Default);

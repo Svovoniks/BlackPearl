@@ -31,6 +31,10 @@ public partial class MainWindow
         public RoomClient Client { get; } = client;
         public int Generation { get; } = generation;
         public readonly CancellationTokenSource Cancellation = new();
+        // Ends the wait for pieces, so the stream is opened as before: when the time for the switch is up, or when the file
+        // stalls meanwhile. A piece still converting is asked for until it is ready, which held the switch past its time.
+        public readonly CancellationTokenSource GiveUp = new();
+        public string? GaveUp;
         // A store of its own, or null where the pieces kept for this stream are used again.
         public SegmentStore? Store;
         public RemoteStream? Remote;
@@ -70,6 +74,16 @@ public partial class MainWindow
         if (streamSwitch is { } pending && (snapshot.Stream?.Id != pending.Stream.Id || snapshot.Media?.Id != pending.Media.Id)) CancelStreamSwitch();
     }
 
+    // The file stopped for want of data while the switch was being prepared, as when its pieces and the file share a slow
+    // connection: the room waits for this viewer anyway, so the stream is opened now rather than when the switch is ready.
+    // Fetching pieces beside the stalled file paused the room again and again for 85 seconds on 2026-11-29.
+    private void FileStalledDuringSwitch()
+    {
+        if (streamSwitch is not { Settled: false } pending || pending.GiveUp.IsCancellationRequested) return;
+        pending.GaveUp = "file stalled";
+        pending.GiveUp.Cancel();
+    }
+
     private void CancelStreamSwitch()
     {
         if (streamSwitch is not { } pending) return;
@@ -100,6 +114,9 @@ public partial class MainWindow
     {
         var stream = prepared.Stream; var token = prepared.Cancellation.Token; var client = prepared.Client;
         var began = Environment.TickCount64;
+        using var deadline = prepared.GiveUp.Token.Register(() => prepared.GaveUp ??= "too slow");
+        prepared.GiveUp.CancelAfter(SwitchPrepareMs);
+        using var fetching = CancellationTokenSource.CreateLinkedTokenSource(token, prepared.GiveUp.Token);
         PlaybackDiagnostics.Record("stream-switch", new { state = "preparing", quality = stream.Quality });
         try
         {
@@ -117,15 +134,16 @@ public partial class MainWindow
             async Task Fetch(params int[] indexes)
             {
                 foreach (var index in indexes)
-                    if (!Held(index)) { await prepared.Remote!.SegmentAsync(index, token); fetched.Add(index); }
+                    if (!Held(index)) { await prepared.Remote!.SegmentAsync(index, fetching.Token); fetched.Add(index); }
             }
             while (true)
             {
                 if (!SwitchCurrent(prepared)) return;
-                if (Environment.TickCount64 - began > SwitchPrepareMs)
+                if (prepared.GiveUp.IsCancellationRequested)
                 {
-                    // Conversion does not keep up with the room: the stream is opened as before, and the room waits for it.
-                    PlaybackDiagnostics.Record("stream-switch", new { state = "too slow", elapsedMs = Environment.TickCount64 - began });
+                    // Conversion does not keep up with the room, or the file stalled: the stream is opened as before, and the
+                    // room waits for it.
+                    PlaybackDiagnostics.Record("stream-switch", new { state = prepared.GaveUp ?? "too slow", elapsedMs = Environment.TickCount64 - began });
                     streamSwitch = null; ReleasePrepared(prepared);
                     await LoadRoomMedia(prepared.Media);
                     return;
@@ -154,10 +172,10 @@ public partial class MainWindow
                 var boundary = (long)next * stream.SegmentMs;
                 // Waits for the moment the change begins. A pause, a seek or any other change of the room's playback plans again.
                 var revision = state.Revision;
-                while (SwitchCurrent(prepared) && target is { } waiting && waiting.Revision == revision &&
+                while (SwitchCurrent(prepared) && !prepared.GiveUp.IsCancellationRequested && target is { } waiting && waiting.Revision == revision &&
                     SyncMath.TargetPosition(waiting, client.ServerNowMs) is var now && now < boundary - switchLeadMs)
                     await Task.Delay((int)Math.Clamp(boundary - switchLeadMs - now, 1, 100), token);
-                if (!SwitchCurrent(prepared) || target is not { } current || current.Revision != revision) continue;
+                if (!SwitchCurrent(prepared) || prepared.GiveUp.IsCancellationRequested || target is not { } current || current.Revision != revision) continue;
                 // This thread was held up past the moment: the next piece is aimed for instead.
                 if (SyncMath.TargetPosition(current, client.ServerNowMs) > boundary - switchLeadMs / 2) continue;
                 prepared.StartMs = boundary;
@@ -180,6 +198,8 @@ public partial class MainWindow
         async Task FetchSafely(Func<Task> fetch)
         {
             try { await fetch(); }
+            // Given up on: the loop opens the stream as before.
+            catch (OperationCanceledException) when (prepared.GiveUp.IsCancellationRequested && !token.IsCancellationRequested) { }
             catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException && !token.IsCancellationRequested)
             {
                 PlaybackDiagnostics.Record("stream-switch", new { state = "piece failed", error = ex.GetType().Name });
