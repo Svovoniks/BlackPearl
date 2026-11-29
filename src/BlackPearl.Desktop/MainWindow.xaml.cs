@@ -1021,9 +1021,10 @@ public partial class MainWindow : Window
                 var watcher = new FileSystemWatcher(folder.Path) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName, EnableRaisingEvents = true };
                 void Changed() => Dispatcher.BeginInvoke(() => { scanDelay.Stop(); scanDelay.Start(); });
                 var music = folder.Kind == MusicFiles.Kind || folder.Kind == "Mixed" && library.MixedFoldersListMusic;
-                watcher.Created += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, false, music)) Changed(); };
-                watcher.Deleted += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, true, music)) Changed(); };
-                watcher.Renamed += (_, e) => { if (FileNames.AffectsLibrary(e.OldFullPath, true, music) || FileNames.AffectsLibrary(e.FullPath, false, music)) Changed(); };
+                var root = folder.Path;
+                watcher.Created += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, false, music, root)) Changed(); };
+                watcher.Deleted += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, true, music, root)) Changed(); };
+                watcher.Renamed += (_, e) => { if (FileNames.AffectsLibrary(e.OldFullPath, true, music, root) || FileNames.AffectsLibrary(e.FullPath, false, music, root)) Changed(); };
                 watchers.Add(watcher);
             }
             catch (IOException) { }
