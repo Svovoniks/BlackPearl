@@ -56,6 +56,21 @@ static class ReadAheadFixture
         check(failing.Attempts is > 0 and <= 12, "an unavailable host is retried at a bounded rate instead of in a tight loop");
         cached.Stop();
 
+        // A viewer's piece whose ranges all fail at once, as when the room moves to another stream while it downloads:
+        // the player gets the error, and the ranges still under way leave no unobserved task errors behind. Each was
+        // sent as a crash report (13 from one quality change).
+        var unobserved = 0;
+        void Unobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        { if (e.Exception.Flatten().InnerExceptions.Any(error => error.Message == FailedPiece.Gone)) Interlocked.Increment(ref unobserved); }
+        TaskScheduler.UnobservedTaskException += Unobserved;
+        try
+        {
+            check(await FailedPiece.Run() is IOException { Message: FailedPiece.Gone }, "a piece whose ranges fail reaches the player as that failure");
+            for (var i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); await Task.Delay(50); }
+            check(unobserved == 0, $"ranges still under way when their piece failed leave no unobserved task errors ({unobserved} left)");
+        }
+        finally { TaskScheduler.UnobservedTaskException -= Unobserved; }
+
         var directory = Path.Combine(Path.GetTempPath(), "BlackPearl-checks", Guid.NewGuid().ToString("N"));
         try
         {
@@ -153,6 +168,33 @@ static class ReadAheadFixture
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (!condition()) await Task.Delay(10, timeout.Token);
+    }
+
+    private static class FailedPiece
+    {
+        public const string Gone = "This stream is no longer playing in the room.";
+
+        // Its own method, so nothing it made is still referenced when the collector looks for unobserved errors.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static async Task<Exception?> Run()
+        {
+            const int ranges = MediaStreaming.Window;
+            var stream = new RoomStream("failing", "failing", "720p", 720, 3000, 60_000, 6000, 10);
+            var sizeResource = StreamConverter.Resource(stream.Id, 0, size: true);
+            var gone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = 0;
+            using var remote = new RemoteStream(stream, async (resource, _, _, _) =>
+            {
+                if (resource == sizeResource) return BitConverter.GetBytes((long)MediaStreaming.ChunkBytes * ranges);
+                // Every range waits until the room moves on, then fails together with the others.
+                if (Interlocked.Increment(ref started) == MediaStreaming.Window / 2) gone.SetResult();
+                await gone.Task;
+                throw new IOException(Gone);
+            }, null);
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try { await remote.SegmentAsync(0, limit.Token); return null; }
+            catch (Exception ex) { return ex; }
+        }
     }
 
     private sealed class Source(long length) : IMediaSource
