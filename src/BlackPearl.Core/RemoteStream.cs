@@ -187,6 +187,7 @@ public sealed class RemoteStream : IDisposable
         // Yield so the fetch is registered and has a consumer before completion.
         await Task.Yield();
         var token = fetch.Cancellation.Token;
+        var ranges = new List<Task>();
         try
         {
             var size = BitConverter.ToInt64(await read(StreamConverter.Resource(Stream.Id, index, size: true), 0, sizeof(long), token));
@@ -194,7 +195,6 @@ public sealed class RemoteStream : IDisposable
             var data = new byte[size];
             var resource = StreamConverter.Resource(Stream.Id, index);
             using var window = new SemaphoreSlim(RangeReads);
-            var ranges = new List<Task>();
             for (long offset = 0; offset < size; offset += MediaStreaming.ChunkBytes)
             {
                 await window.WaitAsync(token);
@@ -232,6 +232,12 @@ public sealed class RemoteStream : IDisposable
         finally
         {
             lock (gate) { if (pending.GetValueOrDefault(index) == fetch) pending.Remove(index); }
+            // A piece that failed leaves its other ranges running, and they fail too, as when the room moves to another
+            // stream. The piece's own error is the one that counts; theirs went out as crash reports, 13 from one switch.
+            foreach (var range in ranges)
+                if (!range.IsCompletedSuccessfully)
+                    _ = range.ContinueWith(static done => _ = done.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
