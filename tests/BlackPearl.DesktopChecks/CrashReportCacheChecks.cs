@@ -69,6 +69,8 @@ static class CrashReportCacheChecks
 
     public static void Run(Action<bool, string> check)
     {
+        // The library these checks must never touch: the one the app would use here.
+        var realOffFile = Path.Combine(BlackPearl.Desktop.Program.DataDirectory, "crash-reports-off"); var realOff = File.Exists(realOffFile);
         var data = Path.Combine(Path.GetTempPath(), "blackpearl-crash-cache-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(data);
         var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); var port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
@@ -250,7 +252,87 @@ static class CrashReportCacheChecks
                 var kept = Waiting();
                 check(sent || kept > 0, $"a report queued when the process closes is sent or kept, never deleted unsent (sent {sent}, kept {kept})");
             }
+            SessionChecks(check, data, port);
+            // Switches changed after a check's reporting ended still land in its own folder (CrashReports.Finish).
+            CrashReports.SetAllowed(false);
+            check(File.Exists(Path.Combine(data, "crash-reports-off")) && realOff == File.Exists(realOffFile),
+                "the checks never change the real library's crash report switch");
+            CrashReports.SetAllowed(true);
+            check(realOff == File.Exists(realOffFile), "the checks never change the real library's crash report switch, also turning reports back on");
         }
         finally { try { Directory.Delete(data, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+    }
+
+    // Sessions count the people using the app: the app's own process starts one with a random id for the installation, the
+    // same from run to run and absent from its errors; other processes start none; and none leaves while reports are off.
+    static void SessionChecks(Action<bool, string> check, string data, int port)
+    {
+        var dsn = $"http://0123456789abcdef0123456789abcdef@127.0.0.1:{port}/1";
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(data, "crash-reports-cache"), "*.envelope", SearchOption.AllDirectories)) File.Delete(file);
+        static List<(string Sid, string Did, string Status, bool Init, string Body)> Sessions(FakeSentry sentry)
+        {
+            lock (sentry.Bodies)
+                return sentry.Bodies.SelectMany(body => body.Split('\n')).Where(line => line.StartsWith("{\"sid\":"))
+                    .Select(line => (System.Text.RegularExpressions.Regex.Match(line, "\"sid\":\"([^\"]+)\"").Groups[1].Value, System.Text.RegularExpressions.Regex.Match(line, "\"did\":\"([^\"]+)\"").Groups[1].Value,
+                        System.Text.RegularExpressions.Regex.Match(line, "\"status\":\"([a-z]+)\"").Groups[1].Value, line.Contains("\"init\":true"), line)).ToList();
+        }
+        string first;
+        using (var sentry = new FakeSentry(port))
+        {
+            using (CrashReports.StartForCheck(dsn, data, "app"))
+            {
+                check(Until(() => Sessions(sentry).Any(x => x.Init), 15), "the app's process starts a session");
+                SentrySdk.CaptureMessage("session-check error", SentryLevel.Error);
+                Until(() => sentry.Received("session-check error"), 15);
+            }
+            check(Until(() => Sessions(sentry).Any(x => x.Status == "exited"), 5), "closing the app ends its session");
+            var sessions = Sessions(sentry); first = sessions[0].Did;
+            Log("session: " + sessions[0].Body);
+            check(Guid.TryParse(first, out _) && sessions.All(x => x.Did == first && x.Sid == sessions[0].Sid),
+                $"a session is counted by a random id for the installation ({first})");
+            check(!sessions[0].Body.Contains("ip_address") && !sessions[0].Body.Contains(Environment.MachineName) && !sessions[0].Body.Contains(Environment.UserName),
+                "a session carries no address, computer or user name");
+            string error; lock (sentry.Bodies) error = sentry.Bodies.First(body => body.Contains("session-check error"));
+            check(!error.Contains(first), "errors don't carry the installation's id");
+            check(Directory.EnumerateFiles(Path.Combine(data, "crash-reports-cache"), ".installation", SearchOption.AllDirectories).Any(),
+                "the installation's id is kept in the data folder's report cache");
+        }
+        using (var sentry = new FakeSentry(port))
+        {
+            using (CrashReports.StartForCheck(dsn, data, "app"))
+            {
+                check(Until(() => Sessions(sentry).Any(x => x.Init), 15) && Sessions(sentry)[0].Did == first, "the next run counts as the same installation");
+                check(!Sessions(sentry).Any(x => x.Status is "abnormal" or "crashed"), "a run that closed normally isn't reported as ended abnormally by the next");
+                // Turned off: the session's end doesn't leave. Back on: a new session starts, since its start was dropped while off.
+                var before = Sessions(sentry).Select(x => x.Sid).ToHashSet();
+                CrashReports.SetAllowed(false); CrashReports.SetAllowed(true);
+                check(Until(() => Sessions(sentry).Any(x => x.Init && !before.Contains(x.Sid)), 15), "turning reports off and back on starts a new session");
+            }
+        }
+        using (var sentry = new FakeSentry(port))
+        {
+            string sid;
+            using (CrashReports.StartForCheck(dsn, data, "app"))
+            {
+                Until(() => Sessions(sentry).Any(x => x.Init), 15); sid = Sessions(sentry).First(x => x.Init).Sid;
+                CrashReports.SetAllowed(false);
+            }
+            Thread.Sleep(3000);
+            check(!Sessions(sentry).Any(x => x.Sid == sid && !x.Init), "with reports turned off, a session's end isn't sent");
+        }
+        // A second window of the app, while the first holds the lock (CrashReports.CountsSessions), counts none.
+        using (var sentry = new FakeSentry(port))
+        using (new FileStream(Path.Combine(data, "crash-reports-cache", "app", "session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose))
+        {
+            using (CrashReports.StartForCheck(dsn, data, "app")) { SentrySdk.CaptureMessage("session-check second window"); Until(() => sentry.Received("session-check second window"), 15); }
+            Thread.Sleep(2000);
+            check(Sessions(sentry).Count == 0, "a second window of the app starts no session while the first counts them");
+        }
+        using (var sentry = new FakeSentry(port))
+        {
+            using (CrashReports.StartForCheck(dsn, data, "phone-host")) { SentrySdk.CaptureMessage("session-check phone host"); Until(() => sentry.Received("session-check phone host"), 15); }
+            Thread.Sleep(2000);
+            check(Sessions(sentry).Count == 0, "the phone host and other helper processes start no session");
+        }
     }
 }

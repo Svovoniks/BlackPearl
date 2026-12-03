@@ -96,6 +96,7 @@ public static partial class CrashReportPrivacy
     {
         options.SendDefaultPii = false;
         options.MaxBreadcrumbs = 0;
+        // Off unless the caller counts sessions (CrashReports.Initialize turns them on for the app's own process).
         options.AutoSessionTracking = false;
         // Counts of dropped events would still reach Sentry after someone turned reports off.
         options.SendClientReports = false;

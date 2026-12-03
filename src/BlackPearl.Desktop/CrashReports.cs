@@ -140,9 +140,16 @@ public static class CrashReports
         public void Dispose()
         {
             IDisposable? started;
+            // The SDK leaves its session open when it closes, and the next run would report it as ended abnormally, so it is
+            // ended here. With reports turned off the end doesn't leave (Gate), and whatever is left waiting is deleted.
+            if (sdk is not null && sessions) try { SentrySdk.EndSession(); } catch (Exception) { }
             lock (gate) { started = sdk; sdk = null; enabled = false; startup = playback = null; startupStage = null; }
             try { started?.Dispose(); } catch (Exception) { }
-            dataForCheck = null; startedAs = null;
+            if (started is not null && turnedOff) DeleteWaiting();
+            sessions = false; sessionLock?.Dispose(); sessionLock = null;
+            // A check's data folder stays: a check that changes a switch after its reporting ended changes its own folder,
+            // never the real library's.
+            startedAs = null;
         }
     }
 
@@ -163,14 +170,35 @@ public static class CrashReports
         if (!allowed) { turnedOff = true; enabled = false; HookMetadata(false); lock (gate) { startup = playback = null; startupStage = null; } DeleteWaiting(); return; }
         // Back on: what still waits is from before turning them off (a report being retried could not be deleted then), so it
         // goes before the gate opens. The running SDK then resumes as it was started; otherwise it starts now.
-        if (sdk is not null && startedAs is { } running) { DeleteWaiting(); turnedOff = false; Initialize(running.Dsn, running.Environment); }
+        // The open session's updates were dropped while reports were off, so it ends here and a new one counts the rest of
+        // the run.
+        if (sdk is not null && startedAs is { } running) { DeleteWaiting(); turnedOff = false; Initialize(running.Dsn, running.Environment); if (sessions) SentrySdk.StartSession(); }
         else { turnedOff = false; if (Available) Initialize(Source.Dsn!, AppEnvironment.Get("SENTRY_ENVIRONMENT") ?? (Source.FromEnvironment ? "development" : "production")); }
     }
 
-    // A check's own reporting, into its own data folder (CrashReportCacheChecks).
-    internal static IDisposable StartForCheck(string dsn, string data)
+    // Whether this process counts sessions (Initialize): the app's own process only, so the phone host and the episode check
+    // beside it add none, and of two windows of the app only the first. They share the cache folder, where the SDK keeps the
+    // open session so that the next run can report it as ended abnormally, and a second window's start would report the first
+    // window's that way. The first window holds the lock file until it closes.
+    private static bool sessions;
+    private static FileStream? sessionLock;
+    private static bool CountsSessions()
     {
-        dataForCheck = data; process = "check"; turnedOff = false;
+        if (process != "app") return false;
+        if (sessionLock is not null) return true;
+        try
+        {
+            Directory.CreateDirectory(CacheDirectory);
+            sessionLock = new FileStream(Path.Combine(CacheDirectory, "session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    // A check's own reporting, into its own data folder (CrashReportCacheChecks), as the given process.
+    internal static IDisposable StartForCheck(string dsn, string data, string processKind = "check")
+    {
+        dataForCheck = data; process = processKind; turnedOff = false;
         Initialize(dsn, "development");
         return new Finish();
     }
@@ -196,6 +224,10 @@ public static class CrashReports
                 // Uncompressed, so Gate can tell a report that names files; reports are a few kilobytes.
                 options.RequestBodyCompressionLevel = System.IO.Compression.CompressionLevel.NoCompression;
                 CrashReportPrivacy.Apply(options);
+                // Sessions (Sentry's release health) count the people using the app: how many use it each day and on which
+                // version. Each carries a random id Sentry makes for this installation and keeps in the cache folder; errors
+                // and traces still go without it (CrashReportPrivacy.Anonymize).
+                options.AutoSessionTracking = sessions = CountsSessions();
                 // Every trace while developing; a tenth of them from people's apps.
                 options.TracesSampleRate = environment == "production" ? 0.1 : 1.0;
                 // Every metadata run, so the share of titles left unmatched can be followed, and every phone link's setup and
