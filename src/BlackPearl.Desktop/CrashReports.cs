@@ -147,7 +147,9 @@ public static class CrashReports
             try { started?.Dispose(); } catch (Exception) { }
             if (started is not null && turnedOff) DeleteWaiting();
             sessions = false; sessionLock?.Dispose(); sessionLock = null;
-            dataForCheck = null; startedAs = null;
+            // A check's data folder stays: a check that changes a switch after its reporting ended changes its own folder,
+            // never the real library's.
+            startedAs = null;
         }
     }
 
@@ -168,7 +170,8 @@ public static class CrashReports
         if (!allowed) { turnedOff = true; enabled = false; HookMetadata(false); lock (gate) { startup = playback = null; startupStage = null; } DeleteWaiting(); return; }
         // Back on: what still waits is from before turning them off (a report being retried could not be deleted then), so it
         // goes before the gate opens. The running SDK then resumes as it was started; otherwise it starts now.
-        // A session's start was dropped while reports were off, so a new one starts for the rest of the run.
+        // The open session's updates were dropped while reports were off, so it ends here and a new one counts the rest of
+        // the run.
         if (sdk is not null && startedAs is { } running) { DeleteWaiting(); turnedOff = false; Initialize(running.Dsn, running.Environment); if (sessions) SentrySdk.StartSession(); }
         else { turnedOff = false; if (Available) Initialize(Source.Dsn!, AppEnvironment.Get("SENTRY_ENVIRONMENT") ?? (Source.FromEnvironment ? "development" : "production")); }
     }

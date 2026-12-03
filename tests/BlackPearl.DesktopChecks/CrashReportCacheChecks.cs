@@ -69,6 +69,8 @@ static class CrashReportCacheChecks
 
     public static void Run(Action<bool, string> check)
     {
+        // The library these checks must never touch: the one the app would use here.
+        var realOffFile = Path.Combine(BlackPearl.Desktop.Program.DataDirectory, "crash-reports-off"); var realOff = File.Exists(realOffFile);
         var data = Path.Combine(Path.GetTempPath(), "blackpearl-crash-cache-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(data);
         var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); var port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
@@ -251,6 +253,12 @@ static class CrashReportCacheChecks
                 check(sent || kept > 0, $"a report queued when the process closes is sent or kept, never deleted unsent (sent {sent}, kept {kept})");
             }
             SessionChecks(check, data, port);
+            // Switches changed after a check's reporting ended still land in its own folder (CrashReports.Finish).
+            CrashReports.SetAllowed(false);
+            check(File.Exists(Path.Combine(data, "crash-reports-off")) && realOff == File.Exists(realOffFile),
+                "the checks never change the real library's crash report switch");
+            CrashReports.SetAllowed(true);
+            check(realOff == File.Exists(realOffFile), "the checks never change the real library's crash report switch, also turning reports back on");
         }
         finally { try { Directory.Delete(data, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
     }
@@ -311,7 +319,6 @@ static class CrashReportCacheChecks
             }
             Thread.Sleep(3000);
             check(!Sessions(sentry).Any(x => x.Sid == sid && !x.Init), "with reports turned off, a session's end isn't sent");
-            CrashReports.SetAllowed(true);
         }
         // A second window of the app, while the first holds the lock (CrashReports.CountsSessions), counts none.
         using (var sentry = new FakeSentry(port))
