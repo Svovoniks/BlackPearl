@@ -36,6 +36,22 @@
       <ScrollBar x:Name="PART_VerticalScrollBar" HorizontalAlignment="Right" Width="12" MinWidth="0" Minimum="0" Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}" Value="{TemplateBinding VerticalOffset}" Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}"/>
      </Grid></ControlTemplate></ScrollViewer.Template>
      <StackPanel x:Name="RailNavigation" Margin="0,0,12,0">
+       <!-- In a room: whose library Home, Search and Library show, this app's own or that of someone in the room who shares
+            theirs. Its menu lists everyone in the room (LibraryPicker.cs). -->
+       <Button x:Name="LibraryPickerButton" Click="LibraryPickerClick" Style="{StaticResource Navigation}" Visibility="Collapsed" Margin="0,0,0,14" AutomationProperties.Name="Whose library">
+        <StackPanel Orientation="Horizontal">
+         <TextBlock x:Name="LibraryPickerIcon" Text="&#xE77B;" Style="{StaticResource NavigationIcon}"/>
+         <DockPanel x:Name="LibraryPickerText" Width="140" VerticalAlignment="Center">
+          <DockPanel.Style><Style TargetType="DockPanel"><Style.Triggers><Trigger Property="local:SideRail.Collapsed" Value="True"><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style></DockPanel.Style>
+          <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="10" Opacity="0.75" Margin="6,1,0,0" VerticalAlignment="Center"/>
+          <!-- A long name is shortened, and "’s library" stays: the star column takes what the words don't need. -->
+          <Grid HorizontalAlignment="Left" VerticalAlignment="Center"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+           <TextBlock x:Name="LibraryPickerLabel" Text="My library" TextTrimming="CharacterEllipsis"/>
+           <TextBlock x:Name="LibraryPickerSuffix" Grid.Column="1"/>
+          </Grid>
+         </DockPanel>
+        </StackPanel>
+       </Button>
        <Button x:Name="HomeNav" Tag="Home" Click="Navigate" Style="{StaticResource Navigation}" AutomationProperties.Name="Home"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE80F;" Style="{StaticResource NavigationIcon}"/><TextBlock Text="Home" Style="{StaticResource NavigationLabel}"/></StackPanel></Button>
        <Button x:Name="SearchNav" Tag="Search" Click="SearchNavClick" Style="{StaticResource Navigation}" ToolTip="Search and filter your library (Ctrl+F)" AutomationProperties.Name="Search"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE721;" Style="{StaticResource NavigationIcon}"/><TextBlock Text="Search" Style="{StaticResource NavigationLabel}"/></StackPanel></Button>
        <!-- The library's categories are the bar at the top of the Library page. -->
@@ -1307,12 +1323,14 @@
           </Grid>
          </DockPanel>
         </local:Stone>
-        <!-- What the others may do while this person plays a video in the room. Each person chooses for themselves. -->
+        <!-- What the others may do while this person plays a video in the room, and with their library whether or not they
+             play one. Each person chooses for themselves. -->
         <local:Stone x:Name="SavedRoomHostControls" Grid.Column="4" Style="{StaticResource Tile}">
          <StackPanel>
           <TextBlock Text="While you play a video, others can" Style="{StaticResource TileLabel}" Margin="0,0,0,4" TextWrapping="Wrap"/>
           <ToggleButton x:Name="SavedRoomSharedControls" Content="Play, pause and seek" ToolTip="Everyone in the room can play, pause and seek the video you play. Changes save immediately." Click="SavedRoomControlsChanged" AutomationProperties.Name="Let others play, pause and seek" Style="{StaticResource Switch}"/>
-          <CheckBox x:Name="SavedRoomLibraryBrowsing" Content="Browse my library" ToolTip="One person can browse at a time. Turning this off ends the active session." Checked="SavedRoomLibraryChanged" Unchecked="SavedRoomLibraryChanged" AutomationProperties.Name="Let others browse my library" Style="{StaticResource Switch}"/>
+          <TextBlock Text="At any time, others can" Style="{StaticResource TileLabel}" Margin="0,10,0,4" TextWrapping="Wrap"/>
+          <CheckBox x:Name="SavedRoomLibraryBrowsing" Content="Browse my library" ToolTip="People in the room choose your library in their sidebar. One person can browse at a time. Turning this off ends the active session." Checked="SavedRoomLibraryChanged" Unchecked="SavedRoomLibraryChanged" AutomationProperties.Name="Let others browse my library" Style="{StaticResource Switch}"/>
          </StackPanel>
         </local:Stone>
         <local:Stone x:Name="SavedRoomActions" Grid.Column="4" Grid.Row="2" Style="{StaticResource Tile}">

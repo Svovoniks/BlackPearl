@@ -23,6 +23,7 @@ static class GuestLibraryPeerFixture
             }
             if (!ready) throw new Exception("Guest library test server did not start");
             await Run(url, video, check);
+            await RunMemberLibrary(url, video, check);
         }
         finally { if (!process.HasExited) process.Kill(true); await process.WaitForExitAsync(); await Task.WhenAll(output, errors); }
     }
@@ -226,6 +227,74 @@ static class GuestLibraryPeerFixture
             "a video read that gets no answer twice replaces the connection, which then delivers it");
         check(PlaybackDiagnostics.Recent().Any(line => line.Contains("\"kind\":\"peer-departed\"") && line.Contains("A video read got no answer")),
             "the connection's departure says a video read got no answer");
+    }
+
+    // Someone who isn't streaming shares their library too. The streamer and a third member browse it directly, one at a
+    // time, and a title picked there makes its owner the streamer.
+    public static async Task RunMemberLibrary(string server, string video, Action<bool, string> check)
+    {
+        var ownerStore = new LibraryStore(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(video))!, "member-library-" + Guid.NewGuid().ToString("N")));
+        await using var streamer = new RoomClient(); await using var owner = new RoomClient(ownerStore); await using var third = new RoomClient();
+        await streamer.ConnectAsync(server, "Streamer", persistent: true);
+        await owner.ConnectAsync(server, "Owner", streamer.Identity!.Room); await third.ConnectAsync(server, "Third", streamer.Identity.Room);
+        async Task Until(Func<bool> condition, string name)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(25);
+            while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(20);
+            check(condition(), name);
+        }
+        var ownerId = owner.Identity!.Peer;
+        await Until(() => streamer.IsLinked(ownerId) && third.IsLinked(ownerId) && owner.IsLinked(third.Identity!.Peer) && streamer.LibraryOf(ownerId) is { Browsing: false },
+            "every member hears whether someone else's library is shared, and it starts unshared");
+        owner.SetHostedLibrary([new MediaItem("owner-video", video, "Owner's film", "Movie", 2012)]);
+        var pages = new ConcurrentDictionary<(string Client, long Number), WireMessage>();
+        var started = new ConcurrentBag<string>();
+        void Listen(RoomClient client, string name) => client.Message += message =>
+        {
+            if (message.Type is "catalog-page" or "catalog-error" && message.Sender == ownerId) pages[(name, message.Number)] = message;
+            if (message.Type == "catalog-started" && message.Sender == ownerId) started.Add(name);
+        };
+        Listen(streamer, "streamer"); Listen(third, "third");
+        streamer.SendCatalog(ownerId, new("catalog-browse", Number: 4001, Data: Wire.Serialize(new LibraryBrowseRequest())));
+        await Until(() => pages.ContainsKey(("streamer", 4001)), "a library that isn't shared answers a browse");
+        check(pages[("streamer", 4001)].Type == "catalog-error" && owner.OwnLibrary.Activity is null, "a library that isn't shared turns browsing down");
+        // A streamer from before catalog-share answers it with a room error, so it is told only once its room state says it
+        // takes it. Here the owner takes the streamer for one from 0.3.180, which says only 3.
+        var features = typeof(RoomClient).GetField("hostFeatures", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        check(((int)features.GetValue(owner)! & 4) != 0, "a streamer says it takes members' library state");
+        var ownerErrors = new ConcurrentBag<WireMessage>(); owner.Message += message => { if (message.Type == "error") ownerErrors.Add(message); };
+        features.SetValue(owner, 3);
+        owner.ShareLibrary(true);
+        await Until(() => third.LibraryOf(ownerId) is { Browsing: true }, "the others who aren't streaming hear at once");
+        await Task.Delay(800);
+        check(streamer.LibraryOf(ownerId) is { Browsing: false }, "a streamer whose state doesn't say it takes library state isn't sent it");
+        // The streamer's next state says it does: it hears then.
+        streamer.ShareLibrary(true); streamer.ShareLibrary(false);
+        await Until(() => streamer.LibraryOf(ownerId) is { Browsing: true, Activity: null } && third.LibraryOf(ownerId) is { Browsing: true } && owner.Identity!.Host == false,
+            "a member who isn't streaming shares their library with the room");
+        check(ownerErrors.IsEmpty, "sharing raises no room error");
+        check(ownerStore.Setting("room:" + owner.ServerAddress + ":" + owner.Identity!.Room.ToUpperInvariant() + ":libraryBrowsing") == "true", "sharing is remembered for the room");
+        streamer.SendCatalog(ownerId, new("catalog-browse", Number: 4002, Data: Wire.Serialize(new LibraryBrowseRequest())));
+        await Until(() => pages.TryGetValue(("streamer", 4002), out var page) && page.Type == "catalog-page", "the streamer browses the library of someone who isn't streaming");
+        check(Wire.Read<LibraryBrowsePage>(pages[("streamer", 4002)].Data!).Entries.Single().Id == "owner-video" && !pages[("streamer", 4002)].Data!.Contains(video.Replace("\\", "\\\\")),
+            "the page lists the owner's titles without their file paths");
+        await Until(() => owner.OwnLibrary.Activity?.Peer == streamer.Identity!.Peer && third.LibraryOf(ownerId)?.Activity?.Name == "Streamer" && streamer.Snapshot?.LibraryActivity is null,
+            "everyone sees who is browsing that library, and the streamer's own stays free");
+        third.SendCatalog(ownerId, new("catalog-browse", Number: 4003, Data: Wire.Serialize(new LibraryBrowseRequest())));
+        await Until(() => pages.ContainsKey(("third", 4003)), "a second person asks for the same library");
+        check(pages[("third", 4003)] is { Type: "catalog-error" } busy && busy.Text!.Contains("Someone else is browsing"), "one person browses a library at a time");
+        streamer.SendCatalog(ownerId, new("catalog-release"));
+        await Until(() => third.LibraryOf(ownerId) is { Activity: null } && owner.OwnLibrary.Activity is null, "leaving a library frees it for the next person");
+        third.SendCatalog(ownerId, new("catalog-browse", Number: 4004, Data: Wire.Serialize(new LibraryBrowseRequest())));
+        await Until(() => pages.TryGetValue(("third", 4004), out var page) && page.Type == "catalog-page", "the next person browses it");
+        third.SendCatalog(ownerId, new("catalog-watch", Number: 4005, Target: "owner-video"));
+        await Until(() => started.Contains("third") && owner.Identity!.Host && streamer.Snapshot?.Media?.Title == "Owner's film" && third.Snapshot?.Media?.Title == "Owner's film",
+            "a title picked in someone's library makes them the streamer and plays it for everyone");
+        check(!streamer.Identity!.Host && owner.OwnLibrary is { Browsing: true }, "the library stays shared when its owner takes the streaming role");
+        owner.ShareLibrary(false);
+        await Until(() => third.LibraryOf(ownerId) is { Browsing: false, Activity: null } && third.Snapshot?.LibraryBrowsing == false, "turning sharing off ends the session in progress, for apps that read it from the room's state too");
+        await owner.DisposeAsync();
+        await Until(() => streamer.LibraryOf(ownerId) is null, "someone who left is no longer listed as sharing");
     }
 
     // Holds back the reads it is told to, until the reader gives up on them.

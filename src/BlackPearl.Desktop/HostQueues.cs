@@ -21,7 +21,7 @@ public partial class MainWindow
     // Checks connect two windows directly instead of over a peer connection.
     internal Action<string, WireMessage>? queueOutbox;
 
-    private bool ShowingHostQueues => browsingStreamerLibrary && hostQueues is not null && room is { IsConnected: true, Identity.Host: false };
+    private bool ShowingHostQueues => GuestLibrary && browsedOwner == StreamerId && hostQueues is not null && room is { IsConnected: true, Identity.Host: false };
     // The queues the Queues page shows and edits: the host's for a guest in a room, otherwise this app's own.
     private List<SavedQueue> QueueSource => ShowingHostQueues ? hostQueueList : savedQueues;
     private Dictionary<string, MediaItem> QueueMedia() => ShowingHostQueues ? hostQueueMedia : MediaById();

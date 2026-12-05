@@ -249,7 +249,7 @@ static class HomeChecks
             typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot);
             ((TaskCompletionSource)typeof(RoomClient).GetField("directConnected", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!).SetResult();
             typeof(MainWindow).GetField("room", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, client);
-            typeof(MainWindow).GetField("browsingStreamerLibrary", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, true);
+            typeof(MainWindow).GetField("browsedOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, "host");
             Call("ShowPage", "Library"); Call("ShowPage", "Home");
             Check(Continuing().Length == 0 && System.Windows.Automation.AutomationProperties.GetName(Control<ScrollViewer>("HomePage")) == "Home · Fixture Host’s library",
                 "guest Home clears local progress and identifies the host's library");
@@ -257,7 +257,7 @@ static class HomeChecks
             for (var index = 0; index < 3; index++)
             {
                 var page = SharedLibrary.Browse(items, request with { Page = index }, playback: store.PlaybackSettings());
-                Call("ReceiveHostLibrary", new WireMessage("catalog-page", Number: Field<long>("guestBrowseRequest"), Data: Wire.Serialize(page)));
+                Call("ReceiveHostLibrary", new WireMessage("catalog-page", Sender: "host", Number: Field<long>("guestBrowseRequest"), Data: Wire.Serialize(page)));
                 await Task.Delay(30);
                 if ((index + 1) * SharedLibrary.PageSize >= page.Total) break;
             }
@@ -267,7 +267,7 @@ static class HomeChecks
             var paused = Continuing().Single(view => !view.IsEpisode);
             Check(paused.IsRemote && paused.PlaybackLabel == "Resume · 1:30", "guest Home displays the host's saved movie progress");
             Layout(1280, 850, "home-guest");
-            Call("ReceiveHostLibrary", new WireMessage("catalog-page", Number: Field<long>("guestBrowseRequest") - 1,
+            Call("ReceiveHostLibrary", new WireMessage("catalog-page", Sender: "host", Number: Field<long>("guestBrowseRequest") - 1,
                 Data: Wire.Serialize(new LibraryBrowsePage([], 0, 0, "Home"))));
             Check(Continuing().Length == 2, "stale guest responses cannot replace Home rows");
             // A streamer whose app draws for guests gets the same filters as Home in your own library; the host's app answers each draw.
@@ -286,7 +286,7 @@ static class HomeChecks
             {
                 var sent = Sent("catalog-draw").Single();
                 var drawn = SharedLibrary.Draw(items, Wire.Read<LibraryDrawRequest>(sent.Data!), playback: store.PlaybackSettings());
-                await Receive(new WireMessage("catalog-drawn", Number: sent.Number, Data: Wire.Serialize(drawn)));
+                await Receive(new WireMessage("catalog-drawn", Sender: "host", Number: sent.Number, Data: Wire.Serialize(drawn)));
                 await Task.Delay(30);
                 return sent;
             }
@@ -342,7 +342,7 @@ static class HomeChecks
             var kept = Field<LibraryCardView?>("homeMystery");
             Choose("MysteryKindChoice", "Anime");
             var failed = Sent("catalog-draw").Single();
-            await Receive(new WireMessage("catalog-error", Number: failed.Number, Text: "Their app is busy. Try again shortly."));
+            await Receive(new WireMessage("catalog-error", Sender: "host", Number: failed.Number, Text: "Their app is busy. Try again shortly."));
             Call("RenderGuestHome"); Call("RefreshSharedLibrary");
             Check(ReferenceEquals(Field<LibraryCardView?>("homeMystery"), kept) && Continuing().Length == 2 && Field<string?>("guestLibraryNotice") is null &&
                 Sent("catalog-draw").Count == 0, "a failed guest draw keeps the card and Home, and is not asked again on every refresh");
@@ -372,7 +372,7 @@ static class HomeChecks
             typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot with { LibraryBrowsing = false, LibraryActivity = null });
             Call("RefreshSharedLibrary");
             await Until(() => Continuing().Length == 2 && !Continuing().Any(view => view.IsRemote));
-            Check(!Field<bool>("browsingStreamerLibrary") && System.Windows.Automation.AutomationProperties.GetName(Control<ScrollViewer>("HomePage")) == "Home",
+            Check(typeof(MainWindow).GetField("browsedOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window) is null && System.Windows.Automation.AutomationProperties.GetName(Control<ScrollViewer>("HomePage")) == "Home",
                 "when the streamer stops sharing their library, Home returns to your own at once");
             typeof(MainWindow).GetField("room", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, null);
             Call("RefreshSharedLibrary");

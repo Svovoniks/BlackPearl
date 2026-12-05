@@ -153,19 +153,37 @@ static class HostlessRoomUiChecks
             Call("ShowPage", "Library");
             await Wait(() => Control<ItemsControl>("PosterGrid").Items.Count > 0, "in a room, the Library tab shows the user's own titles");
             var ownCards = Control<ItemsControl>("PosterGrid").Items.Count;
+            // Without streaming, Riley's library is listed in the sidebar, greyed out until Riley shares it.
+            var picker = Control<Button>("LibraryPickerButton");
+            object[] Choices() => ((System.Collections.IEnumerable)typeof(MainWindow).GetMethod("LibraryChoices", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, [])!).Cast<object>().ToArray();
+            (string Name, string? Note, bool Available) Choice(object choice) => ((string)choice.GetType().GetProperty("Name")!.GetValue(choice)!,
+                (string?)choice.GetType().GetProperty("Note")!.GetValue(choice), (bool)choice.GetType().GetProperty("Available")!.GetValue(choice)!);
+            await Wait(() => picker.Visibility == Visibility.Visible && Text("LibraryPickerLabel") == "My library" && Choices() is [var only] && Choice(only) == ("Riley", "Library sharing disabled", false),
+                "in a room, the sidebar lists everyone else's library, greyed out with the reason while they don't share it");
+            back.ShareLibrary(true);
+            await Wait(() => Choices() is [var shared] && Choice(shared) == ("Riley", null, true), "someone who shares their library without streaming is offered in the sidebar");
+            check(back.Identity?.Host == false && own.Identity?.Host == true, "Riley shares while Sam holds the streaming role");
+            Call("ChooseLibrary", back.Identity!.Peer);
+            await Wait(() => (string?)Field("browsedOwner") == back.Identity.Peer && Control<ItemsControl>("PosterGrid").Items.Count == 6 && Text("LibraryPickerLabel") + Text("LibraryPickerSuffix") == "Riley’s library",
+                "choosing someone in the sidebar shows their titles in the Library tab, though they aren't streaming");
+            await Wait(() => back.OwnLibrary.Activity?.Name == "Sam", "the library's owner sees who is browsing it");
+            await Shot("11-browsing-a-member-library", "LibraryPage");
+            back.ShareLibrary(false);
+            await Wait(() => Field("browsedOwner") is null && Control<ItemsControl>("PosterGrid").Items.Count == ownCards && Choices() is [var stopped] && !Choice(stopped).Available,
+                "when they stop sharing, the Library tab returns to the user's own titles and the sidebar greys them out again");
             await back.BecomeHostAsync();
             back.Send(new("catalog-permission", Number: 1));
             var offer = Control<FrameworkElement>("StreamerLibraryOffer"); var browse = Control<Button>("BrowseStreamerLibraryButton");
             await Wait(() => offer.Visibility == Visibility.Visible && browse.Content as string == "Browse Riley’s library" && Text("StreamerLibraryOfferText") == "Riley lets the room browse their library",
                 "when the streamer shares their library, the Library tab offers it without replacing the user's own");
             check(Control<ItemsControl>("PosterGrid").Items.Count == ownCards && ownCards != 6 && Control<FrameworkElement>("GuestLibraryStatus").Visibility != Visibility.Visible, "the user's own library stays on screen until they choose to browse");
-            await Shot("11-library-offer", "LibraryPage");
+            await Shot("12-library-offer", "LibraryPage");
             browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await Wait(() => (bool)Field("browsingStreamerLibrary")! && Control<ItemsControl>("PosterGrid").Items.Count == 6 && browse.Content as string == "Back to my library",
+            await Wait(() => Field("browsedOwner") is not null && Control<ItemsControl>("PosterGrid").Items.Count == 6 && browse.Content as string == "Back to my library",
                 "Browse shows the streamer's titles in the Library tab, with a way back");
-            await Shot("12-browsing-their-library", "LibraryPage");
+            await Shot("13-browsing-their-library", "LibraryPage");
             browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await Wait(() => !(bool)Field("browsingStreamerLibrary")! && Control<ItemsControl>("PosterGrid").Items.Count == ownCards && Control<FrameworkElement>("GuestLibraryStatus").Visibility != Visibility.Visible,
+            await Wait(() => Field("browsedOwner") is null && Control<ItemsControl>("PosterGrid").Items.Count == ownCards && Control<FrameworkElement>("GuestLibraryStatus").Visibility != Visibility.Visible,
                 "Back to my library returns to the user's own titles");
             await Wait(() => back.Snapshot?.LibraryActivity is null, "leaving their library frees it for the next person");
             await (Task)Call("Disconnect", false, false)!;

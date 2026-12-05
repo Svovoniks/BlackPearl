@@ -34,7 +34,7 @@ static class HostLibraryBrowseChecks
                         var key = (string)entry.Value!.GetType().GetProperty("Key")!.GetValue(entry.Value)!;
                         var count = (artworkData.Length + 7999) / 8000;
                         for (var index = 0; index < count; index++)
-                            Call("ReceiveHostArtwork", new WireMessage("catalog-artwork-chunk", Number: (long)entry.Key,
+                            Call("ReceiveHostArtwork", new WireMessage("catalog-artwork-chunk", Sender: "host", Number: (long)entry.Key,
                                 Data: Wire.Serialize(new LibraryArtworkChunk(key, index, count,
                                     artworkData.Substring(index * 8000, Math.Min(8000, artworkData.Length - index * 8000))))));
                     }
@@ -51,8 +51,14 @@ static class HostLibraryBrowseChecks
         typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot);
         ((TaskCompletionSource)typeof(RoomClient).GetField("directConnected", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!).SetResult();
         typeof(MainWindow).GetField("room", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, client);
-        // Someone in a room sees their own library until they choose to look through the streamer's.
-        typeof(MainWindow).GetField("browsingStreamerLibrary", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, true);
+        // Someone in a room sees their own library until they choose to look through someone else's, here the streamer's.
+        typeof(MainWindow).GetField("browsedOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, "host");
+        // This member's own library as its room client describes it, for the checks below that play the library's owner.
+        void Own(RoomSnapshot shared)
+        {
+            typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, shared);
+            typeof(RoomClient).GetField("ownLibrary", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(client, new LibraryShareInfo(shared.LibraryBrowsing, shared.LibraryActivity));
+        }
         try
         {
             var pixels = Enumerable.Repeat((byte)120, 720 * 1080 * 3).ToArray();
@@ -69,7 +75,7 @@ static class HostLibraryBrowseChecks
             foreach (var browse in new[] { new LibraryBrowseRequest(), new(ParentId: "episode"), new(ParentId: "episode", Season: 1) })
                 Check(SharedLibrary.Browse([show], browse, _ => thumbnail).Entries.Single().Thumbnail == thumbnail, "show, season, and episode artwork uses regular catalog selection");
             Call("ShowPage", "Library"); Call("RefreshSharedLibrary"); Call("FilterHostLibrary");
-            void Receive(LibraryBrowsePage page, long? sequence = null) => Call("ReceiveHostLibrary", new WireMessage("catalog-page", Number: sequence ?? Field<long>("guestBrowseRequest"), Data: Wire.Serialize(page)));
+            void Receive(LibraryBrowsePage page, long? sequence = null) => Call("ReceiveHostLibrary", new WireMessage("catalog-page", Sender: "host", Number: sequence ?? Field<long>("guestBrowseRequest"), Data: Wire.Serialize(page)));
             Receive(first);
             var cards = Field<LibraryCardCollection>("guestLibraryCards");
             var grid = Control<ItemsControl>("PosterGrid");
@@ -134,13 +140,13 @@ static class HostLibraryBrowseChecks
             }
             var ownCards = Field<LibraryCardCollection>("libraryCards");
             var guestView = new LibraryBrowseView(new(), 40, 0, hostMovies[2].Id);
-            typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView } });
+            Own(snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView } });
             Call("RefreshSharedLibrary");
             var mirror = Field<LibraryCardCollection>("mirroredCards");
             var follow = Control<Button>("BrowseWithGuestButton");
             Check(!ReferenceEquals(grid.ItemsSource, mirror) && follow.Visibility == Visibility.Visible && follow.Content.ToString() == "Follow Guest",
                 "the host browses their own library while a guest browses, with a named follow button");
-            typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView with { ScrollFraction = 0.5 } } });
+            Own(snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView with { ScrollFraction = 0.5 } } });
             Call("RefreshSharedLibrary");
             Check(!ReferenceEquals(grid.ItemsSource, mirror) && follow.Content.ToString() == "Follow Guest", "guest scrolling does not move a host who is not following");
             Call("BrowseWithGuest", window, new RoutedEventArgs());
@@ -177,12 +183,12 @@ static class HostLibraryBrowseChecks
             Check(ReferenceEquals(grid.ItemsSource, ownCards), "Stop following returns to the host's own library");
             Call("BrowseWithGuest", window, new RoutedEventArgs());
             Check(ReferenceEquals(grid.ItemsSource, mirror), "following again shows the guest's location");
-            typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView with { SelectedId = hostMovies[0].Id } } });
+            Own(snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = guestView with { SelectedId = hostMovies[0].Id } } });
             Call("RefreshSharedLibrary");
             Check(Control<FrameworkElement>("Details").Visibility == Visibility.Visible && Field<MediaItem>("selected").Id == hostMovies[0].Id, "following host opens the same video details as the guest");
             // A guest who opens a search result and returns to the results is shown on Search again, not as a category.
             var searching = guestView with { Browse = guestView.Browse with { Query = "Movie" } };
-            void Mirror(LibraryBrowseView view) { typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = view } }); Call("RefreshSharedLibrary"); }
+            void Mirror(LibraryBrowseView view) { Own(snapshot with { LibraryActivity = snapshot.LibraryActivity! with { View = view } }); Call("RefreshSharedLibrary"); }
             Mirror(searching); Mirror(searching with { SelectedId = hostMovies[0].Id }); Mirror(searching);
             Check(Field<string>("currentPage") == "Library" && Field<bool>("librarySearch") && Control<FrameworkElement>("SearchHeader").Visibility == Visibility.Visible &&
                 Control<FrameworkElement>("LibraryCategoryBar").Visibility != Visibility.Visible,
@@ -191,7 +197,7 @@ static class HostLibraryBrowseChecks
             // they come back, and ends when someone else takes the slot, the guest leaves, or the host stops it.
             var withOther = snapshot with { People = [.. snapshot.People, new("other", "Other", false, true)] };
             void Activity(RoomSnapshot shared, LibraryBrowseActivity? activity)
-            { typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, shared with { LibraryActivity = activity }); Call("RefreshSharedLibrary"); }
+            { Own(shared with { LibraryActivity = activity }); Call("RefreshSharedLibrary"); }
             var activityText = Control<TextBlock>("HostLibraryActivityText");
             Activity(withOther, null);
             Check(follow.Visibility == Visibility.Visible && follow.Content.ToString() == "Stop following" && activityText.Text.StartsWith("Guest left your library"),
@@ -216,17 +222,16 @@ static class HostLibraryBrowseChecks
             Check(follow.Visibility == Visibility.Collapsed && activityText.Text == "People in the room can browse your library", "Stop following ends a follow that is waiting");
             Activity(withOther, snapshot.LibraryActivity! with { View = guestView });
             Check(follow.Content.ToString() == "Follow Guest", "a stopped follow does not pick up again when the guest comes back");
-            // The streaming role moving away and back ends following, whether or not a refresh ran while it was away.
+            // Sharing a library doesn't depend on the streaming role: a follow waiting for the guest carries on when the role
+            // moves away and back.
             void Role(bool host) => typeof(RoomClient).GetProperty("Identity")!.SetValue(client, new Welcome("fixture", "host", host, [], false));
             Call("BrowseWithGuest", window, new RoutedEventArgs()); Activity(withOther, null);
-            Role(false); Activity(withOther, null); Role(true); Activity(withOther, null);
-            Check(follow.Visibility == Visibility.Collapsed && activityText.Text == "People in the room can browse your library", "losing the streaming role ends following");
-            Activity(withOther, snapshot.LibraryActivity! with { View = guestView });
-            Check(follow.Content.ToString() == "Follow Guest" && !Field<bool>("followGuest"),
-                "a follow does not resume after the streaming role comes back");
-            Call("BrowseWithGuest", window, new RoutedEventArgs()); Activity(withOther, null);
-            Call("OnRoleChanged", client, true); Activity(withOther, snapshot.LibraryActivity! with { View = guestView });
-            Check(follow.Content.ToString() == "Follow Guest" && !Field<bool>("followGuest"), "a role change ends a waiting follow even without a refresh in between");
+            Role(false); Activity(withOther, null);
+            Check(follow.Visibility == Visibility.Visible && follow.Content.ToString() == "Stop following" && Field<bool>("followGuest"),
+                "a member who isn't streaming keeps following the guest in their library");
+            Role(true); Call("OnRoleChanged", client, true); Activity(withOther, snapshot.LibraryActivity! with { View = guestView });
+            Check(ReferenceEquals(grid.ItemsSource, mirror) && follow.Content.ToString() == "Stop following" && Field<bool>("followGuest"),
+                "following picks up again when the guest comes back, whoever streams");
         }
         finally
         {
