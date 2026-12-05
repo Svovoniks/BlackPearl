@@ -258,9 +258,21 @@ static class GuestLibraryPeerFixture
         streamer.SendCatalog(ownerId, new("catalog-browse", Number: 4001, Data: Wire.Serialize(new LibraryBrowseRequest())));
         await Until(() => pages.ContainsKey(("streamer", 4001)), "a library that isn't shared answers a browse");
         check(pages[("streamer", 4001)].Type == "catalog-error" && owner.OwnLibrary.Activity is null, "a library that isn't shared turns browsing down");
+        // A streamer from before catalog-share answers it with a room error, so it is told only once its room state says it
+        // takes it. Here the owner takes the streamer for one from 0.3.180, which says only 3.
+        var features = typeof(RoomClient).GetField("hostFeatures", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        check(((int)features.GetValue(owner)! & 4) != 0, "a streamer says it takes members' library state");
+        var ownerErrors = new ConcurrentBag<WireMessage>(); owner.Message += message => { if (message.Type == "error") ownerErrors.Add(message); };
+        features.SetValue(owner, 3);
         owner.ShareLibrary(true);
+        await Until(() => third.LibraryOf(ownerId) is { Browsing: true }, "the others who aren't streaming hear at once");
+        await Task.Delay(800);
+        check(streamer.LibraryOf(ownerId) is { Browsing: false }, "a streamer whose state doesn't say it takes library state isn't sent it");
+        // The streamer's next state says it does: it hears then.
+        streamer.ShareLibrary(true); streamer.ShareLibrary(false);
         await Until(() => streamer.LibraryOf(ownerId) is { Browsing: true, Activity: null } && third.LibraryOf(ownerId) is { Browsing: true } && owner.Identity!.Host == false,
             "a member who isn't streaming shares their library with the room");
+        check(ownerErrors.IsEmpty, "sharing raises no room error");
         check(ownerStore.Setting("room:" + owner.ServerAddress + ":" + owner.Identity!.Room.ToUpperInvariant() + ":libraryBrowsing") == "true", "sharing is remembered for the room");
         streamer.SendCatalog(ownerId, new("catalog-browse", Number: 4002, Data: Wire.Serialize(new LibraryBrowseRequest())));
         await Until(() => pages.TryGetValue(("streamer", 4002), out var page) && page.Type == "catalog-page", "the streamer browses the library of someone who isn't streaming");

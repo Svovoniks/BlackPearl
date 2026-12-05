@@ -94,7 +94,8 @@ public sealed partial class RoomClient : IAsyncDisposable
     public StreamConverter? HostedStream { get; set; }
     // What this app accepts from viewers while it plays the room's video, told to them with the room's state.
     // DrawFeature: draws Home's random pick from its library for the browsing viewer (catalog-draw).
-    private const int ReceiveRateFeature = 1, DrawFeature = 2, HostFeatures = ReceiveRateFeature | DrawFeature;
+    // LibraryShareFeature: takes catalog-share, each member's library state. Streamers from before it answer that with an error.
+    private const int ReceiveRateFeature = 1, DrawFeature = 2, LibraryShareFeature = 4, HostFeatures = ReceiveRateFeature | DrawFeature | LibraryShareFeature;
     private int hostFeatures;
     public bool StreamerDrawsTitles => Identity?.Host == false && (Volatile.Read(ref hostFeatures) & DrawFeature) != 0;
     private readonly ConcurrentDictionary<string, (int Kbps, long At)> receiveRates = new();
@@ -251,7 +252,8 @@ public sealed partial class RoomClient : IAsyncDisposable
     {
         if (!IsConnected) throw new IOException("Room connection is closed. Rejoin the room to reconnect.");
         if (!IsLinked(owner)) throw new IOException("Still connecting to them. Try again in a moment.");
-        browsedLibrary = owner;
+        // Leaving a library ends its exemption from the message budget.
+        browsedLibrary = message.Type == "catalog-release" ? null : owner;
         if (!events.Writer.TryWrite(new("catalog-out", owner, message))) throw new IOException("Room control queue is full");
     }
     private bool Admitted(string id) => roster.Any(p => p.Id == id && p.Approved);
@@ -278,8 +280,11 @@ public sealed partial class RoomClient : IAsyncDisposable
         if (toldLibrary is not { } info) return;
         var message = ShareMessage(info); string? text = null;
         foreach (var id in negotiated.Keys.ToArray())
-            if (Admitted(id) && libraryTold.Add(id)) SendPeer(id, message, text ??= Wire.Serialize(message));
+            if (Admitted(id) && TakesLibraryState(id) && libraryTold.Add(id)) SendPeer(id, message, text ??= Wire.Serialize(message));
     }
+    // Members from before catalog-share ignore it, except while they stream: then they answer it with a room error. A
+    // streamer is told once its room state says it takes it.
+    private bool TakesLibraryState(string id) => Identity?.Host == true || id != hostPeer || (Volatile.Read(ref hostFeatures) & LibraryShareFeature) != 0;
     private void ReceiveLibraryShare(string sender, WireMessage message)
     {
         LibraryBrowseActivity? activity = null;
@@ -708,7 +713,10 @@ public sealed partial class RoomClient : IAsyncDisposable
     // Someone else took the streaming role: this member's video ends, and it follows theirs.
     private void Demote()
     {
-        coordinator = null; HostedMedia = null; assets.Clear(); artworkTransfers.Clear(); receiveRates.Clear();
+        // The room video's artwork goes with the role; posters for someone browsing this member's library keep coming.
+        foreach (var uploads in artworkTransfers.Values) uploads.RemoveAll(upload => upload.Type == "session-artwork-chunk");
+        foreach (var empty in artworkTransfers.Where(pair => pair.Value.Count == 0).Select(pair => pair.Key).ToArray()) artworkTransfers.Remove(empty);
+        coordinator = null; HostedMedia = null; assets.Clear(); receiveRates.Clear();
         Identity = Identity! with { Host = false };
         publishedSnapshot = publishedRecipients = null;
         ResetHostLink();
@@ -867,6 +875,8 @@ public sealed partial class RoomClient : IAsyncDisposable
                     // Recovery to the same host keeps its RTT-compensated samples instead of an uncompensated reset.
                     if (clockHost != sender) { clock.Initialize(state.HostNowMs); clockHost = sender; }
                     receivedSequence = state.Sequence; hostFeatures = state.Features; ApplySnapshot(state.Snapshot);
+                    // A streamer that takes this member's library state hears it now, if it hasn't.
+                    TellLibrary();
                     directConnected.TrySetResult();
                     ReconcileVoice();
                     if (Interlocked.Exchange(ref peerRecovering, 0) != 0)

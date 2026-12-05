@@ -55,6 +55,8 @@ public partial class MainWindow
     private void RefreshSharedLibrary()
     {
         if (GuestLibraryStatus is null) return;
+        // Their name is kept while they are here, so the message after they leave can still name them.
+        if (browsedOwner is { } named && room?.Snapshot?.People.FirstOrDefault(person => person.Id == named)?.Name is { } present) browsedOwnerName = present;
         // They left the room or stopped sharing their library: go back to this app's own rather than sit in an empty one.
         if (GuestLibrary && room is { IsConnected: true } client && browsedOwner is { } chosen)
         {

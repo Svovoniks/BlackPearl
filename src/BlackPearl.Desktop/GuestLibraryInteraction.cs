@@ -11,8 +11,7 @@ public partial class MainWindow
     private string HostLibraryName => LibraryOwnerName + "’s library";
     // The name of whoever's library is being browsed, kept after they leave so the message saying so can name them.
     private string? browsedOwnerName;
-    private string LibraryOwnerName => browsedOwner is { } owner && room?.Snapshot?.People.FirstOrDefault(person => person.Id == owner)?.Name is { } name
-        ? browsedOwnerName = name : browsedOwnerName ?? "Someone";
+    private string LibraryOwnerName => (browsedOwner is { } owner ? room?.Snapshot?.People.FirstOrDefault(person => person.Id == owner)?.Name : null) ?? browsedOwnerName ?? "Someone";
     private string? guestHoveredId;
     private readonly DispatcherTimer guestViewDelay = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private bool guestViewDelayInitialized;
