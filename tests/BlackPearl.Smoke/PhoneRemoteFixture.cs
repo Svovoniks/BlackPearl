@@ -219,7 +219,20 @@ static class PhoneRemoteFixture
             check(tail.Bytes.AsSpan().SequenceEqual(video.AsSpan(599990)) && (await phone.Read("file/test", 600000, 100)).Bytes.Length == 0, "a read past the end of the video is cut short, and one at its end is empty");
             check((await phone.Read("file/other", 0, 100)).Error == "gone" && (await phone.Read("stream/busy/0", 0, 100)).Error == "busy", "a resource the PC doesn't offer is refused, and one still being prepared asks the phone to try again");
             var welcomed = await phone.Welcome;
-            check(welcomed.GetProperty("features").EnumerateArray().Select(f => f.GetString()).SequenceEqual(["library", "watch", "ping"]), "the PC's welcome lists the library and watch features, and that it answers pings");
+            check(welcomed.GetProperty("features").EnumerateArray().Select(f => f.GetString()).SequenceEqual(["library", "watch", "ping", "media-links"]), "the PC's welcome lists the library and watch features, that it answers pings, and that it takes media links");
+            // Media links: extra connections beside the link, each with a media channel that reads as the link's own.
+            var extra = phone.OpenMediaLink(2);
+            var other = phone.OpenMediaLink(3);
+            check(await Task.WhenAny(Task.WhenAll(extra.Open.Task, other.Open.Task), Task.Delay(15000)) is var opened && extra.Open.Task.IsCompleted && other.Open.Task.IsCompleted,
+                "a phone opens media links through its link's own channel");
+            var (viaLink, viaOther) = (extra.Read("file/test", 0, 262144), other.Read("file/test", 262144, 262144));
+            check((await viaLink).Bytes.AsSpan().SequenceEqual(video.AsSpan(0, 262144)) && (await viaOther).Bytes.AsSpan().SequenceEqual(video.AsSpan(262144, 262144)) &&
+                (await extra.Read("file/other", 0, 100)).Error == "gone", "reads on media links come from the phone's stream, as on its own media channel");
+            phone.Send(new { type = "media-link", link = 3, close = true });
+            check(await Task.WhenAny(other.Closed.Task, Task.Delay(3000)) != other.Closed.Task && (await extra.Read("file/test", 599990, 100)).Bytes.AsSpan().SequenceEqual(video.AsSpan(599990)),
+                "a media link the phone closes is closed without an echo, and the others keep reading");
+            phone.Send(new { type = "media-link", link = 9, sdp = "v=0" });
+            check(await phone.Next("media-link", 1500) is null, "a media link out of range is ignored");
             phone.Send(new { type = "browse", request = 7, home = true });
             using (var waitRequest = new CancellationTokenSource(5000))
             {
@@ -238,7 +251,7 @@ static class PhoneRemoteFixture
                 "the PC reports how each phone's link was set up: its stages, its path, and the phone app's version");
             check(await Until(() => phone.PcPings > 0 && windows.Any(w => w is { Pongs: > 0, RttMedian: > 0, Path: "direct", Via: "server", End: "open" } && w.RttP90 >= w.RttMedian && w.RttMax >= w.RttP90), 8000),
                 "the PC pings a phone whose hello says it answers, and reports the round trips in stretches while the link stays open");
-            check(await Until(() => windows.Sum(w => w.Reads) >= 3 && windows.Sum(w => w.MediaBytes) == 262144 + 10 && windows.Sum(w => w.Busy) >= 1 && windows.Any(w => w.ReadWaitMedian >= 0), 8000),
+            check(await Until(() => windows.Sum(w => w.Reads) >= 6 && windows.Sum(w => w.MediaBytes) == 3 * 262144 + 20 && windows.Sum(w => w.Busy) >= 1 && windows.Any(w => w.ReadWaitMedian >= 0), 8000),
                 $"the PC's link reports count the reads it answered, their bytes, and the ones it was too busy for ({string.Join("; ", windows.Select(w => $"{w.Reads} reads {w.MediaBytes} bytes {w.Busy} busy"))})");
             check(windows.All(w => w.Measurements.Count <= PhoneLinkWindow.MeasurementLimit), "a link report sets no more measurements than Sentry keeps");
             // Windows of 2 seconds here, so a dozen have passed: those with only pings go once an hour.

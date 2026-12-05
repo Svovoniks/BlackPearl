@@ -80,7 +80,7 @@ sealed class FakePhone : IAsyncDisposable
         var result = new FakePhone { phone = phone, key = key };
         result.server = await PhoneServerSocket.Open(url, pcId);
         if (await result.server.Next("remote-welcome") is not { } welcome) throw new IOException("No welcome from the room server");
-        var servers = Wire.Read<RemoteWelcome>(welcome.Data!).IceServers;
+        var servers = result.servers = Wire.Read<RemoteWelcome>(welcome.Data!).IceServers ?? [];
         // A PC's home-network socket hands out the session id to offer under (PHONE-REMOTE.md, "On the home network").
         using (var data = JsonDocument.Parse(welcome.Data!))
             if (data.RootElement.TryGetProperty("session", out var handed) && handed.GetString() is { Length: 32 } given) { result.session = given; result.lan = true; }
@@ -96,6 +96,7 @@ sealed class FakePhone : IAsyncDisposable
         {
             var message = JsonDocument.Parse(text.Text).RootElement.Clone();
             if (message.GetProperty("type").GetString() == "welcome") result.welcome.TrySetResult(message);
+            if (message.GetProperty("type").GetString() == "media-link" && result.links.TryGetValue(message.GetProperty("link").GetInt32(), out var link)) { link.Signal(message); return; }
             // The PC's own pings, sent to phones whose hello lists `ping` (PHONE-REMOTE.md, "Measuring the link"): answered
             // at once, as BlackPearl Mobile does, and kept out of the messages checks wait for.
             if (message.GetProperty("type").GetString() == "ping")
@@ -151,6 +152,57 @@ sealed class FakePhone : IAsyncDisposable
         }
     }
 
+    // Media links (PHONE-REMOTE.md, "Media links"): extra connections, each with a media channel, signaled on the link.
+    string[] servers = [];
+    readonly ConcurrentDictionary<int, MediaLink> links = new();
+    public sealed class MediaLink(FakePhone phone, int number)
+    {
+        public RtcPeerConnection Peer = null!;
+        public IRtcDataChannel Media = null!;
+        public readonly TaskCompletionSource Open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly ConcurrentQueue<RtcCandidate> early = new();
+        bool answered;
+        public void Signal(JsonElement message)
+        {
+            if (message.TryGetProperty("closed", out _)) { Closed.TrySetResult(); return; }
+            if (message.TryGetProperty("sdp", out var sdp))
+            {
+                Peer.SetRemoteDescription(new RtcDescription { Type = RtcDescriptionType.Answer, Sdp = sdp.GetString()! });
+                answered = true;
+                while (early.TryDequeue(out var queued)) Peer.AddRemoteCandidate(queued);
+            }
+            else if (message.TryGetProperty("candidate", out var c))
+            {
+                var candidate = new RtcCandidate { Content = "a=" + c.GetString(), Mid = message.TryGetProperty("mid", out var mid) ? mid.GetString() ?? "0" : "0" };
+                if (answered) Peer.AddRemoteCandidate(candidate); else early.Enqueue(candidate);
+            }
+        }
+        public async Task<(byte[] Bytes, long Length, string? Error)> Read(string resource, long offset, int count)
+        {
+            var id = Interlocked.Increment(ref phone.nextRead);
+            var pending = phone.reads[id] = new Pending();
+            Media.Send(Wire.Serialize(new { type = "read", id, resource, offset, count }));
+            return await pending.Done.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+    }
+    public MediaLink OpenMediaLink(int number)
+    {
+        var link = links[number] = new MediaLink(this, number);
+        link.Peer = new RtcPeerConnection(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
+        link.Peer.OnLocalDescriptionSafe += (_, d) => Send(new { type = "media-link", link = number, sdp = d.Sdp });
+        link.Peer.OnCandidateSafe += (_, c) => Send(new { type = "media-link", link = number, candidate = c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, mid = c.Mid });
+        link.Media = link.Peer.CreateDataChannel(new RtcCreateDataChannelArgs { Label = PhoneRemoteProtocol.MediaLabel });
+        link.Media.OnOpen += _ => link.Open.TrySetResult();
+        link.Media.OnBinaryReceivedSafe += (_, frame) => Frame(frame.Data.ToArray());
+        link.Media.OnTextReceivedSafe += (_, text) =>
+        {
+            using var json = JsonDocument.Parse(text.Text);
+            if (reads.TryRemove(json.RootElement.GetProperty("id").GetUInt32(), out var failed)) failed.Done.TrySetResult(([], 0, json.RootElement.GetProperty("code").GetString()));
+        };
+        return link;
+    }
+
     public string Session => session;
     // Whether it answers the PC's pings, and how many it got.
     public bool AnswerPings { get; set; } = true;
@@ -192,6 +244,7 @@ sealed class FakePhone : IAsyncDisposable
     {
         try { channel?.Dispose(); } catch { }
         try { media?.Dispose(); } catch { }
+        foreach (var link in links.Values) { try { link.Media?.Dispose(); } catch { } try { link.Peer?.Dispose(); } catch { } }
         try { peer?.Dispose(); } catch { }
         await server.DisposeAsync();
     }
