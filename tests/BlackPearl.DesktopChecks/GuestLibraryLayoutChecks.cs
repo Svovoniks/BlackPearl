@@ -27,7 +27,7 @@ static class GuestLibraryLayoutChecks
             typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, new RoomSnapshot(people, null, null, false));
             typeof(MainWindow).GetField("room", Flags)!.SetValue(window, client);
             // Someone in a room sees their own queues until they choose to look through the streamer's library.
-            typeof(MainWindow).GetField("browsingStreamerLibrary", Flags)!.SetValue(window, !isHost);
+            typeof(MainWindow).GetField("browsedOwner", Flags)!.SetValue(window, isHost ? null : "host");
             return client;
         }
         var hostClient = Join(host, "host", true); var guestClient = Join(guest, "guest", false);

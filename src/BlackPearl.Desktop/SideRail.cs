@@ -51,7 +51,7 @@ public partial class MainWindow
     private Button[] RailEntries => [HomeNav, SearchNav, LibraryNav, MusicLibraryNav, QueuesNav, RoomNav, SettingsNav];
     /// <summary>The sidebar's words, which fade out before it narrows and back in once it has widened.</summary>
     private IEnumerable<UIElement> RailText => RailEntries.Select(button => button.Content).OfType<Panel>().Where(panel => panel.Children.Count > 1)
-        .Select(panel => panel.Children[1]).Append(RailBrandName).Append(NowPlayingText);
+        .Select(panel => panel.Children[1]).Append(RailBrandName).Append(NowPlayingText).Append(LibraryPickerText);
     private static double Lerp(double from, double to, double progress) => from + (to - from) * progress;
 
     private void InitializeSideRail()
@@ -192,6 +192,7 @@ public partial class MainWindow
         // Without their labels, the icons name themselves in a tooltip. Buttons with their own tooltip keep it.
         foreach (var button in new[] { HomeNav, LibraryNav, MusicLibraryNav, QueuesNav, RoomNav, SettingsNav })
             button.ToolTip = railCollapsed ? AutomationProperties.GetName(button) : null;
+        RefreshLibraryPicker();
         // Unfolding brings the words back first, faded out, so they can fade in as the sidebar widens.
         if (!railCollapsed) ShowRailText(true);
         var from = RailFold; var to = railCollapsed ? 1.0 : 0.0;

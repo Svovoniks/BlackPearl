@@ -120,10 +120,12 @@ public partial class MainWindow
         DisconnectSavedRoomButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         DisconnectSavedRoomButton.IsEnabled = connected && !roomBusy;
         RefreshSavedRoomVoice();
-        // What others may do while this person plays a video here. It is their own choice, kept for the room.
+        // What others may do while this person plays a video here, and with their library at any time. It is their own
+        // choice, kept for the room.
         SavedRoomSharedControls.IsEnabled = SavedRoomLibraryBrowsing.IsEnabled = saved is not null;
         updatingLibraryPermission = true;
-        SavedRoomLibraryBrowsing.IsChecked = streaming ? room!.Snapshot?.LibraryBrowsing == true : saved is not null && library.Setting(SavedRoomSetting(saved, "libraryBrowsing")) == "true";
+        // The room's client starts from the saved choice, and a change is saved as it is made, so the setting is current.
+        SavedRoomLibraryBrowsing.IsChecked = saved is not null && library.Setting(SavedRoomSetting(saved, "libraryBrowsing")) == "true";
         updatingLibraryPermission = false;
         SavedRoomSharedControls.IsChecked = streaming ? room!.Snapshot?.SharedControls == true : saved is not null && library.Setting(SavedRoomSetting(saved, "sharedControls")) != "false";
         // Members are remembered for when the app isn't connected.

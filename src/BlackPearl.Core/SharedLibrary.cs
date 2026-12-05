@@ -50,6 +50,9 @@ public sealed class ArtworkBandwidth
     public void Slowed() => charactersPerSecond = charactersPerSecond is { } rate ? rate / 2 : null;
 }
 public record LibraryBrowseActivity(string Peer, string Name, string Location, string Query, long UpdatedAt, LibraryBrowseView? View = null);
+// One member's library as the others in the room see it: whether they may browse it, and who is browsing it now.
+// Draws: its app draws Home's random pick (catalog-draw). Pointers: it shows the browsing person's mouse (catalog-pointer).
+public record LibraryShareInfo(bool Browsing, LibraryBrowseActivity? Activity, bool Draws = true, bool Pointers = true);
 
 public static class SharedLibrary
 {

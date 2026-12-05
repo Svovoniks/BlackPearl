@@ -313,7 +313,7 @@ public partial class MainWindow
         MysteryPoolBar.Visibility = GuestLibrary ? Visibility.Collapsed : Visibility.Visible;
         HomeMysteryRandom.Visibility = mysteryFiltersChosen && !GuestLibrary ? Visibility.Visible : Visibility.Collapsed;
         MysteryGuestPool.Visibility = GuestLibrary ? Visibility.Visible : Visibility.Collapsed;
-        if (GuestLibrary) MysteryGuestPool.Text = $"that {StreamerName} hasn't started.";
+        if (GuestLibrary) MysteryGuestPool.Text = $"that {LibraryOwnerName} hasn't started.";
         LibraryCardView? pick = waiting ? null : homeMysteryFallback; var note = ""; var empty = "Try another type or length.";
         if (waiting) HomeMysteryDraw.IsEnabled = false;
         else if (remote is { Unseen: > 0 })
@@ -361,7 +361,7 @@ public partial class MainWindow
     private void RequestGuestDraw(bool animate)
     {
         if (!GuestLibrary || !OwnsLibrary) { guestDraw = null; guestDrawPending = null; return; }
-        if (room?.StreamerDrawsTitles != true) return;
+        if (OwnerLibrary?.Draws != true) return;
         bool Current(string? kind, MysteryLength length, int seed, int visit) =>
             kind == mysteryKind && length == mysteryLength && seed == mysteryDraw && visit == homeSeed;
         // An unanswered request is given up after the time the library itself waits.
@@ -376,14 +376,14 @@ public partial class MainWindow
         // One that could not be sent is not waited on: the card shows what it had, and the next refresh asks again.
         try
         {
-            room.Send(new("catalog-draw", Number: request.Number, Data: Wire.Serialize(new LibraryDrawRequest(mysteryKind, mysteryLength, mysteryDraw,
+            room.SendCatalog(browsedOwner!, new("catalog-draw", Number: request.Number, Data: Wire.Serialize(new LibraryDrawRequest(mysteryKind, mysteryLength, mysteryDraw,
                 guestDraw?.Pick?.Card.Media.Id, guestDraw is { } previous && previous.Seed != mysteryDraw))));
         }
         catch (System.IO.IOException ex) { guestDrawPending = null; SetStatus(ex.Message); }
     }
     private void ReceiveGuestDraw(WireMessage message)
     {
-        if (guestDrawPending is not { } request || message.Number != request.Number) return;
+        if (guestDrawPending is not { } request || message.Number != request.Number || message.Sender != browsedOwner) return;
         guestDrawPending = null;
         if (!GuestLibrary || !OwnsLibrary) return;
         LibraryDraw draw;
@@ -401,7 +401,7 @@ public partial class MainWindow
     // A failed draw keeps the card as it was, answered for these filters, so it is not asked again on every refresh.
     private bool ReceiveGuestDrawError(WireMessage message)
     {
-        if (message.Type != "catalog-error" || guestDrawPending is not { } request || message.Number != request.Number) return false;
+        if (message.Type != "catalog-error" || guestDrawPending is not { } request || message.Number != request.Number || message.Sender is { } from && from != browsedOwner) return false;
         guestDrawPending = null;
         guestDraw = guestDraw is { } shown ? shown with { Kind = request.Kind, Length = request.Length, Seed = request.Seed, Visit = request.Visit }
             : new(request.Kind, request.Length, request.Seed, request.Visit, null, 0, 0);

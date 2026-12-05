@@ -25,7 +25,8 @@ public sealed partial class RoomClient : IAsyncDisposable
     private readonly Channel<RoomEvent> events = Channel.CreateBounded<RoomEvent>(256);
     // Bounds each peer's share of the control queue before its messages are enqueued,
     // so one peer cannot overflow the queue or starve local and discovery events.
-    // The streamer sends bursts of state, library pages and artwork, so its messages are queued without a rate budget.
+    // The streamer sends bursts of state, library pages and artwork, and so does the member whose library this app browses,
+    // so their messages are queued without a rate budget.
     private sealed class PeerInbox(Func<bool> streamer)
     {
         private const int Capacity = 200, RefillPerSecond = 100, FloodDrops = 200;
@@ -213,6 +214,85 @@ public sealed partial class RoomClient : IAsyncDisposable
             !negotiated.ContainsKey(peerId) || !peers.TryGetValue(peerId, out var peer)) throw new IOException("They are no longer connected");
         peer.SendControl(message);
     }
+
+    // Every member's library can be shared with the room, whoever holds the streaming role. Each member keeps the state of
+    // its own (LibraryShare) and tells the others what it is with catalog-share. Apps from before this share only while
+    // they stream, and describe it in the room's state instead.
+    private LibraryShare library = new("", _ => null);
+    private readonly ConcurrentDictionary<string, LibraryShareInfo> peerLibraries = new();
+    private LibraryShareInfo? toldLibrary;
+    private volatile LibraryShareInfo ownLibrary = new(false, null);
+    // The member whose library this app browses: its replies come in bursts, like the streamer's.
+    private volatile string? browsedLibrary;
+    private const int ShareBrowsing = 1, ShareDraws = 2, SharePointers = 4;
+    // Whether this member lets the others browse its library in this room, and who is browsing it.
+    public LibraryShareInfo OwnLibrary => ownLibrary;
+    // Another member's library as this app knows it, or null when their app hasn't said (it may be from before sharing).
+    public LibraryShareInfo? LibraryOf(string peer)
+    {
+        if (peer == Identity?.Peer) return ownLibrary;
+        if (peerLibraries.TryGetValue(peer, out var info)) return info;
+        if (StreamerState(peer) is { } snapshot)
+            return new(snapshot.LibraryBrowsing, snapshot.LibraryActivity, StreamerDrawsTitles, snapshot.GuestPointers);
+        return null;
+    }
+    // The room's state, when this member follows it from the streamer named here.
+    private RoomSnapshot? StreamerState(string peer) => Identity?.Host == false && directConnected.Task.IsCompletedSuccessfully &&
+        Snapshot is { } snapshot && snapshot.People.Any(person => person.Id == peer && person.IsHost) ? snapshot : null;
+    // Whether the direct connection to this member is up, so their library can be asked for. The streamer's is, once its
+    // state has arrived over it.
+    public bool IsLinked(string peer) => negotiated.ContainsKey(peer) || StreamerState(peer) is not null;
+    // Lets the others in this room browse this member's library, or stops it and ends the session in progress.
+    public void ShareLibrary(bool allowed) => Post(new("library-permission", Message: new("catalog-permission", Number: allowed ? 1 : 0)));
+    // Ends whoever is browsing this member's library now.
+    public void EndLibrarySession() => Post(new("library-end"));
+    // A request for another member's library: catalog-browse and the rest, which the streamer's library also takes.
+    public void SendCatalog(string owner, WireMessage message)
+    {
+        if (!IsConnected) throw new IOException("Room connection is closed. Rejoin the room to reconnect.");
+        if (!IsLinked(owner)) throw new IOException("Still connecting to them. Try again in a moment.");
+        browsedLibrary = owner;
+        if (!events.Writer.TryWrite(new("catalog-out", owner, message))) throw new IOException("Room control queue is full");
+    }
+    private bool Admitted(string id) => roster.Any(p => p.Id == id && p.Approved);
+    private string? AdmittedName(string id) => roster.FirstOrDefault(p => p.Id == id && p.Approved)?.Name;
+    private static WireMessage ShareMessage(LibraryShareInfo info) =>
+        new("catalog-share", Number: (info.Browsing ? ShareBrowsing : 0) | ShareDraws | SharePointers, Data: info.Activity is null ? null : Wire.Serialize(info.Activity));
+    // After this member's library changed: the room's state describes it too while this member streams.
+    private void PublishLibrary()
+    {
+        if (Identity?.Host == true) PublishHostState();
+        // When the slot was last renewed matters to no one else; where the browsing person is matters to this member only.
+        var info = library.Info;
+        info = info with { Activity = info.Activity is { } activity ? activity with { UpdatedAt = 0 } : null };
+        var changed = info != ownLibrary;
+        ownLibrary = info;
+        var told = info with { Activity = info.Activity is { } browsing ? browsing with { View = null } : null };
+        if (told != toldLibrary) { toldLibrary = told; libraryTold.Clear(); TellLibrary(); }
+        if (changed) Message?.Invoke(new("catalog-share", Sender: Identity?.Peer));
+    }
+    // Who has heard the current state of this member's library: everyone admitted with a connection open.
+    private readonly HashSet<string> libraryTold = [];
+    private void TellLibrary()
+    {
+        if (toldLibrary is not { } info) return;
+        var message = ShareMessage(info); string? text = null;
+        foreach (var id in negotiated.Keys.ToArray())
+            if (Admitted(id) && libraryTold.Add(id)) SendPeer(id, message, text ??= Wire.Serialize(message));
+    }
+    private void ReceiveLibraryShare(string sender, WireMessage message)
+    {
+        LibraryBrowseActivity? activity = null;
+        if (message.Data is not null)
+        {
+            activity = Wire.Read<LibraryBrowseActivity>(message.Data);
+            if (activity.Peer is not { Length: > 0 and <= 128 } || activity.Name is not { Length: <= 40 } || activity.Location is not { Length: <= 300 } || activity.Query is not { Length: <= 100 })
+                throw new InvalidDataException("Invalid library state");
+            activity = activity with { View = null };
+        }
+        peerLibraries[sender] = new((message.Number & ShareBrowsing) != 0, activity, (message.Number & ShareDraws) != 0, (message.Number & SharePointers) != 0);
+        Message?.Invoke(new("catalog-share", Sender: sender));
+    }
     // Who is in each of these rooms right now, by room code, without entering them. Rooms the service doesn't know are left out.
     public static async Task<IReadOnlyDictionary<string, RoomPresenceInfo>> PresenceAsync(string server, IEnumerable<string> codes, CancellationToken ct)
     {
@@ -344,7 +424,7 @@ public sealed partial class RoomClient : IAsyncDisposable
             var tick = 0;
             while (!lifetime.IsCancellationRequested)
             {
-                if (Identity?.Host == true) Post(new("library-expire"));
+                if (Identity is not null) Post(new("library-expire"));
                 if (tick++ % 5 == 0 && DiscoveryOnline)
                     try { QueueDiscovery(new("ping", Number: tick)); } catch (IOException ex) { DiscoveryLost(ex.Message); }
                 Post(new("links"));
@@ -435,7 +515,14 @@ public sealed partial class RoomClient : IAsyncDisposable
                     switch (item.Kind)
                     {
                         case "completed": item.Then!(); break;
-                        case "library-expire": if (coordinator?.ExpireLibrary(clock.Now) == true) PublishHostState(); break;
+                        case "library-expire": if (library.Expire(clock.Now)) PublishLibrary(); break;
+                        case "library-permission": SetLibraryPermission(item.Message!.Number == 1); break;
+                        case "library-end": library.Release(); PublishLibrary(); break;
+                        case "catalog-out":
+                            if (negotiated.ContainsKey(item.Peer!)) SendPeer(item.Peer!, item.Message!);
+                            // A request sent while the connection to them was being replaced is answered as one that failed.
+                            else if (item.Message!.Number != 0) Message?.Invoke(new("catalog-error", Sender: item.Peer, Number: item.Message.Number, Text: "Lost the connection to them. Try again in a moment."));
+                            break;
                         case "links": ReconcileLinks(); break;
                         case "peer-health":
                             // Every member answers clock pings on the independent control connection. Replace a silent
@@ -592,7 +679,7 @@ public sealed partial class RoomClient : IAsyncDisposable
         var identity = Identity! with { Host = true };
         var previous = Snapshot;
         Identity = identity; hostPeer = identity.Peer;
-        coordinator = new(identity.Peer);
+        coordinator = new(identity.Peer, library);
         var now = clock.Now;
         coordinator.Discover(roster.Length > 0 ? roster : [new(identity.Peer, displayName, true, true, Owner: identity.Owner)], now);
         if (previous is not null) coordinator.Inherit(previous);
@@ -600,7 +687,6 @@ public sealed partial class RoomClient : IAsyncDisposable
         coordinator.Apply(identity.Peer, new("room-name", Text: name), now, out _);
         // Whoever streams decides whether the others may play, pause and seek. They may, unless this person turned that off for the room.
         coordinator.Apply(identity.Peer, new("controls", Number: settings?.Setting(RoomSetting(identity.Room, "sharedControls")) == "false" ? 0 : 1), now, out _);
-        coordinator.Apply(identity.Peer, new("catalog-permission", Number: settings?.Setting(RoomSetting(identity.Room, "libraryBrowsing")) == "true" ? 1 : 0), now, out _);
         coordinator.Apply(identity.Peer, new("voice", Number: Volatile.Read(ref voiceDesired)), now, out _);
         foreach (var id in negotiated.Keys) coordinator.SetConnected(id, true, now);
         ResetHostLink(); directConnected.TrySetResult();
@@ -638,6 +724,10 @@ public sealed partial class RoomClient : IAsyncDisposable
                 // The creator's key is kept with the saved room; everyone else's is kept here.
                 if (welcome.GuestKey is { Length: 64 } key && welcome.HostKey is null) settings?.Setting(RoomSetting(welcome.Room, "guestKey"), key);
                 Identity = welcome with { Host = false };
+                // Whether the others may browse this member's library is remembered for each room.
+                library = new(welcome.Peer, AdmittedName);
+                library.Permit(settings?.Setting(RoomSetting(welcome.Room, "libraryBrowsing")) == "true");
+                toldLibrary = null; PublishLibrary();
                 // The first one into an empty room holds the streaming role until someone starts a video.
                 if (welcome.Host) Promote();
                 connected.TrySetResult(Identity); Message?.Invoke(message); break;
@@ -648,6 +738,9 @@ public sealed partial class RoomClient : IAsyncDisposable
                 var streamer = discovery.People.FirstOrDefault(p => p.IsHost)?.Id;
                 if (discovery.Epoch != epoch || streamer != hostPeer) ChangeHost(streamer, discovery.Epoch);
                 ReconcileLinks();
+                // Someone browsing this member's library who is no longer admitted loses the slot; someone newly admitted hears about it.
+                if (library.Retain(Admitted)) PublishLibrary();
+                TellLibrary();
                 if (Identity!.Host)
                 {
                     if (roomName is not null && coordinator!.Name != roomName) coordinator.Apply(Identity.Peer, new("room-name", Text: roomName), clock.Now, out _);
@@ -699,8 +792,18 @@ public sealed partial class RoomClient : IAsyncDisposable
                 break;
         }
     }
+    private void SetLibraryPermission(bool allowed)
+    {
+        if (Identity is not { } identity) return;
+        library.Permit(allowed);
+        settings?.Setting(RoomSetting(identity.Room, "libraryBrowsing"), allowed ? "true" : "false");
+        PublishLibrary();
+    }
     private void HandleLocal(WireMessage message)
     {
+        // This member's own library, whoever streams.
+        if (message.Type == "catalog-permission") { SetLibraryPermission(message.Number == 1); return; }
+        if (message.Type == "catalog-release" && Identity?.Host == true) { library.Release(); PublishLibrary(); return; }
         if (Identity?.Host == true) ApplyHostCommand(Identity.Peer, message);
         else if (hostPeer is { } streamer && negotiated.ContainsKey(streamer)) SendPeer(streamer, message);
         else throw new IOException("Still connecting to whoever is streaming. Try again in a moment.");
@@ -715,6 +818,7 @@ public sealed partial class RoomClient : IAsyncDisposable
             PlaybackDiagnostics.Record("peer-handshake", new { room = diagnosticId, protocol = message.Number, streamer = Identity?.Host == true });
             if (message.Number != 3) { DepartPeer(sender, "The other member runs a different BlackPearl version"); return; }
             negotiated.TryAdd(sender, 0);
+            libraryTold.Remove(sender); TellLibrary();
             if (Identity?.Host == true) { coordinator!.SetConnected(sender, true, clock.Now); PublishHostState(); }
             // The streamer sends its state when it hears this member's hello; ask in case that already happened.
             else if (sender == hostPeer) SendPeer(sender, new("state-request"));
@@ -731,14 +835,23 @@ public sealed partial class RoomClient : IAsyncDisposable
         {
             LibraryMessage?.Invoke(sender, message with { Sender = sender }); return;
         }
+        // Browsing a library is between the person looking and its owner, whoever streams.
+        switch (message.Type)
+        {
+            case "catalog-share": ReceiveLibraryShare(sender, message); return;
+            case "catalog-browse" or "catalog-view" or "catalog-follow" or "catalog-artwork" or "catalog-watch" or "catalog-draw" or "catalog-release" or "catalog-renew":
+                HandleLibraryRequest(sender, message); return;
+            case "catalog-pointer": ReceivePointer(sender, message); return;
+            // Acknowledgements pace a transfer this member started; they bypass the command budget, and each releases at most one chunk.
+            case "artwork-ack": if (Admitted(sender)) ContinueArtwork(sender, message.Number); return;
+            case "catalog-page" or "catalog-error" or "catalog-artwork-chunk" or "catalog-drawn" or "catalog-started":
+                Message?.Invoke(message with { Sender = sender }); return;
+        }
         if (Identity?.Host == true)
         {
             if (message.Type == "state-request") { SendHostState(sender); return; }
             // How fast the video reaches this viewer, by their own measure. It changes nothing in the room.
             if (message.Type == "receive-rate") { if (message.Number is > 0 and <= 10_000_000) receiveRates[sender] = ((int)message.Number, Environment.TickCount64); return; }
-            // Acknowledgements pace a transfer the host started; they bypass the command budget, and each releases at most one chunk.
-            if (message.Type == "artwork-ack") { if (coordinator!.Approved(sender)) ContinueArtwork(sender, message.Number); return; }
-            if (message.Type == "catalog-pointer") { ReceivePointer(sender, message); return; }
             ApplyHostCommand(sender, message);
         }
         // Only the member holding the streaming role may set this one's room state.
@@ -763,7 +876,7 @@ public sealed partial class RoomClient : IAsyncDisposable
                         Status?.Invoke("Connection to the stream restored");
                     }
                     break;
-                case "catalog-artwork-chunk": case "session-artwork-chunk": case "catalog-started": case "catalog-page": case "catalog-drawn": case "catalog-error": case "notice": case "error": Message?.Invoke(message); break;
+                case "session-artwork-chunk": case "notice": case "error": Message?.Invoke(message); break;
             }
         }
     }
@@ -779,74 +892,14 @@ public sealed partial class RoomClient : IAsyncDisposable
         var now = clock.Now;
         if (message.Type is "playback" or "ready" or "buffering")
             PlaybackDiagnostics.Record("host-command-received", new { sender, message.Type, message.Data, serverMs = now });
-        // Publish lease expiry even when the following command is rejected.
-        if (coordinator!.ExpireLibrary(now)) PublishHostState();
-        LibraryBrowseRequest? browse = null;
-        if (message.Type == "catalog-browse")
+        if (!coordinator!.Apply(sender, message, now, out var announcement))
         {
-            try
-            {
-                browse = Wire.Read<LibraryBrowseRequest>(message.Data ?? "{}");
-                if (browse.Query is null || browse.Query.Length > 100 || browse.Category is < 0 or > 3 || browse.Page is < 0 or > 100000 || browse.ParentId?.Length > 128)
-                    throw new InvalidDataException("Invalid library search");
-            }
-            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
-            { SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Invalid library search.")); return; }
-        }
-        if (!coordinator.Apply(sender, message, now, out var announcement))
-        {
-            var error = new WireMessage(browse is null ? "error" : "catalog-error", Number: message.Number,
-                Text: browse is null ? "Whoever is playing the video controls this, or the command is no longer valid." : !coordinator.LibraryBrowsing ? "They have turned off library browsing." : "Someone else is browsing. Try again when they finish.");
+            var error = new WireMessage("error", Number: message.Number, Text: "Whoever is playing the video controls this, or the command is no longer valid.");
             if (sender == Identity!.Peer) Message?.Invoke(error); else SendPeer(sender, error);
             return;
         }
-        if (HandleLibraryInteraction(sender, message)) return;
-        if (browse is not null)
-        {
-            PublishHostState();
-            var (source, thumbnail, store) = (Volatile.Read(ref hostedLibrary), LibraryThumbnail, settings);
-            // Thumbnails and watch progress read files and SQLite; build the page off the control loop.
-            if (!Offload(() => SharedLibrary.Browse(source, browse, thumbnail, browse.Home || browse.Unwatched ? store?.PlaybackSettings() : null), page =>
-            {
-                if (!negotiated.ContainsKey(sender)) return;
-                if (!coordinator.LibraryBrowsing || coordinator.LibraryActivity?.Peer != sender)
-                { SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Library browsing ended. Try again.")); return; }
-                coordinator.DescribeLibrary(page.Location, browse.Query, clock.Now);
-                PublishHostState();
-                SendPeer(sender, new("catalog-page", Number: message.Number, Data: Wire.Serialize(page)));
-            }, ex =>
-            {
-                PlaybackDiagnostics.Record("library-interaction-error", new { room = diagnosticId, command = message.Type, error = ex.GetType().Name });
-                if (negotiated.ContainsKey(sender))
-                    SendPeer(sender, new("catalog-error", Number: message.Number, Text: ex is InvalidDataException ? ex.Message : "Their library could not be loaded."));
-            }))
-                SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Their app is busy. Try again shortly."));
-            return;
-        }
-        if (message.Type == "catalog-view")
-        {
-            if (message.Data is not null)
-            {
-                try
-                {
-                    var location = Wire.Read<LibraryBrowseRequest>(message.Data);
-                    var cached = SharedLibrary.Browse(Volatile.Read(ref hostedLibrary), location);
-                    coordinator.DescribeLibrary(cached.Location, location.Query, clock.Now);
-                    PublishHostState();
-                }
-                catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
-                { PlaybackDiagnostics.Failed("catalog-view-rejected", ex, new { room = diagnosticId }); }
-                return;
-            }
-            var entry = Volatile.Read(ref hostedLibrary).FirstOrDefault(x => x.Id == message.Target && x.Available && !x.IsVirtual && !x.IsExtra);
-            if (entry is not null)
-            {
-                var title = entry.Series is null ? entry.Title : entry.Caption + " · " + entry.EpisodeDisplayTitle;
-                coordinator.DescribeLibrary(title[..Math.Min(240, title.Length)], "", clock.Now);
-            }
-        }
-        if (sender == Identity!.Peer && message.Type == "catalog-permission")
-            settings?.Setting(RoomSetting(Identity.Room, "libraryBrowsing"), coordinator.LibraryBrowsing ? "true" : "false");
+        // Any admitted guest may ask for the artwork of the room's current or last video.
+        if (message.Type == "session-artwork") { SendSessionArtwork(sender, message); return; }
         // Remembered for the next time this person streams in the room.
         if (sender == Identity!.Peer && message.Type == "controls")
             settings?.Setting(RoomSetting(Identity.Room, "sharedControls"), coordinator.SharedControls ? "true" : "false");
@@ -908,13 +961,16 @@ public sealed partial class RoomClient : IAsyncDisposable
     private void DepartPeer(string id, string? reason = null, bool left = false)
     {
         artworkTransfers.Remove(id); voiceBudgets.TryRemove(id, out _); receiveRates.TryRemove(id, out _);
+        libraryTold.Remove(id);
+        // Their library state comes again with the next connection.
+        if (peerLibraries.TryRemove(id, out _)) Message?.Invoke(new("catalog-share", Sender: id));
         var name = roster.FirstOrDefault(p => p.Id == id)?.Name ?? Snapshot?.People.FirstOrDefault(p => p.Id == id)?.Name;
         var wasNegotiated = negotiated.TryRemove(id, out _);
         if (peers.TryRemove(id, out var peer) || wasNegotiated || left && name is not null)
             PlaybackDiagnostics.Record("peer-departed", new { room = diagnosticId, transport = peer?.DiagnosticId, streamer = id == hostPeer, left,
                 reason = DiagnosticReason(reason ?? "Direct control channel closed or unavailable"), negotiated = wasNegotiated });
         peer?.Dispose();
-        if (left) { roster = roster.Where(p => p.Id != id).ToArray(); links.Remove(id); }
+        if (left) { roster = roster.Where(p => p.Id != id).ToArray(); links.Remove(id); if (library.Forget(id)) PublishLibrary(); }
         // A connection that worked is retried at once; one that never opened waits.
         else if (links.TryGetValue(id, out var link)) link.RetryAt = Environment.TickCount64 + (wasNegotiated ? 1000 : 10000);
         var departure = left && name is not null ? new WireMessage("peer-left", Sender: id, Text: name) : null;
@@ -972,7 +1028,7 @@ public sealed partial class RoomClient : IAsyncDisposable
         peer.Signal += (type, data) => TryQueueDiscovery(new("signal", Target: id, Text: type, Data: data, Number: generation));
         // With a connection to everyone, only the streamer's says how the video arrives.
         peer.Status += text => { if (Identity?.Host == true || id == hostPeer) Status?.Invoke(text); };
-        var inbox = new PeerInbox(() => id == hostPeer);
+        var inbox = new PeerInbox(() => id == hostPeer || id == browsedLibrary);
         peer.ControlMessage += message => PostPeer(inbox, new("peer", id, message, peer));
         peer.ControlClosed += () => Post(new("closed", id, Transport: peer));
         peer.VoiceFrame += (transport, frame) => ReceiveVoice(id, transport, frame);

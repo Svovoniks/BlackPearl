@@ -1,19 +1,88 @@
 namespace BlackPearl.Core;
 public sealed partial class RoomClient
 {
-    // Only the host draws the browsing guest's pointer, so it stays out of the room state the other guests receive. No data hides it.
+    // Only the library's owner draws the browsing person's pointer, so it stays out of what everyone else receives. No data hides it.
     // Late, excess, or malformed moves are dropped without an error; the next move replaces them.
     private void ReceivePointer(string sender, WireMessage message)
     {
-        if (!coordinator!.AcceptsPointer(sender, clock.Now)) return;
+        if (!library.AcceptsPointer(sender, clock.Now)) return;
         LibraryPointer? pointer = null;
         try { pointer = message.Data is null ? null : Wire.Read<LibraryPointer>(message.Data); }
         catch (System.Text.Json.JsonException) { return; }
         if (pointer is null || pointer.Valid()) Message?.Invoke(new("catalog-pointer", Sender: sender, Data: pointer is null ? null : Wire.Serialize(pointer)));
     }
+    // Someone else in the room looking through this member's library, whoever streams.
+    private void HandleLibraryRequest(string sender, WireMessage message)
+    {
+        var now = clock.Now;
+        // Publish lease expiry even when the following request is turned down.
+        if (library.Expire(now)) PublishLibrary();
+        LibraryBrowseRequest? browse = null;
+        if (message.Type == "catalog-browse")
+        {
+            try
+            {
+                browse = Wire.Read<LibraryBrowseRequest>(message.Data ?? "{}");
+                if (browse.Query is null || browse.Query.Length > 100 || browse.Category is < 0 or > 3 || browse.Page is < 0 or > 100000 || browse.ParentId?.Length > 128)
+                    throw new InvalidDataException("Invalid library search");
+            }
+            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
+            { SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Invalid library search.")); return; }
+        }
+        if (!library.Apply(sender, message, now))
+        {
+            if (!Admitted(sender)) return;
+            SendPeer(sender, new("catalog-error", Number: message.Number,
+                Text: !library.Browsing ? "They have turned off library sharing." : library.Activity is { } other && other.Peer != sender ? "Someone else is browsing. Try again when they finish." : "Library browsing ended. Try again."));
+            return;
+        }
+        PublishLibrary();
+        if (HandleLibraryInteraction(sender, message)) return;
+        if (browse is not null)
+        {
+            var (source, thumbnail, store) = (Volatile.Read(ref hostedLibrary), LibraryThumbnail, settings);
+            // Thumbnails and watch progress read files and SQLite; build the page off the control loop.
+            if (!Offload(() => SharedLibrary.Browse(source, browse, thumbnail, browse.Home || browse.Unwatched ? store?.PlaybackSettings() : null), page =>
+            {
+                if (!negotiated.ContainsKey(sender)) return;
+                if (!library.Browsing || library.Activity?.Peer != sender)
+                { SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Library browsing ended. Try again.")); return; }
+                library.Describe(page.Location, browse.Query, clock.Now);
+                PublishLibrary();
+                SendPeer(sender, new("catalog-page", Number: message.Number, Data: Wire.Serialize(page)));
+            }, ex =>
+            {
+                PlaybackDiagnostics.Record("library-interaction-error", new { room = diagnosticId, command = message.Type, error = ex.GetType().Name });
+                if (negotiated.ContainsKey(sender))
+                    SendPeer(sender, new("catalog-error", Number: message.Number, Text: ex is InvalidDataException ? ex.Message : "Their library could not be loaded."));
+            }))
+                SendPeer(sender, new("catalog-error", Number: message.Number, Text: "Their app is busy. Try again shortly."));
+            return;
+        }
+        if (message.Type != "catalog-view") return;
+        if (message.Data is not null)
+        {
+            try
+            {
+                var location = Wire.Read<LibraryBrowseRequest>(message.Data);
+                var cached = SharedLibrary.Browse(Volatile.Read(ref hostedLibrary), location);
+                library.Describe(cached.Location, location.Query, clock.Now);
+                PublishLibrary();
+            }
+            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
+            { PlaybackDiagnostics.Failed("catalog-view-rejected", ex, new { room = diagnosticId }); }
+            return;
+        }
+        var entry = Volatile.Read(ref hostedLibrary).FirstOrDefault(x => x.Id == message.Target && x.Available && !x.IsVirtual && !x.IsExtra);
+        if (entry is not null)
+        {
+            var title = entry.Series is null ? entry.Title : entry.Caption + " · " + entry.EpisodeDisplayTitle;
+            library.Describe(title[..Math.Min(240, title.Length)], "", clock.Now);
+            PublishLibrary();
+        }
+    }
     private bool HandleLibraryInteraction(string sender, WireMessage message)
     {
-        if (message.Type == "session-artwork") { SendSessionArtwork(sender, message); return true; }
         if (message.Type is not ("catalog-follow" or "catalog-artwork" or "catalog-watch" or "catalog-draw")) return false;
         void Fail(Exception ex, string fallback)
         {
@@ -31,8 +100,8 @@ public sealed partial class RoomClient
                 var page = SharedLibrary.Browse(source, view.Browse);
                 foreach (var id in new[] { view.SelectedId, view.HoveredId }.OfType<string>())
                     if (!source.Any(item => item.Id == id && item.Available && !item.IsVirtual && !item.IsExtra)) throw new InvalidDataException("Title is no longer shared");
-                coordinator!.DescribeLibrary(page.Location, view.Browse.Query, clock.Now);
-                coordinator.DescribeLibraryView(view, clock.Now); PublishHostState();
+                library.Describe(page.Location, view.Browse.Query, clock.Now);
+                library.DescribeView(view, clock.Now); PublishLibrary();
             }
             else if (message.Type == "catalog-draw")
             {
@@ -41,7 +110,7 @@ public sealed partial class RoomClient
                 // Watch progress reads SQLite and thumbnails read files; draw off the control loop.
                 if (!Offload(() => SharedLibrary.Draw(source, request, thumbnail, store?.PlaybackSettings()), draw =>
                 {
-                    if (!coordinator!.LibraryBrowsing || coordinator.LibraryActivity?.Peer != sender) throw new InvalidDataException("Library browsing ended. Try again.");
+                    if (!library.Browsing || library.Activity?.Peer != sender) throw new InvalidDataException("Library browsing ended. Try again.");
                     SendPeer(sender, new("catalog-drawn", Number: message.Number, Data: Wire.Serialize(draw)));
                 }, ex => Fail(ex, "Their library could not be loaded."))) Fail(new IOException("Library work queue is full"), "Their app is busy. Try again shortly.");
             }
@@ -49,7 +118,8 @@ public sealed partial class RoomClient
             {
                 var request = Wire.Read<LibraryArtworkRequest>(message.Data!);
                 if (string.IsNullOrEmpty(request.Id) || request.Id.Length > 128 || request.Level is not ("movie" or "series" or "season" or "episode")) throw new InvalidDataException("Invalid artwork request");
-                var fullHd = request.FullHd && !coordinator!.AnyoneBuffering && FullHdArtwork is not null;
+                // Whoever streams keeps its upload for the video while someone is still loading it.
+                var fullHd = request.FullHd && coordinator?.AnyoneBuffering != true && FullHdArtwork is not null;
                 var artwork = fullHd ? FullHdArtwork : LibraryArtwork;
                 var key = request.Id + ":" + request.Level + ":" + request.Season;
                 if (request.FullHd && !fullHd) { SendArtwork(sender, "catalog-artwork-chunk", message.Number, key, "", true); return true; }
@@ -72,11 +142,27 @@ public sealed partial class RoomClient
                     return (Selection: PrepareHostedFile(item.Path, item.EpisodeDisplayTitle), Resume: resume);
                 }, prepared =>
                 {
-                    if (!coordinator!.LibraryBrowsing || coordinator.LibraryActivity?.Peer != sender || !negotiated.ContainsKey(sender))
+                    if (!library.Browsing || library.Activity?.Peer != sender || !negotiated.ContainsKey(sender))
                         throw new InvalidDataException("Library browsing ended before the video opened.");
-                    PublishHostedFile(prepared.Selection, true, prepared.Resume);
-                    Message?.Invoke(new("catalog-started", Target: item.Id));
-                    SendPeer(sender, new("catalog-started", Target: item.Id));
+                    void Started()
+                    {
+                        Message?.Invoke(new("catalog-started", Target: item.Id));
+                        if (negotiated.ContainsKey(sender)) SendPeer(sender, new("catalog-started", Target: item.Id));
+                    }
+                    if (Identity?.Host == true) { PublishHostedFile(prepared.Selection, true, prepared.Resume); Started(); return; }
+                    // Only whoever streams plays a video for the room: this member takes the role with it, as when it starts one itself.
+                    var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    QueueDiscovery(new("claim"));
+                    lock (pendingStreams) pendingStreams.Add((claimed, prepared.Selection, true, prepared.Resume));
+                    _ = AnnounceClaimed();
+                    async Task AnnounceClaimed()
+                    {
+                        Action result;
+                        try { await WaitForRole(claimed, lifetime.Token); result = Started; }
+                        catch (Exception ex) when (ex is IOException or InvalidDataException) { result = () => Fail(ex, "That video could not be started."); }
+                        catch (OperationCanceledException) { return; }
+                        Post(new("completed", Then: result));
+                    }
                 }, ex => Fail(ex, "That video could not be opened."))) Fail(new IOException("Library work queue is full"), "Their app is busy. Try again shortly.");
             }
         }

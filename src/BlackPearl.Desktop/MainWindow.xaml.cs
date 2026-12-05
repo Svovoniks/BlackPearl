@@ -1375,7 +1375,7 @@ public partial class MainWindow : Window
     private RoomClient NewRoom()
     {
         var client = new RoomClient(library); room = client; ResetHeroArtworkRequests();
-        followedStreamer = null; browsingStreamerLibrary = false;
+        followedStreamer = null; browsedOwner = null;
         guestBrowse = new(); guestLibraryNotice = null; guestBrowsePending = false; ++guestBrowseRequest;
         guestCurrentBrowse = null; guestHadLibraryLease = false; guestParentTitle = null;
         client.LibraryThumbnail = CachedLibraryThumbnail;
@@ -1427,8 +1427,8 @@ public partial class MainWindow : Window
         if (room is null) return;
         switch (message.Type)
         {
-            case "peer-left": _ = NotifyPeerDeparture(room, message); break;
-            case "peer-connected": CancelPeerNotice(message.Sender); break;
+            case "peer-left": _ = NotifyPeerDeparture(room, message); RefreshSharedLibrary(); break;
+            case "peer-connected": CancelPeerNotice(message.Sender); RefreshLibraryPicker(); break;
             case "peer-recovering":
                 // Let the native forward buffer cover a temporary transport loss.
                 BeginBufferedRecovery();
@@ -1450,16 +1450,20 @@ public partial class MainWindow : Window
             case "catalog-pointer": ReceiveGuestPointer(message); break;
             case "session-artwork-chunk": ReceiveHeroArtwork(message); break;
             case "catalog-started":
-                // Someone looking through this library picked a title, and this app started it for the room.
-                if (room.Identity?.Host == true) selected = playingItem = items.FirstOrDefault(item => item.Id == message.Target);
+                // Someone looking through this library picked a title, and this app started it for the room. From another
+                // member: the title picked in their library started.
+                if (message.Sender is { } owner && owner != browsedOwner) break;
+                if (message.Sender is null && room.Identity?.Host == true) selected = playingItem = items.FirstOrDefault(item => item.Id == message.Target);
                 ShowPage("Room"); break;
+            // What another member's library allows changed, or this one's.
+            case "catalog-share": RefreshSharedLibrary(); break;
             case "catalog-page": case "catalog-error": if (!ReceiveArtworkError(message) && !ReceiveGuestDrawError(message)) ReceiveHostLibrary(message); break;
             case "catalog-drawn": ReceiveGuestDraw(message); break;
             case "welcome": RememberCurrentRoom(); RefreshPlayerEmpty(); break;
             // The streaming role moved to this app, or away from it.
             case "role": OnRoleChanged(room, message.Number == 1); break;
             // Who belongs to the room changed, or who its creator removed.
-            case "members": RefreshSavedRooms(); break;
+            case "members": RefreshSavedRooms(); RefreshLibraryPicker(); break;
             case "stream-ended":
                 if (message.Text is { Length: > 0 } streamer) SetStatus(streamer + " left, so their video ended.");
                 break;
@@ -2215,7 +2219,7 @@ public partial class MainWindow : Window
         UpdateSystemMediaControls();
         RoomPlaybackNotice.Visibility = Visibility.Collapsed;
         RoomPlaybackNoticeText.Text = "";
-        streamEndTimer.Stop(); followedStreamer = null; browsingStreamerLibrary = false;
+        streamEndTimer.Stop(); followedStreamer = null; browsedOwner = null;
         CancelStreamSwitch(); streamSwitchSkipped = null; ReleaseHeldFrame();
         pendingSeek = null; seeking = false; playbackPause.Clear(); playbackIntent.Clear(); appliedGeneration = readyGeneration = -1; ++loadGeneration; var old = room; room = null; target = null; loadedMedia = null; ready = false;
         mediaLoadCancellation?.Cancel();

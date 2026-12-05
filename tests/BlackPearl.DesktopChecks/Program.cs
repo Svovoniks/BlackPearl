@@ -149,6 +149,21 @@ static class Program
             };
             roomWindow.Show(); app.Run(); return;
         }
+        if (args.FirstOrDefault() == "--library-picker")
+        {
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            // On screen, so the picker's menu opens where it would for the user and its window can be measured.
+            var pickerWindow = new MainWindow { Left = 0, Top = 0, Width = 1280, Height = 820, WindowStartupLocation = WindowStartupLocation.Manual };
+            pickerWindow.Loaded += async (_, _) =>
+            {
+                var count = 0;
+                if (Array.IndexOf(args, "--scale") is > 0 and var scaleAt) Rescale(pickerWindow, double.Parse(args[scaleAt + 1], System.Globalization.CultureInfo.InvariantCulture));
+                try { await LibraryPickerChecks.Run(pickerWindow, store, directory, (condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); count++; }); Console.WriteLine($"{count} library picker checks passed."); }
+                catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+                finally { pickerWindow.Close(); app.Shutdown(); }
+            };
+            pickerWindow.Show(); app.Run(); return;
+        }
         if (args.FirstOrDefault() == "--stream-quality")
         {
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -1787,7 +1802,7 @@ static class Program
             Check(peopleRows.Select(row => row.Name).SequenceEqual(["Host", "Guest (you)"]) && peopleRows.All(row => row.Status == "Here" && row.Remove != Visibility.Visible) && HeroText("SavedRoomGuestCount") == "2 here",
                 "the people tile lists everyone in the room, with nothing to approve and no Remove for someone who did not create it");
             void RefreshLibraryUi() => typeof(MainWindow).GetMethod("RefreshSharedLibrary", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, []);
-            bool Browsing() => (bool)typeof(MainWindow).GetField("browsingStreamerLibrary", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+            bool Browsing() => typeof(MainWindow).GetField("browsedOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window) is not null;
             var offer = (FrameworkElement)window.FindName("StreamerLibraryOffer");
             var browseButton = (System.Windows.Controls.Button)window.FindName("BrowseStreamerLibraryButton");
             RefreshLibraryUi();
@@ -1822,16 +1837,16 @@ static class Program
                 new("3", "Severance", "2 seasons · 19 episodes", "series", null, "Office workers discover the consequences of separating their memories.")], 3, 0, "All titles");
             var dispatch = typeof(MainWindow).GetMethod("OnRoomMessage", BindingFlags.NonPublic | BindingFlags.Instance)!;
             void Receive(WireMessage message) => ((Task)dispatch.Invoke(window, [message])!).GetAwaiter().GetResult();
-            Receive(new WireMessage("catalog-page", Number: requestNumber, Data: Wire.Serialize(catalog)));
+            Receive(new WireMessage("catalog-page", Sender: "host", Number: requestNumber, Data: Wire.Serialize(catalog)));
             var entries = (System.Windows.Controls.ItemsControl)window.FindName("PosterGrid");
             Check(entries.Items.Count == 3, "active guest renders host catalog cards in the Library tab");
-            Receive(new WireMessage("catalog-page", Number: requestNumber - 1, Data: Wire.Serialize(catalog with { Entries = [] })));
+            Receive(new WireMessage("catalog-page", Sender: "host", Number: requestNumber - 1, Data: Wire.Serialize(catalog with { Entries = [] })));
             Check(entries.Items.Count == 3, "stale library responses cannot replace current results");
             typeof(MainWindow).GetField("guestBrowsePending", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, true);
-            Receive(new WireMessage("catalog-error", Number: requestNumber, Text: "The host has no available titles."));
+            Receive(new WireMessage("catalog-error", Sender: "host", Number: requestNumber, Text: "The host has no available titles."));
             Check(((System.Windows.Controls.TextBlock)window.FindName("GuestLibraryStatus")).Text == "The host has no available titles." &&
                 !(bool)typeof(MainWindow).GetField("guestBrowsePending", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!, "catalog error dispatch ends loading and displays the host response");
-            Receive(new WireMessage("catalog-page", Number: requestNumber, Data: Wire.Serialize(catalog)));
+            Receive(new WireMessage("catalog-page", Sender: "host", Number: requestNumber, Data: Wire.Serialize(catalog)));
             window.UpdateLayout();
             var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
             bitmap.Render(window);

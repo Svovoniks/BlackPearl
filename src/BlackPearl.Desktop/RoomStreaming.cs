@@ -53,7 +53,6 @@ public partial class MainWindow
     {
         ResetRoomPlaybackTracking();
         CancelStreamSwitch();
-        EndGuestFollowing();
         // Queues shared by, or with, the previous arrangement no longer apply.
         ClearHostQueues();
         if (mine)
@@ -71,8 +70,8 @@ public partial class MainWindow
             playingItem = null; queuePosition = -1;
             SetThreadExecutionState(0x80000000);
         }
-        // Another member's library is no longer the one being browsed.
-        LeaveStreamerLibrary();
+        // Sharing a library doesn't depend on who streams: browsing it, or someone browsing this one, carries on.
+        RefreshSharedLibrary();
         RefreshPeople(); UpdateSessionControls(); RefreshSavedRooms(); RefreshVoice(); UpdateRoomPlaybackStatus();
     }
     private void ResetRoomPlaybackTracking()
@@ -130,26 +129,38 @@ public partial class MainWindow
         PlayerEmptyHint.Visibility = inRoom || onPhone is not null ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // In a room, Library, Home and Queues show this app's own unless the user chose to look through the streamer's,
-    // which that person allows per room.
-    private bool browsingStreamerLibrary;
-    private bool CanBrowseStreamerLibrary => room is { IsConnected: true, Identity.Host: false } client && client.DirectControlsReady.IsCompletedSuccessfully && client.Snapshot?.LibraryBrowsing == true;
+    // In a room, Library, Home and Queues show this app's own library unless the user chose someone else's in the room who
+    // shares theirs, from the sidebar (LibraryPicker.cs) or, for whoever streams, from Library's banner. Each person allows
+    // it per room, whether or not they stream.
+    private string? browsedOwner;
+    private string? StreamerId => room?.Snapshot?.People.FirstOrDefault(person => person.IsHost)?.Id;
+    private bool CanBrowse(string owner) => room is { IsConnected: true } client && owner != client.Identity?.Peer && client.IsLinked(owner) && client.LibraryOf(owner)?.Browsing == true;
+    private bool CanBrowseStreamerLibrary => room is { IsConnected: true, Identity.Host: false } && StreamerId is { } streamer && CanBrowse(streamer);
     private void BrowseStreamerLibrary(object sender, RoutedEventArgs e)
     {
-        if (browsingStreamerLibrary) { LeaveStreamerLibrary(); return; }
-        if (!CanBrowseStreamerLibrary) return;
-        browsingStreamerLibrary = true;
+        if (GuestLibrary) { LeaveStreamerLibrary(); return; }
+        if (StreamerId is { } streamer) BrowseLibraryOf(streamer);
+    }
+    // Shows someone else's library in Home, Search and Library, or this app's own for null.
+    private void BrowseLibraryOf(string? owner)
+    {
+        if (owner is null || owner == room?.Identity?.Peer) { LeaveStreamerLibrary(); return; }
+        if (owner == browsedOwner && GuestLibrary) { if (currentPage is not ("Library" or "Home")) { ShowPage("Library"); FilterHostLibrary(); } return; }
+        if (!CanBrowse(owner)) { RefreshSharedLibrary(); return; }
+        // The one being browsed now gets its slot back before the next is asked.
+        if (GuestLibrary) ReleaseHostLibrary();
+        browsedOwner = owner; browsedOwnerName = null;
         selectedCards.Clear();
-        guestBrowse = new(); guestLibraryNotice = null; guestCurrentBrowse = null; guestLibraryCards.Clear(); guestLibraryCache.Clear();
+        guestBrowse = new(); guestLibraryNotice = null; guestCurrentBrowse = null; guestLibraryCards.Clear(); guestLibraryCache.Clear(); guestParentTitle = null;
         if (currentPage is not ("Library" or "Home")) ShowPage("Library");
         RefreshSharedLibrary(); RefreshSavedItems();
         if (currentPage == "Library") FilterHostLibrary(); else RefreshHome();
     }
     private void LeaveStreamerLibrary()
     {
-        if (!browsingStreamerLibrary) { RefreshSharedLibrary(); return; }
+        if (browsedOwner is null) { RefreshSharedLibrary(); return; }
         ReleaseHostLibrary();
-        browsingStreamerLibrary = false;
+        browsedOwner = null;
         guestLibraryCache.Clear(); guestCurrentBrowse = null; guestLibraryNotice = null;
         // The streamer's title has no page in this app's own library.
         if (currentPage == "Details") ShowPage("Library");

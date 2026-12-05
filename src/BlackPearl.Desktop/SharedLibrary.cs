@@ -27,16 +27,17 @@ public partial class MainWindow
         public string Location = "All titles";
     }
     private readonly DispatcherTimer guestBrowseTimer = new() { Interval = TimeSpan.FromSeconds(5) };
-    // Showing the streamer's library in place of this app's own: only while someone else holds the streaming role and
-    // the user asked to look through it.
-    private bool GuestLibrary => browsingStreamerLibrary && room?.Identity?.Host == false;
-    private bool OwnsLibrary => room?.IsConnected == true && room.Snapshot?.LibraryActivity?.Peer == room.Identity?.Peer;
+    // Showing someone else's library in place of this app's own: only while the user chose to look through it.
+    private bool GuestLibrary => browsedOwner is not null && room?.Identity is { } identity && browsedOwner != identity.Peer;
+    // The library being browsed as its owner's app describes it, if it has.
+    private LibraryShareInfo? OwnerLibrary => browsedOwner is { } owner ? room?.LibraryOf(owner) : null;
+    private bool OwnsLibrary => room?.IsConnected == true && OwnerLibrary?.Activity?.Peer == room.Identity?.Peer;
     private void InitializeSharedLibrary()
     {
         guestBrowseTimer.Tick += (_, _) =>
         {
             if (guestBrowsePending && DateTime.UtcNow - guestBrowseSent > TimeSpan.FromSeconds(15))
-            { guestBrowsePending = false; guestLibraryNotice = StreamerName + "’s app did not respond. Select a category or search to try again."; }
+            { guestBrowsePending = false; guestLibraryNotice = LibraryOwnerName + "’s app did not respond. Select a category or search to try again."; }
             if (currentPage is "Home" or "Library" or "Details" && OwnsLibrary) TryLibraryCommand(new("catalog-renew"));
             RefreshSharedLibrary();
         };
@@ -44,32 +45,43 @@ public partial class MainWindow
     }
     private void TryLibraryCommand(WireMessage message)
     {
-        try { room?.Send(message); }
+        try
+        {
+            if (room is not { } client || browsedOwner is not { } owner) throw new IOException("Choose a library to browse first.");
+            client.SendCatalog(owner, message);
+        }
         catch (IOException ex) { guestBrowsePending = false; guestLibraryNotice = ex.Message; SetStatus(ex.Message); }
     }
     private void RefreshSharedLibrary()
     {
         if (GuestLibraryStatus is null) return;
-        // The streamer stopped sharing their library: go back to this app's own rather than sit in an empty one.
-        if (browsingStreamerLibrary && room is { IsConnected: true, Identity.Host: false } shared && shared.DirectControlsReady.IsCompletedSuccessfully && shared.Snapshot?.LibraryBrowsing != true)
+        // They left the room or stopped sharing their library: go back to this app's own rather than sit in an empty one.
+        if (GuestLibrary && room is { IsConnected: true } client && browsedOwner is { } chosen)
         {
-            var name = HostLibraryName;
-            LeaveStreamerLibrary(); SetStatus(name + " is no longer shared with the room.");
-            return;
+            var left = client.Snapshot is { } state && state.People.All(person => person.Id != chosen);
+            if (left || client.IsLinked(chosen) && client.LibraryOf(chosen) is { Browsing: false })
+            {
+                var name = LibraryOwnerName; var whose = HostLibraryName;
+                LeaveStreamerLibrary(); SetStatus(left ? name + " left the room, so you're back in your own library." : whose + " is no longer shared with the room.");
+                return;
+            }
         }
         var guest = GuestLibrary;
         if (guest && !OwnsLibrary && !guestBrowsePending) ClearHostArtworkRequests();
         ApplyLibraryMode();
-        // The streamer stopped sharing, or the streaming role moved: back to this app's own library.
-        if (browsingStreamerLibrary && !guest) { browsingStreamerLibrary = false; RefreshSavedItems(); }
+        // The room closed: back to this app's own library.
+        if (browsedOwner is not null && !guest) { browsedOwner = null; RefreshSavedItems(); }
+        RefreshLibraryPicker();
         GuestLibraryStatus.Visibility = guest ? Visibility.Visible : Visibility.Collapsed;
-        HostLibraryActivity.Visibility = room?.Identity?.Host == true ? Visibility.Visible : Visibility.Collapsed;
+        // While browsing someone else's, the banner about this app's own library would only be in the way.
+        HostLibraryActivity.Visibility = room?.IsConnected == true && !guest ? Visibility.Visible : Visibility.Collapsed;
         StreamerLibraryOffer.Visibility = guest || CanBrowseStreamerLibrary ? Visibility.Visible : Visibility.Collapsed;
         StreamerLibraryOfferText.Text = guest ? "You're looking through " + HostLibraryName : StreamerName + " lets the room browse their library";
-        BrowseStreamerLibraryButton.Content = guest ? "Back to my library" : "Browse " + HostLibraryName;
-        var activity = room?.Snapshot?.LibraryActivity;
-        HostLibraryActivityText.Text = activity is null ? room?.Snapshot?.LibraryBrowsing == true
-            ? "Nobody is browsing your library. People in the room can open it from their Library tab."
+        BrowseStreamerLibraryButton.Content = guest ? "Back to my library" : "Browse " + StreamerName + "’s library";
+        var own = room?.OwnLibrary;
+        var activity = own?.Activity;
+        HostLibraryActivityText.Text = activity is null ? own?.Browsing == true
+            ? "Nobody is browsing your library. People in the room can choose it in their sidebar."
             : "People in the room can’t browse your library. Turn it on in room settings."
             : $"{activity.Name} is browsing · {activity.Location}" + (activity.Query.Length == 0 ? "" : $" · Search: {activity.Query}");
         RefreshGuestMirror(activity);
@@ -87,8 +99,11 @@ public partial class MainWindow
         librarySearchCancellation?.Cancel();
         PosterGrid.ItemsSource = guestLibraryCards;
         EmptyLibrary.Visibility = NoResults.Visibility = SeasonInformation.Visibility = Visibility.Collapsed;
-        var connected = room?.IsConnected == true && room.DirectControlsReady.IsCompletedSuccessfully;
-        var allowed = connected && room?.Snapshot?.LibraryBrowsing == true;
+        var shared = OwnerLibrary;
+        var connected = room?.IsConnected == true && room.IsLinked(browsedOwner!) && shared is not null;
+        var allowed = connected && shared!.Browsing;
+        // Who is browsing the owner's library, as the owner's app tells it.
+        var browsing = shared?.Activity;
         if (guestHadLibraryLease && !OwnsLibrary)
         {
             guestLibraryCards.Clear(); guestLibraryCache.Clear(); guestCurrentBrowse = null;
@@ -96,22 +111,22 @@ public partial class MainWindow
             guestLibraryNotice = "Browsing session ended. Search or select a category to browse again.";
         }
         guestHadLibraryLease = OwnsLibrary;
-        if (!allowed || activity is not null && !OwnsLibrary)
+        if (!allowed || browsing is not null && !OwnsLibrary)
         {
             guestLibraryCards.Clear(); guestLibraryCache.Clear(); guestCurrentBrowse = null;
             guestBrowsePending = false; ++guestBrowseRequest;
         }
         GuestLibraryStatus.Text = room?.IsConnected != true ? "Disconnected from the room. Rejoin it to browse their library."
-            : !connected ? "Connecting to " + StreamerName + "…"
-            : room?.Snapshot?.LibraryBrowsing != true ? StreamerName + " has turned off library browsing. They can turn it on in room settings."
+            : !connected ? "Connecting to " + LibraryOwnerName + "…"
+            : !allowed ? LibraryOwnerName + " has turned off library sharing. They can turn it on in room settings."
             : guestLibraryNotice is not null ? guestLibraryNotice
-            : activity is not null && !OwnsLibrary ? $"{activity.Name} is browsing now. Their library will load when the slot is available."
+            : browsing is not null && !OwnsLibrary ? $"{browsing.Name} is browsing now. Their library will load when the slot is available."
             : guestBrowsePending && guestLibraryCards.Count == 0 ? "Loading " + HostLibraryName + "…"
             : HostLibraryName;
         // The banner above already names whose library this is; the line shows only when it has more to say.
         GuestLibraryStatus.Visibility = GuestLibraryStatus.Text == HostLibraryName ? Visibility.Collapsed : Visibility.Visible;
         if (currentPage == "Home") RenderGuestHome();
-        if (allowed && (activity is null || OwnsLibrary) && currentPage is "Home" or "Library" &&
+        if (allowed && (browsing is null || OwnsLibrary) && currentPage is "Home" or "Library" &&
             !guestBrowsePending && guestCurrentBrowse is null && guestLibraryNotice is null)
             RequestHostLibrary();
     }
@@ -151,9 +166,8 @@ public partial class MainWindow
     }
     private void RequestHostLibrary(bool more = false)
     {
-        if (!GuestLibrary || currentPage is not ("Home" or "Library") || room?.IsConnected != true ||
-            !room.DirectControlsReady.IsCompletedSuccessfully || room.Snapshot?.LibraryBrowsing != true ||
-            room.Snapshot.LibraryActivity is not null && !OwnsLibrary || more && guestBrowsePending) return;
+        if (!GuestLibrary || currentPage is not ("Home" or "Library") || room?.IsConnected != true || !room.IsLinked(browsedOwner!) ||
+            OwnerLibrary is not { Browsing: true } owner || owner.Activity is not null && !OwnsLibrary || more && guestBrowsePending) return;
         guestLibraryNotice = null; guestBrowsePending = true; guestBrowseSent = DateTime.UtcNow;
         guestBrowse = guestBrowse with { Page = more ? guestCurrentBrowse?.NextPage ?? 0 : 0 };
         TryLibraryCommand(new("catalog-browse", Number: ++guestBrowseRequest, Data: Wire.Serialize(guestBrowse)));
@@ -161,7 +175,7 @@ public partial class MainWindow
     }
     private void ReceiveHostLibrary(WireMessage message)
     {
-        if (message.Number != guestBrowseRequest || currentPage is not ("Home" or "Library" or "Details") || !GuestLibrary) return;
+        if (message.Number != guestBrowseRequest || message.Sender != browsedOwner || currentPage is not ("Home" or "Library" or "Details") || !GuestLibrary) return;
         guestBrowsePending = false;
         if (message.Type == "catalog-error") { guestLibraryNotice = message.Text; SetStatus(message.Text ?? "Library request failed."); RefreshSharedLibrary(); return; }
         if (!OwnsLibrary) { RefreshSharedLibrary(); return; }
@@ -186,7 +200,7 @@ public partial class MainWindow
         foreach (var card in cards) card.RemoteArtworkLoader = () => LoadHostArtwork(card.Card);
         cache.Cards.AddRange(cards); guestLibraryCards.AddBatch(cards);
         ScheduleGuestView();
-        guestLibraryNotice = page.Total == 0 ? guestBrowse.Home ? StreamerName + " has no available titles to watch." : "No matching titles. Try another search or category." : null;
+        guestLibraryNotice = page.Total == 0 ? guestBrowse.Home ? LibraryOwnerName + " has no available titles to watch." : "No matching titles. Try another search or category." : null;
         UpdateHostResultCount(); UpdateHostBreadcrumbs(); RefreshSharedLibrary();
         if (currentPage == "Home") LoadMoreHostTitles();
         else Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(LoadMoreHostTitles));
@@ -259,13 +273,14 @@ public partial class MainWindow
         else OpenGuestVideo(card);
     }
     private void OpenLibraryPermissions(object sender, RoutedEventArgs e) { RememberCurrentRoom(); ShowPage("Rooms"); }
-    private void EndLibrarySession(object sender, RoutedEventArgs e) => TryLibraryCommand(new("catalog-release"));
+    private void EndLibrarySession(object sender, RoutedEventArgs e) => room?.EndLibrarySession();
     private void SavedRoomLibraryChanged(object sender, RoutedEventArgs e)
     {
         if (updatingLibraryPermission || SavedRoomsList.SelectedItem is not SavedRoom saved || !SavedRoomLibraryBrowsing.IsEnabled) return;
         var enabled = SavedRoomLibraryBrowsing.IsChecked == true;
         library.Setting(SavedRoomSetting(saved, "libraryBrowsing"), enabled ? "true" : "false");
-        if (room?.IsConnected == true && room.Identity?.Host == true && room.ServerAddress == saved.Server && room.Identity.Room == saved.Code)
-            TryLibraryCommand(new("catalog-permission", Number: enabled ? 1 : 0));
+        // Whoever streams: everyone in the room can share their library.
+        if (room?.IsConnected == true && room.Identity is { } identity && room.ServerAddress == saved.Server && identity.Room == saved.Code)
+            room.ShareLibrary(enabled);
     }
 }

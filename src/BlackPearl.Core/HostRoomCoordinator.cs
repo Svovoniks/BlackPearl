@@ -6,8 +6,16 @@ internal sealed record HostRoomState(long Sequence, long HostNowMs, RoomSnapshot
 
 // Accessed by RoomClient's single control event loop. The room service supplies who is in the room and who holds the
 // streaming role; that member, called the host here, owns all playback, readiness and queue state while it holds it.
-internal sealed class HostRoomCoordinator(string host)
+internal sealed class HostRoomCoordinator
 {
+    private readonly string host;
+    // This member's library, which the room's state also describes for apps from before every member could share theirs.
+    private readonly LibraryShare library;
+    public HostRoomCoordinator(string host, LibraryShare? library = null)
+    {
+        this.host = host;
+        this.library = library ?? new(host, id => people.TryGetValue(id, out var p) && p.Approved ? p.Name : null);
+    }
     // A member taking over the streaming role carries on from the room state it last received: what the room watched
     // last and who is in voice. The previous streamer's video, playback and queue end with its role.
     public void Inherit(RoomSnapshot previous)
@@ -22,17 +30,7 @@ internal sealed class HostRoomCoordinator(string host)
     // Guests gate shared playback only once their direct control channel exists.
     private readonly HashSet<string> connected = [];
     private readonly Dictionary<string, (long At, int Count)> limits = [];
-    // Pointer moves have their own budget, so they never use up the one artwork and other commands share.
-    private readonly Dictionary<string, (long At, int Count)> pointerLimits = [];
-    public bool AcceptsPointer(string sender, long now)
-    {
-        ExpireLibrary(now);
-        if (!Approved(sender) || !LibraryBrowsing || LibraryActivity?.Peer != sender) return false;
-        var limit = pointerLimits.GetValueOrDefault(sender);
-        limit = now - limit.At >= 1000 ? (now, 1) : (limit.At, limit.Count + 1);
-        pointerLimits[sender] = limit;
-        return limit.Count <= 30;
-    }
+    public bool AcceptsPointer(string sender, long now) => library.AcceptsPointer(sender, now);
     private long revision, generation;
     private bool resumeWhenReady;
     public AdmittedGuest[] AdmittedGuests { get; set; } = [];
@@ -51,23 +49,11 @@ internal sealed class HostRoomCoordinator(string host)
     public RoomSession? LastSession { get; private set; }
     public RoomTracks? Tracks { get; private set; }
     private long trackRevision;
-    public bool LibraryBrowsing { get; private set; }
-    public LibraryBrowseActivity? LibraryActivity { get; private set; }
-    public bool ExpireLibrary(long now)
-    {
-        if (LibraryActivity is null || now - LibraryActivity.UpdatedAt < 45000) return false;
-        LibraryActivity = null; return true;
-    }
-    public void DescribeLibrary(string location, string query, long now)
-    {
-        if (LibraryActivity is { } activity) LibraryActivity = activity with { Location = location, Query = query, UpdatedAt = now };
-    }
-    public void DescribeLibraryView(LibraryBrowseView view, long now)
-    {
-        if (view.LoadedCount is < 0 or > 100000 || !double.IsFinite(view.ScrollFraction) || view.ScrollFraction is < 0 or > 1 ||
-            view.HoveredId?.Length > 128 || view.SelectedId?.Length > 128) throw new InvalidDataException("Invalid browsing view");
-        if (LibraryActivity is { } activity) LibraryActivity = activity with { View = view, UpdatedAt = now };
-    }
+    public bool LibraryBrowsing => library.Browsing;
+    public LibraryBrowseActivity? LibraryActivity => library.Activity;
+    public bool ExpireLibrary(long now) => library.Expire(now);
+    public void DescribeLibrary(string location, string query, long now) => library.Describe(location, query, now);
+    public void DescribeLibraryView(LibraryBrowseView view, long now) => library.DescribeView(view, now);
     public string? Name { get; private set; }
     internal static bool ValidName(string? name) => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 100 && !name.Any(char.IsControl);
     public SharedMedia? Media { get; private set; }
@@ -81,13 +67,13 @@ internal sealed class HostRoomCoordinator(string host)
         foreach (var id in people.Keys.Where(id => !ids.Contains(id)).ToArray()) { people.Remove(id); scopedReadiness.Remove(id); connected.Remove(id); voice.Remove(id); }
         foreach (var p in members)
             if (!departed.Contains(p.Id)) people[p.Id] = p with { Ready = people.GetValueOrDefault(p.Id)?.Ready ?? false };
-        if (LibraryActivity is { } activity && !Approved(activity.Peer)) LibraryActivity = null;
+        library.Retain(Approved);
         TryResume(now);
     }
     public void Depart(string id, long now)
     {
-        departed.Add(id); people.Remove(id); limits.Remove(id); pointerLimits.Remove(id); scopedReadiness.Remove(id); connected.Remove(id); voice.Remove(id);
-        if (LibraryActivity?.Peer == id) LibraryActivity = null;
+        departed.Add(id); people.Remove(id); limits.Remove(id); scopedReadiness.Remove(id); connected.Remove(id); voice.Remove(id);
+        library.Forget(id);
         TryResume(now);
     }
     // Only an explicit connection authorized by discovery may restore a departed peer.
@@ -116,22 +102,11 @@ internal sealed class HostRoomCoordinator(string host)
         switch (message.Type)
         {
             case "catalog-permission" when sender == host:
-                LibraryBrowsing = message.Number == 1;
-                if (!LibraryBrowsing) LibraryActivity = null;
-                return true;
-            case "catalog-release" when sender == host || LibraryActivity is null || LibraryActivity.Peer == sender:
-                LibraryActivity = null; return true;
-            case "catalog-renew" when LibraryActivity?.Peer == sender:
-                LibraryActivity = LibraryActivity with { UpdatedAt = now }; return true;
-            case "catalog-follow" when LibraryActivity?.Peer == sender && LibraryBrowsing:
-            case "catalog-artwork" when LibraryActivity?.Peer == sender && LibraryBrowsing:
-            case "catalog-watch" when LibraryActivity?.Peer == sender && LibraryBrowsing:
-            case "catalog-view" when LibraryActivity?.Peer == sender && LibraryBrowsing:
-            case "catalog-draw" when LibraryActivity?.Peer == sender && LibraryBrowsing:
-                return true;
-            case "catalog-browse" when sender != host && LibraryBrowsing:
-                if (LibraryActivity is not null && LibraryActivity.Peer != sender) return false;
-                LibraryActivity = LibraryActivity is { } owned ? owned with { UpdatedAt = now } : new(sender, people[sender].Name, "All titles", "", now); return true;
+                library.Permit(message.Number == 1); return true;
+            case "catalog-release" when sender == host:
+                library.Release(); return true;
+            case "catalog-release" or "catalog-renew" or "catalog-follow" or "catalog-artwork" or "catalog-watch" or "catalog-view" or "catalog-draw" or "catalog-browse":
+                return library.Apply(sender, message, now);
             // Any admitted guest may ask for the artwork of the room's current or last video; RoomClient answers it.
             case "session-artwork" when sender != host: return true;
             case "last-session" when sender == host:
