@@ -191,6 +191,10 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         return (plugin, request);
     }
 
+    // Release ids are the plugin's own and can be a magnet link of a kilobyte or more each: a season's list didn't fit in
+    // a message. Phones get short ones for the last list each was sent, which Download turns back into the plugin's.
+    private readonly ConcurrentDictionary<string, Dictionary<string, string>> releaseIds = new();
+
     // A plugin's titles or releases, ranked and with the best of each ticked as the PC's picker does them.
     private async Task AcquireBrowse(PhoneRemoteHost remote, PhoneRemoteSession session, long number, JsonElement message, Action<string, string> fail)
     {
@@ -211,8 +215,18 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         var choices = !fresh ? [] : shows ? result.Choices ?? [] : ContentAcquisition.RankChoices(result.Choices ?? [], options.Query, ContentAcquisition.ExistingNames(request, Items()));
         var picks = fresh && !shows ? choices.Where(x => x.Matches).GroupBy(x => x.Episode).Select(x => x.First().Id).ToArray() : [];
         var best = fresh && shows ? ContentAcquisition.BestTitle(choices, [request.Title, request.OriginalTitle, options.Query], request.Year)?.Id : null;
+        // A title's id is what the phone sends back as its provider page, so titles keep theirs.
+        if (fresh && !shows)
+        {
+            var full = choices.Select(x => x.Id).ToArray();
+            var shortIds = choices.Select((_, index) => "r" + index).ToArray();
+            releaseIds[session.PhoneId] = shortIds.Zip(full).ToDictionary(x => x.First, x => x.Second);
+            var byFull = full.Zip(shortIds).GroupBy(x => x.First).ToDictionary(x => x.Key, x => x.First().Second);
+            choices = choices.Select((x, index) => x with { Id = shortIds[index] }).ToArray();
+            picks = picks.Select(id => byFull[id]).ToArray();
+        }
         // Each message is at most 64 KiB: the list loses releases from its end, which ranking put last.
-        for (var count = Math.Min(choices.Length, 300); ; count = count * 3 / 4)
+        for (var count = Math.Min(choices.Length, 300); ; count -= Math.Max(1, count / 8))
         {
             var listed = choices.Take(count).Select(x => new
             {
@@ -238,6 +252,9 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
             var selected = message.TryGetProperty("selected", out var list) && list.ValueKind == JsonValueKind.Array
                 ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).Where(x => x.Length is > 0 and <= 8192).Distinct().Take(500).ToArray() : [];
             if (selected.Length == 0) { fail("nothing-selected", "Tick a release to download."); return; }
+            var known = releaseIds.GetValueOrDefault(session.PhoneId);
+            if (known is null || selected.Any(id => !known.ContainsKey(id))) { fail("stale", "The releases changed since they were listed. Load them again."); return; }
+            selected = selected.Select(id => known[id]).Distinct().ToArray();
             // Remember saves what the PC's picker saves: the plugin's options for this title's season, and the plugin.
             if (Flag(message, "remember"))
             {

@@ -73,8 +73,12 @@ static class PhoneTitlesChecks
             // The stand-in plugin lists two provider titles, then the releases of the one picked.
             var plugin = new AcquisitionPlugin("check", "Check provider", "Lists releases", ["show", "movie"], "check.ps1", [], data, 60, Interactive: true);
             var browsed = new List<AcquisitionRequest>(); var acquired = new List<AcquisitionRequest>();
+            // Releases named by magnet links of a few kilobytes, as some plugins name them: a season of them still lists whole.
+            var longIds = false;
             AcquisitionResult Releases(AcquisitionRequest request) => request.Action == "search"
                 ? new(true, "2 titles", "shows", [new("show-2", "Harbor Lights Again", "2019"), new("show-1", "Harbor Lights", "2023")])
+                : longIds ? new(true, "80 releases", "releases", Enumerable.Range(1, 80).Select(n => new AcquisitionChoice("magnet:?xt=urn:btih:" + n + new string('x', 3000),
+                    $"[Group] Harbor Lights - {n:00} (1080p).mkv", "1080p", n == 3, n == 3 ? "S01E03" : null, 1080)).ToArray())
                 : new(true, "3 releases", "releases", [
                     new("e3-720", "[Group] Harbor Lights - 03 (720p).mkv", "720p", false, "S01E03", 720),
                     new("e3-1080", "[Group] Harbor Lights - 03 (1080p).mkv", "1080p", true, "S01E03", 1080),
@@ -167,9 +171,9 @@ static class PhoneTitlesChecks
                 options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
             var releases = await phone.Next("acquire-results", 10000);
             var listed = releases?.GetProperty("choices").EnumerateArray().Select(x => x.GetProperty("id").GetString()).ToArray() ?? [];
-            Check(releases?.GetProperty("stage").GetString() == "releases" && listed.FirstOrDefault() == "e3-1080" &&
-                releases?.GetProperty("picks").EnumerateArray().Select(x => x.GetString()).SequenceEqual(["e3-1080"]) == true &&
-                releases?.GetProperty("choices")[0].GetProperty("code").GetString() == "S01E03",
+            var picked = releases?.GetProperty("picks").EnumerateArray().Select(x => x.GetString()!).ToArray() ?? [];
+            Check(releases?.GetProperty("stage").GetString() == "releases" && releases?.GetProperty("choices")[0].GetProperty("title").GetString()!.Contains("(1080p)") == true &&
+                picked.SequenceEqual([listed[0]]) && releases?.GetProperty("choices")[0].GetProperty("code").GetString() == "S01E03",
                 "releases come ranked, with the best of each episode picked, as the PC's Select best matches");
             phone.Send(new { type = "acquire-browse", request = ++request, target.id, target.level, target.season, target.plugin, action = "releases",
                 options = new { query = "Harbor Lights", resolution = 999 } });
@@ -177,7 +181,10 @@ static class PhoneTitlesChecks
             phone.Send(new { type = "acquire-start", request = ++request, target.id, target.level, target.season, target.plugin, selected = Array.Empty<string>(),
                 options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
             Check((await phone.Next("error", 10000))?.GetProperty("code").GetString() == "nothing-selected" && acquired.Count == 0, "nothing downloads without a ticked release");
-            phone.Send(new { type = "acquire-start", request = ++request, target.id, target.level, target.season, target.plugin, selected = new[] { "e3-1080" }, remember = true,
+            phone.Send(new { type = "acquire-start", request = ++request, target.id, target.level, target.season, target.plugin, selected = new[] { "e3-1080" },
+                options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
+            Check((await phone.Next("error", 10000))?.GetProperty("code").GetString() == "stale" && acquired.Count == 0, "a release id the phone wasn't given downloads nothing");
+            phone.Send(new { type = "acquire-start", request = ++request, target.id, target.level, target.season, target.plugin, selected = picked, remember = true,
                 options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
             var done = await phone.Next("acquire-done", 10000);
             var sent = acquired.LastOrDefault();
@@ -185,6 +192,18 @@ static class PhoneTitlesChecks
                 && sent.TargetDirectory.StartsWith(shows, StringComparison.OrdinalIgnoreCase), "Download asks the plugin for exactly the ticked releases, into the show's folder on the PC");
             Check(sent is not null && store.Setting(ContentAcquisition.ProviderKey(sent)) == "check" && store.Setting(ContentAcquisition.PreferenceKey("check", sent))?.Contains("show-1") == true,
                 "Remember saves the plugin and its options for the season, as the PC's picker does");
+            longIds = true;
+            phone.Send(new { type = "acquire-browse", request = ++request, target.id, target.level, target.season, target.plugin, action = "releases",
+                options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
+            var many = await phone.Next("acquire-results", 10000);
+            Check(many?.GetProperty("choices").GetArrayLength() == 80 && many?.GetProperty("total").GetInt32() == 80,
+                "a season of releases named by long magnet links lists whole: the phone gets short ids for them");
+            phone.Send(new { type = "acquire-start", request = ++request, target.id, target.level, target.season, target.plugin,
+                selected = many?.GetProperty("picks").EnumerateArray().Select(x => x.GetString()).ToArray(),
+                options = new { query = "Harbor Lights", sourceUrl = "show-1", resolution = 1080, filter = "" } });
+            await phone.Next("acquire-done", 10000);
+            Check(acquired.Count == 2 && acquired[^1].SelectedReleases is [{ Length: > 3000 } magnet] && magnet.StartsWith("magnet:?xt=urn:btih:3x"),
+                "Download hands the plugin its own long id for the release ticked");
             phone.Send(new { type = "acquire-options", request = ++request, id = filmKey, level = "movie" });
             options = await phone.Next("acquire-options", 10000);
             Check(options?.GetProperty("scope").GetString() == "movie" && options?.GetProperty("name").GetString() == "The Long Quiet (2024)", "a film added without its file can be acquired");

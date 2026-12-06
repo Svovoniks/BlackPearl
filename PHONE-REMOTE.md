@@ -454,7 +454,9 @@ phone never sees them. Each request carries `id`, `level` and `season` this way:
   Releases come ranked as the picker ranks them, and `picks` are the best release of each episode (**Select best
   matches**). For titles, `best` is the one that is clearly this show or film, which the picker would open by itself.
   A search ignores `sourceUrl`; to list a title's releases, send `releases` with its `id` as `sourceUrl` and its title as
-  `query`. A phone's newer `acquire-browse` stops its older one, which is answered with an `error` coded `replaced`.
+  `query`. A release's `id` is a short one the PC gives this phone for its last list (plugins' own can be long magnet
+  links, and a season of them didn't fit in a message); `acquire-start` names releases by them, and one from an older
+  list is refused with code `stale`. A phone's newer `acquire-browse` stops its older one, which is answered with an `error` coded `replaced`.
   Plugins may take up to their `timeoutSeconds` to answer.
 - `acquire-start` with `plugin`, `options`, `selected` (release ids) and `remember` → `{"type":"acquire-done","request":n,"success":true,"message":"…"}`
   once the plugin has finished, which the PC shows too. A plugin without `interactive` ignores `options` and
