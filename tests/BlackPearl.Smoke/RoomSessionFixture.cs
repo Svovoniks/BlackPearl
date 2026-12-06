@@ -19,6 +19,10 @@ static class RoomSessionFixture
         var adopted = RoomSessions.Observe(guestOwn, shared, "guest", false, 2000, 2000);
         check(adopted is { Title: "Old movie", PositionMs: 60000 }, "a guest adopts the host's record when nothing is playing");
         check(ReferenceEquals(RoomSessions.Observe(stored, shared, "host", true, 2000, 2000), stored), "the host keeps its own record when nothing is playing");
+        // The streamer shared its record when it joined, then played something else and left.
+        var watchedSince = new RoomSession("Newer episode", 120000, 3000000, false, 900, ["Alex"], "Alex");
+        check(ReferenceEquals(RoomSessions.Observe(watchedSince, shared, "guest", false, 2000, 2000), watchedSince),
+            "a guest keeps its own newer record over the room's older one");
 
         var media = new SharedMedia("m1", "Old movie", 1024, ".mkv");
         room.Apply("host", new("media", Data: Wire.Serialize(media)), 3000, out _);
