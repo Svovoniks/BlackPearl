@@ -1383,7 +1383,7 @@
           <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
            <Button x:Name="PlayerBackButton" Content="&#xE72B;" Tag="Library" Click="Navigate" Style="{StaticResource PlayerGlassButton}" FontFamily="{StaticResource IconFont}" FontSize="11" Width="28" Padding="0" Margin="0,0,6,0" ToolTip="Back to library" AutomationProperties.Name="Library"/>
            <!-- The title, then what is playing or the room's state, on one line; the line trims before the title does. -->
-           <Border Grid.Column="1" Style="{StaticResource PlayerChip}" Padding="12,0" Margin="0,0,8,0" HorizontalAlignment="Left" SizeChanged="RoomTitleSizeChanged">
+           <Border x:Name="RoomTitleChip" Grid.Column="1" Style="{StaticResource PlayerChip}" Padding="12,0" Margin="0,0,8,0" HorizontalAlignment="Left" SizeChanged="RoomTitleSizeChanged">
             <DockPanel VerticalAlignment="Center">
              <TextBlock x:Name="RoomHeading" DockPanel.Dock="Left" Text="BlackPearl player" Foreground="#F4F4F7" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
              <TextBlock x:Name="RoomSubtitle" Text="Choose a video from your library to start watching." Foreground="#A9ABB8" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="8,0,0,0"/>
@@ -1412,9 +1412,11 @@
          </Border>
          <Border x:Name="FullscreenHint" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,14,0,0" Background="#D917181F" CornerRadius="20" Padding="18,9"><TextBlock Text="Fullscreen · Esc to exit · Move the mouse for controls" Foreground="#F4F4F7" FontSize="13"/></Border>
         </StackPanel>
-        <Border x:Name="RoomPlaybackNotice" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24,112,24,112" Background="#E617181F" BorderBrush="#2E303B" BorderThickness="1" CornerRadius="12" Padding="22,14" IsHitTestVisible="False">
-         <TextBlock x:Name="RoomPlaybackNoticeText" Foreground="#F4F4F7" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" TextAlignment="Center" AutomationProperties.Name="Room playback status" AutomationProperties.LiveSetting="Polite"/>
-        </Border>
+        <!-- Room messages: who paused, waits such as buffering, voice, and people leaving. Pills in the top-left corner, so the
+             picture stays clear; see RoomNotices. Clicks pass through to the video. -->
+        <StackPanel x:Name="RoomNotices" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="9,9,0,0" IsHitTestVisible="False" AutomationProperties.Name="Room messages">
+         <StackPanel.RenderTransform><TranslateTransform x:Name="RoomNoticesShift"/></StackPanel.RenderTransform>
+        </StackPanel>
         <!-- Offers the next episode in the player and plays it when the countdown ends.
              It stacks on the fullscreen controls host so the controls never cover it. -->
         <StackPanel x:Name="PlayerBottomChrome" VerticalAlignment="Bottom">

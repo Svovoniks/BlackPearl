@@ -73,7 +73,7 @@ public partial class MainWindow
         PlayerTopChrome.Visibility = PlayerBottomChrome.Visibility = chrome;
         RefreshPictureInPictureUpNext();
         PictureInPictureControls.Visibility = Visibility.Collapsed;
-        RoomPlaybackNotice.Margin = pictureInPicture ? new Thickness(12) : new Thickness(24, 112, 24, 112);
+        PlaceRoomNotices();
         PlayerOverlay.Cursor = Cursors.Arrow;
         RefreshPlayerCorners();
         ShowPlayerControls();

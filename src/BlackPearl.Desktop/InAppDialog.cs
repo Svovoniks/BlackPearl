@@ -303,12 +303,16 @@ public class InAppDialog : ContentControl
         if (animate) { toastCard.Opacity = 0; shift.Y = 14; }
         Place(); toast.IsOpen = true; timer.Start();
         if (animate) Animate(1, 0, TimeSpan.FromMilliseconds(240), new CubicEase { EasingMode = EasingMode.EaseOut });
-        if (!owner.IsActive && new WindowInteropHelper(owner).Handle is var handle && handle != IntPtr.Zero)
-        {
-            var flash = new FlashInfo { Size = (uint)Marshal.SizeOf<FlashInfo>(), Window = handle, Flags = 0x3 | 0xC, Count = 0, Timeout = 0 }; // all, until foreground
-            FlashWindowEx(ref flash);
-        }
+        FlashUntilActive(owner);
         return Dismiss;
+    }
+    // Flashes the window's taskbar button until it comes to the front, when it is not already there.
+    internal static void FlashUntilActive(Window owner)
+    {
+        var handle = new WindowInteropHelper(owner).Handle;
+        if (owner.IsActive || handle == IntPtr.Zero) return;
+        var flash = new FlashInfo { Size = (uint)Marshal.SizeOf<FlashInfo>(), Window = handle, Flags = 0x3 | 0xC, Count = 0, Timeout = 0 }; // all, until foreground
+        FlashWindowEx(ref flash);
     }
 
     [StructLayout(LayoutKind.Sequential)]
