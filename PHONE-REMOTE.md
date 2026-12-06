@@ -132,7 +132,7 @@ UTF-8 JSON text messages, at most 64 KiB, each with a `type`.
 1. Phone → PC: `{"type":"hello","protocol":1,"app":"<app version>","device":"<phone model or name>","features":["ping"]}`.
    `features` lists what the phone does beyond the remote: `ping` when it answers the PC's pings (see "Measuring the
    link"). Phones before it send none.
-2. PC → phone: `{"type":"welcome","protocol":1,"app":"<desktop version>","pc":"<PC name>","pcId":"<PC id>","canStart":true,"features":["library","watch","queues","unwatched","mark-watched","hide-continue","shuffle","tracks","sound","ping","media-links"]}`.
+2. PC → phone: `{"type":"welcome","protocol":1,"app":"<desktop version>","pc":"<PC name>","pcId":"<PC id>","canStart":true,"features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","shuffle","tracks","sound","acquire","add-title","ping","media-links"]}`.
    `features` lists what the PC offers beyond the remote (see "The library and watching on the phone"), `ping`
    when it answers pings (see "Checking the link"), and `media-links` when it takes media links (see "Media links"); a PC from before them sends none. A PC that listens for phones on the home network adds where:
    `"lan":{"port":47830,"addresses":["192.168.1.20"]}` (see "On the home network").
@@ -564,7 +564,7 @@ again. A phone that comes back asks with `listen` again. Joining or hosting a ro
 With **Phones can browse and watch while BlackPearl is closed** on (Settings › Profile › Phone remote, on by default),
 BlackPearl starts a small process of itself with no window, `BlackPearl.exe --phone-host`, once it has closed, and
 optionally at Windows sign-in (`--phone-host --signed-in`, from a `Run` entry named `BlackPearl phone access`). It
-connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched` and `hide-continue`,
+connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched`, `hide-continue` and `missing`; not `acquire` or `add-title`, which need the app open,
 its state says nothing is playing, and the remote's commands get `error` `nothing-playing`. Browsing, watching, watched marks, removing from Continue watching and
 progress work as with the app. Continuing on the PC opens BlackPearl with the video (`--play-id <id>`), which plays it
 from the position the host saved once its library has loaded.

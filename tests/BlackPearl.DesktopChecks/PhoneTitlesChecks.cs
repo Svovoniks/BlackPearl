@@ -204,6 +204,11 @@ static class PhoneTitlesChecks
             await phone.Next("acquire-done", 10000);
             Check(acquired.Count == 2 && acquired[^1].SelectedReleases is [{ Length: > 3000 } magnet] && magnet.StartsWith("magnet:?xt=urn:btih:3x"),
                 "Download hands the plugin its own long id for the release ticked");
+            phone.Send(new { type = "acquire-start", request = ++request, id = filmKey, level = "movie", plugin = "check",
+                selected = many?.GetProperty("picks").EnumerateArray().Select(x => x.GetString()).ToArray(),
+                options = new { query = "The Long Quiet", resolution = 1080, filter = "" } });
+            Check((await phone.Next("error", 10000))?.GetProperty("code").GetString() == "stale" && acquired.Count == 2,
+                "release ids listed for one title download nothing for another");
             phone.Send(new { type = "acquire-options", request = ++request, id = filmKey, level = "movie" });
             options = await phone.Next("acquire-options", 10000);
             Check(options?.GetProperty("scope").GetString() == "movie" && options?.GetProperty("name").GetString() == "The Long Quiet (2024)", "a film added without its file can be acquired");

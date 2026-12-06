@@ -193,7 +193,8 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
 
     // Release ids are the plugin's own and can be a magnet link of a kilobyte or more each: a season's list didn't fit in
     // a message. Phones get short ones for the last list each was sent, which Download turns back into the plugin's.
-    private readonly ConcurrentDictionary<string, Dictionary<string, string>> releaseIds = new();
+    // They stand for the releases of one plugin's list for one request: Download for another plugin or title is stale.
+    private readonly ConcurrentDictionary<string, (string Plugin, string Request, Dictionary<string, string> Ids)> releaseIds = new();
 
     // A plugin's titles or releases, ranked and with the best of each ticked as the PC's picker does them.
     private async Task AcquireBrowse(PhoneRemoteHost remote, PhoneRemoteSession session, long number, JsonElement message, Action<string, string> fail)
@@ -207,8 +208,11 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         if (action == "search") options = options with { SourceUrl = null };
         var source = Latest(session, "acquire");
         AcquisitionResult result;
+        var replaced = false;
         try { result = await Browse(plugin, request with { Action = action, Options = options, SelectedReleases = null }, source.Token); }
-        finally { Done(session, "acquire", source); }
+        finally { replaced = source.IsCancellationRequested; Done(session, "acquire", source); }
+        // A newer list the phone asked for replaced this one, though the plugin had finished: that one answers instead.
+        if (replaced) throw new OperationCanceledException();
         if (current() != remote) return;
         var shows = result.Stage == "shows";
         var fresh = result.Success && result.Stage is "shows" or "releases";
@@ -220,7 +224,7 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         {
             var full = choices.Select(x => x.Id).ToArray();
             var shortIds = choices.Select((_, index) => "r" + index).ToArray();
-            releaseIds[session.PhoneId] = shortIds.Zip(full).ToDictionary(x => x.First, x => x.Second);
+            releaseIds[session.PhoneId] = (plugin.Id, request.Scope + "/" + request.Name, shortIds.Zip(full).ToDictionary(x => x.First, x => x.Second));
             var byFull = full.Zip(shortIds).GroupBy(x => x.First).ToDictionary(x => x.Key, x => x.First().Second);
             choices = choices.Select((x, index) => x with { Id = shortIds[index] }).ToArray();
             picks = picks.Select(id => byFull[id]).ToArray();
@@ -252,7 +256,7 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
             var selected = message.TryGetProperty("selected", out var list) && list.ValueKind == JsonValueKind.Array
                 ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).Where(x => x.Length is > 0 and <= 8192).Distinct().Take(500).ToArray() : [];
             if (selected.Length == 0) { fail("nothing-selected", "Tick a release to download."); return; }
-            var known = releaseIds.GetValueOrDefault(session.PhoneId);
+            var known = releaseIds.TryGetValue(session.PhoneId, out var listed) && listed.Plugin == plugin.Id && listed.Request == request.Scope + "/" + request.Name ? listed.Ids : null;
             if (known is null || selected.Any(id => !known.ContainsKey(id))) { fail("stale", "The releases changed since they were listed. Load them again."); return; }
             selected = selected.Select(id => known[id]).Distinct().ToArray();
             // Remember saves what the PC's picker saves: the plugin's options for this title's season, and the plugin.
@@ -351,7 +355,7 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         {
             type = "title-details", request = number, key, title = Limit(match.Title, 180), year = match.Year, kind = KindName(match),
             provider = match.Provider, overview = Limit(match.Overview, 1200), runtimeMinutes = match.RuntimeMinutes, releaseDate = match.ReleaseDate,
-            upcoming = movie && Upcoming(match.ReleaseDate), movie, poster = PosterToken(key!, matches[key!]),
+            upcoming = movie && Upcoming(match.ReleaseDate), movie, poster = PosterToken(key!, matches.GetValueOrDefault(key!) ?? match),
             seasons = seasons.Select(WantedTitles.Summary).OrderBy(x => x.Number == 0 ? int.MaxValue : x.Number).Take(200).Select(x => new { x.Number, x.Episodes, x.Aired }).ToArray(),
             existing = InLibrary(match),
         });

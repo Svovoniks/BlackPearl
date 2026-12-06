@@ -261,8 +261,10 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         var card = LibraryCatalog.Browse(members).FirstOrDefault(x => x.Media.Id == item.Id || item.Series is not null) ?? LibraryCatalog.Browse([item])[0];
         var entry = SharedLibrary.Entry(card, ArtworkToken);
         var playable = entry.Level == "movie" && !entry.Placeholder && card.Media.Available;
+        // Watched as the lists mark it: a show once every episode the library has is.
+        var watched = CardsWatched(Items().ToArray(), [entry], library.PlaybackSettings())[0];
         return new Entry(entry.Id, entry.Title, entry.Caption, entry.Level, entry.Season, entry.Episode, entry.Overview, entry.Kind, entry.RuntimeMinutes,
-            entry.Year, entry.Episodes, null, 0, WasWatched(entry.Id), entry.Thumbnail, playable, Placeholder: entry.Placeholder, AirDate: entry.AirDate);
+            entry.Year, entry.Episodes, null, 0, watched, entry.Thumbnail, playable, Placeholder: entry.Placeholder, AirDate: entry.AirDate);
     }
 
     // Pictures that aren't the library's: a poster Add titles shows, fetched from its provider the first time a phone asks.
