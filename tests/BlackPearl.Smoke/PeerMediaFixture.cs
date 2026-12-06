@@ -57,6 +57,72 @@ static class PeerMediaFixture
         }
         await SendWhileDisposed(check);
         await FileBesideConversion(check);
+        await MediaLanes(check, announced: true);
+        await MediaLanes(check, announced: false);
+    }
+    // Where the media route leaves the local network, reads are spread over a few more connections, as one connection's
+    // speed falls with the round trip and lost packets. A lane that closes takes no read with it, and is replaced. A
+    // member on an older version never announces lanes and keeps the one media connection.
+    private static async Task MediaLanes(Action<bool, string> check, bool announced)
+    {
+        using var host = new PeerTransport([]) { LanesOnLocalRoutes = true };
+        using var guest = new PeerTransport([]) { AnnounceLanes = announced };
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var signals = Channel.CreateUnbounded<Action>();
+        host.Signal += (type, data) => signals.Writer.TryWrite(() => guest.ReceiveSignal(type, data));
+        guest.Signal += (type, data) => signals.Writer.TryWrite(() => host.ReceiveSignal(type, data));
+        var pump = Task.Run(async () => { try { await foreach (var action in signals.Reader.ReadAllAsync(cancellation.Token)) action(); } catch (OperationCanceledException) { } });
+        var file = new BytesSource(); var guestFile = new BytesSource();
+        host.ResolveMedia = id => id == file.Media.Id ? file : null;
+        guest.ResolveMedia = id => id == guestFile.Media.Id ? guestFile : null;
+        host.StartOffer();
+        await Task.WhenAll(host.Ready, guest.Ready).WaitAsync(cancellation.Token);
+        async Task<bool> ReadAll(PeerTransport reader, int rounds)
+        {
+            var ok = true;
+            for (var round = 0; round < rounds; round++)
+            {
+                var reads = Enumerable.Range(0, 16).Select(i => (Offset: (long)(i * 4001 % 32768), Task: reader.ReadAsync(file.Media.Id, i * 4001 % 32768, 32768, cancellation.Token))).ToArray();
+                foreach (var (offset, task) in reads) ok &= (await task).SequenceEqual(file.Bytes(offset, 32768));
+            }
+            return ok;
+        }
+        if (!announced)
+        {
+            await Task.Delay(2000);
+            check(await ReadAll(guest, 4) && host.OpenMediaLanes == 0 && guest.OpenMediaLanes == 0 && guest.LaneReads == 0,
+                "a member that does not announce lanes keeps reading on the one media connection");
+            cancellation.Cancel(); await pump; return;
+        }
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while ((host.OpenMediaLanes < PeerTransport.MediaLanes || guest.OpenMediaLanes < PeerTransport.MediaLanes) && waited.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(100);
+        check(host.OpenMediaLanes == PeerTransport.MediaLanes && guest.OpenMediaLanes == PeerTransport.MediaLanes,
+            $"both members open {PeerTransport.MediaLanes} extra media connections ({host.OpenMediaLanes} and {guest.OpenMediaLanes})");
+        check(await ReadAll(guest, 6) && guest.LaneReads >= 48, $"a viewer's reads are spread over the extra connections ({guest.LaneReads} of 96 on them)");
+        // Reads go both ways: whoever answered reads from the other on the same lanes.
+        var back = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => host.ReadAsync(guestFile.Media.Id, i * 1024, 32768, cancellation.Token)));
+        check(back.Select((bytes, i) => bytes.SequenceEqual(guestFile.Bytes(i * 1024, 32768))).All(same => same) && host.LaneReads > 0,
+            $"the member who offered reads from the other over the same connections ({host.LaneReads} of 8 on them)");
+        // One lane closes with reads on it, held at the host until it has: they go out again on another connection.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = new GatedSource(file, gate.Task);
+        host.ResolveMedia = id => id == held.Media.Id ? held : null;
+        var reading = ReadAll(guest, 1);
+        waited.Restart();
+        PeerTransport.MediaLane? busy = null;
+        while ((busy = guest.Lanes.FirstOrDefault(lane => Volatile.Read(ref lane.Active) > 0)) is null && waited.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(10);
+        var dropped = host.Lanes.First(lane => lane.Number == busy!.Number);
+        host.CloseLane(dropped, "check");
+        waited.Restart();
+        while (guest.LaneRetries == 0 && waited.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(10);
+        gate.TrySetResult();
+        check(await reading && guest.LaneRetries > 0, $"reads on a lane that closes are answered over another connection ({guest.LaneRetries} sent again)");
+        host.ResolveMedia = id => id == file.Media.Id ? file : null;
+        waited.Restart();
+        while ((host.OpenMediaLanes < PeerTransport.MediaLanes || host.Lanes.Any(lane => lane.Number == dropped.Number)) && waited.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(100);
+        check(host.OpenMediaLanes == PeerTransport.MediaLanes && host.Lanes.All(lane => lane.Number != dropped.Number),
+            $"a lane that closed is replaced by a new one ({host.OpenMediaLanes} open)");
+        cancellation.Cancel(); await pump;
     }
     // A viewer changing to a lower quality fetches the converted stream's pieces while the file plays on. A piece that is
     // still converting is answered only after the converter's few seconds, then asked for again. The host answered its
@@ -163,6 +229,12 @@ static class PeerMediaFixture
     }
     private record Request(string Id, string Media, long Offset, int Count);
     private record Reply(string Id, byte[] Bytes);
+    // Answers once the gate opens.
+    private sealed class GatedSource(BytesSource inner, Task gate) : IMediaSource
+    {
+        public SharedMedia Media => inner.Media;
+        public async Task<byte[]> ReadAsync(long offset, int count, CancellationToken ct) { await gate.WaitAsync(ct); return inner.Bytes(offset, count); }
+    }
     private sealed class BytesSource : IMediaSource
     {
         public SharedMedia Media { get; } = new("compatibility", "Generated bytes", 65536, ".bin");

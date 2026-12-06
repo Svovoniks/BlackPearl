@@ -132,9 +132,9 @@ UTF-8 JSON text messages, at most 64 KiB, each with a `type`.
 1. Phone → PC: `{"type":"hello","protocol":1,"app":"<app version>","device":"<phone model or name>","features":["ping"]}`.
    `features` lists what the phone does beyond the remote: `ping` when it answers the PC's pings (see "Measuring the
    link"). Phones before it send none.
-2. PC → phone: `{"type":"welcome","protocol":1,"app":"<desktop version>","pc":"<PC name>","pcId":"<PC id>","canStart":true,"features":["library","watch","queues","unwatched","mark-watched","hide-continue","shuffle","tracks","sound","ping"]}`.
-   `features` lists what the PC offers beyond the remote (see "The library and watching on the phone"), and `ping`
-   when it answers pings (see "Checking the link"); a PC from before them sends none. A PC that listens for phones on the home network adds where:
+2. PC → phone: `{"type":"welcome","protocol":1,"app":"<desktop version>","pc":"<PC name>","pcId":"<PC id>","canStart":true,"features":["library","watch","queues","unwatched","mark-watched","hide-continue","shuffle","tracks","sound","ping","media-links"]}`.
+   `features` lists what the PC offers beyond the remote (see "The library and watching on the phone"), `ping`
+   when it answers pings (see "Checking the link"), and `media-links` when it takes media links (see "Media links"); a PC from before them sends none. A PC that listens for phones on the home network adds where:
    `"lan":{"port":47830,"addresses":["192.168.1.20"]}` (see "On the home network").
    If the PC can't speak the phone's protocol it sends `{"type":"error","code":"protocol","message":"…"}` saying which
    app to update, and closes.
@@ -464,6 +464,31 @@ A read that can't be answered gets a text `{"type":"read-error","id":<u32>,"code
 `busy` means not ready yet (a piece still converting): ask again shortly. The PC queues at most 64 reads per phone and
 answers `busy` past that.
 
+### Media links
+
+A single connection carries little over a relay or a long way: its congestion control slows it after each lost packet,
+the more the longer the round trip, so a phone behind a VPN read video at 0.6 Mbps from a PC that uploads at 10. Several
+connections side by side each get their own share. A PC whose welcome lists `media-links` lets a phone open up to four
+more connections beside its link, each with only a `media-v1` channel, read exactly as the link's own. BlackPearl Mobile
+opens four once the link's path is `away` or `relayed`, and closes them when the path is `home` again; on the home
+network one connection is fast, and the phone opens none.
+
+They are signaled on `remote-v1`, which the session already trusts, with the same STUN and TURN servers and relay
+setting as the link. Phone → PC: `{"type":"media-link","link":<1 to 4>,"sdp":"<offer>"}` opens media link `link`
+(replacing one by that number), `{"type":"media-link","link":<n>,"candidate":"<candidate line without a=>","mid":"0"}`
+adds a candidate to it, after its offer, and `{"type":"media-link","link":<n>,"close":true}` closes it. PC → phone:
+`{"type":"media-link","link":<n>,"sdp":"<answer>"}`, its candidates the same way, and
+`{"type":"media-link","link":<n>,"closed":true}` when one fails or closes on its own; the phone opens it again a few
+seconds later, later after each one that didn't open. The PC handles a session's media link signals in the order they
+came, ignores numbers out of range, and closes all of a session's media links with it. A paired phone only.
+
+Each media link's reads are answered in order, as on the link's own channel, and up to 64 are queued on each. While
+any is open the phone sends new reads only on media links, each to the one with the fewest in flight (at most eight
+each), and the link's own connection carries no video, so its commands, answers and pings never wait behind it. A
+media link that closes has its reads sent again on the others, under new ids, or on the link's own channel when none is
+left. Frames on media links don't count as hearing from the PC (see "Checking the link"): only the link's own channel
+says the link works.
+
 ## Sound on the phone
 
 A PC whose welcome lists `sound` plays the sound of what it plays on the phone instead, while its picture stays on the
@@ -622,5 +647,6 @@ session and a phone by the first 8 characters of their random ids, and never hol
 | `remote-session-channel`, `remote-session-greeted`, `remote-session-paired` | The data channel opens, the phone's `hello` is accepted (with its app version, and `pings` when it answers the PC's), pairing completes |
 | `remote-session-refused` | `protocol` (with the phone's protocol), `pairing-expired`, `already-paired` |
 | `remote-session-closed` | Once per session, with the first reason (`failed`, `disconnected`, `closed`, `channel-closed`, `replaced`, `removed`, `protocol`, `unreadable-offer`, `stopped`), its age, its path, and `via` |
+| `remote-media-link` | A media link (see "Media links"): `opened` (and whether it replaced one by its number), `connected` with its path and how long it took, `closed` with why (`phone`, `failed`, `disconnected`, `closed`, `channel-closed`, `unreadable-offer`) |
 | `remote-lan` | The home-network listener: `started` (its port, whether it moved from the one it tried first, `any` or `loopback`, how many addresses it gives phones), `waiting` (for the other BlackPearl process to let go of the port), `busy` (every port taken), `stopped`; `opened` and `closed` for each connection (a short random id, the reason, whether it proved itself); `refused`, once per reason a minute (`too-many-connections`, `too-many-from-address`, `bad-request`, `wrong-pc`, `protocol`, `too-large`, `rate`, `unproven`), with `evicted` and `superseded` among the reasons connections close; `port-not-saved` when the port couldn't be remembered; and `firewall` when what Windows Firewall decided changes (`allowed`, `off`, `blocked`, `undecided`, `unknown`, the network's category, and other firewalls Windows lists). No addresses. |
 | `phone-read-failed`, `phone-resource-missing` | A read on `media-v1` failed, with the kind of resource; and why the PC had nothing for it (`no-video`, `other-video`, `not-converted`, `other-stream`, `no-such-piece`, `no-such-sound-piece`, `no-such-subtitle`, `unreadable-subtitle`, `no-converter`, `unknown-picture`, `missing-file`, `unreadable:<error>`, `malformed`) |

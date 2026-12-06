@@ -18,6 +18,10 @@ public static class PhoneRemoteProtocol
     public const string Label = "remote-v1";
     // The second channel, for video and picture bytes, so a long read never holds up a command.
     public const string MediaLabel = "media-v1";
+    // Extra connections a phone may open beside its link, each with one media channel (PHONE-REMOTE.md, "Media links"):
+    // over a relay a single connection carries little, as its speed falls with the round trip, and several together carry
+    // more. They also keep video off the link's own connection, so its commands and answers never wait behind it.
+    public const int MaxMediaLinks = 4;
     public static readonly TimeSpan PairingLifetime = TimeSpan.FromMinutes(10);
     public static string PcId(string hostKey) => PersistentRooms.Hash(hostKey)[..32];
     // The direction a signal is signed for (PHONE-REMOTE.md, "Signed signals"). Signals on the PC's home-network socket
@@ -194,6 +198,14 @@ public sealed class PhoneRemoteSession
     internal RtcPeerConnection Peer { get; }
     internal IRtcDataChannel? Channel { get; set; }
     internal PhoneMediaServer? Media { get; set; }
+    // What the link's connection was made with, for the media links beside it; and the media links by number.
+    internal string[] IceServers { get; init; } = [];
+    internal bool RelayOnly { get; init; }
+    internal readonly Dictionary<int, PhoneMediaLink> MediaLinks = [];
+    internal bool MediaLinksClosed;
+    // Media link signals are handled one at a time, in the order they came, off the native thread: an offer is set before
+    // the candidates sent after it.
+    internal Task MediaLinkWork = Task.CompletedTask;
     internal bool Greeted { get; set; }
     public bool Open => Channel?.IsOpen == true && Greeted;
     // Whether its offer came over the home network rather than through the room server.
@@ -221,6 +233,30 @@ public sealed class PhoneRemoteSession
     internal long IdleSent = long.MinValue;
     internal string Path => Routed ? Relayed ? "relay" : "direct" : "none";
     internal string Via => ViaLan ? "lan" : "server";
+}
+
+// One of a session's media links: an extra connection the phone opened, whose media channel reads as the link's own does.
+internal sealed class PhoneMediaLink(int number, RtcPeerConnection peer)
+{
+    public int Number { get; } = number;
+    public RtcPeerConnection Peer { get; } = peer;
+    public IRtcDataChannel? Channel { get; set; }
+    public PhoneMediaServer? Media { get; set; }
+    public bool Relayed { get; set; }
+    private int closed;
+    public bool Closed => closed != 0;
+
+    // Native callbacks can run while the connection is closing; close on the thread pool.
+    public void Close()
+    {
+        if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            Media?.Dispose();
+            try { Channel?.Dispose(); } catch { }
+            try { Peer.Dispose(); } catch { }
+        });
+    }
 }
 
 // What the phone remote writes to the diagnostics log (logs/diagnostics.jsonl), so a phone that can't connect can be
@@ -759,7 +795,8 @@ public sealed class PhoneRemoteHost : IDisposable
             IceServers = servers, MaxMessageSize = 65536, Mtu = 1200,
             TransportPolicy = relay ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
         });
-        var session = new PhoneRemoteSession(phoneId, sessionId, peer, key, connection) { ViaLan = viaLan, ConnectTrace = PhoneLinkReports.Start(PhoneLinkReports.Connecting) };
+        var session = new PhoneRemoteSession(phoneId, sessionId, peer, key, connection)
+            { ViaLan = viaLan, ConnectTrace = PhoneLinkReports.Start(PhoneLinkReports.Connecting), IceServers = servers, RelayOnly = relay };
         PhoneRemoteSession? overwritten;
         lock (gate) { sessions.Remove(sessionKey, out overwritten); sessions[sessionKey] = session; }
         // Signals are handled one at a time, so nothing should be here; if something is, it is closed rather than lost
@@ -805,8 +842,7 @@ public sealed class PhoneRemoteHost : IDisposable
     {
         if (channel.Label == PhoneRemoteProtocol.MediaLabel && session.Media is null)
         {
-            var media = session.Media = new PhoneMediaServer(session, channel, (s, resource, ct) =>
-                s.Greeted && s.PhoneId != "pair" && ResolveMedia is { } resolve ? resolve(s, resource, ct) : Task.FromResult<PhoneResource?>(null));
+            var media = session.Media = new PhoneMediaServer(session, channel, Resolve);
             // The media channel can close on its own; a new one then takes its place.
             channel.OnClose += _ => { if (session.Media == media) { session.Media = null; media.Dispose(); } };
             return;
@@ -827,6 +863,108 @@ public sealed class PhoneRemoteHost : IDisposable
             catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
             { PlaybackDiagnostics.Record("remote-message-rejected", new { error = ex.GetType().Name }); }
         };
+    }
+
+    private Task<PhoneResource?> Resolve(PhoneRemoteSession session, string resource, CancellationToken ct) =>
+        session.Greeted && session.PhoneId != "pair" && ResolveMedia is { } resolve ? resolve(session, resource, ct) : Task.FromResult<PhoneResource?>(null);
+
+    // A media link's signal from the phone (PHONE-REMOTE.md, "Media links"): an offer opens link `link` (replacing one by
+    // that number), a candidate is added to it, and `close` closes it. The answer and this PC's candidates go back the same way.
+    private void MediaLink(PhoneRemoteSession session, JsonElement message)
+    {
+        if (!message.TryGetProperty("link", out var l) || !l.TryGetInt32(out var number) || number is < 1 or > PhoneRemoteProtocol.MaxMediaLinks) return;
+        var signal = message.Clone();
+        lock (session.MediaLinks)
+            session.MediaLinkWork = session.MediaLinkWork.ContinueWith(_ =>
+            {
+                try { MediaLinkSignal(session, number, signal); }
+                catch (Exception ex) { PlaybackDiagnostics.Failed("remote-media-link-failed", ex, new { session = session.LogId, link = number }); }
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+    }
+
+    private void MediaLinkSignal(PhoneRemoteSession session, int number, JsonElement message)
+    {
+        if (Text(message, "sdp") is { Length: > 0 } sdp)
+        {
+            OpenMediaLink(session, number, sdp);
+            return;
+        }
+        PhoneMediaLink? link;
+        lock (session.MediaLinks) session.MediaLinks.TryGetValue(number, out link);
+        if (link is null) return;
+        if (Text(message, "candidate") is { Length: > 0 and <= 1024 } candidate)
+        {
+            var line = candidate.StartsWith("a=", StringComparison.Ordinal) ? candidate : "a=" + candidate;
+            try { link.Peer.AddRemoteCandidate(new RtcCandidate { Content = line, Mid = Text(message, "mid") ?? "0" }); }
+            catch (Exception ex) when (ex.GetType().Namespace?.StartsWith("DataChannelDotnet") == true || ex is ObjectDisposedException) { }
+        }
+        else if (message.TryGetProperty("close", out var close) && close.ValueKind == JsonValueKind.True) CloseMediaLink(session, link, "phone");
+    }
+
+    private void OpenMediaLink(PhoneRemoteSession session, int number, string sdp)
+    {
+        RtcPeerConnection connection;
+        try
+        {
+            connection = new RtcPeerConnection(new RtcPeerConfiguration
+            {
+                IceServers = session.IceServers, MaxMessageSize = 65536, Mtu = 1200,
+                TransportPolicy = session.RelayOnly ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
+            });
+        }
+        catch (Exception ex) { PlaybackDiagnostics.Failed("remote-media-link-failed", ex, new { session = session.LogId, link = number }); return; }
+        var link = new PhoneMediaLink(number, connection);
+        PhoneMediaLink? replaced;
+        lock (session.MediaLinks)
+        {
+            if (session.MediaLinksClosed) { link.Close(); return; }
+            session.MediaLinks.Remove(number, out replaced);
+            session.MediaLinks[number] = link;
+        }
+        replaced?.Close();
+        var started = Environment.TickCount64;
+        connection.OnLocalDescriptionSafe += (_, description) => Send(session, Wire.Serialize(new { type = "media-link", link = number, sdp = description.Sdp }));
+        connection.OnCandidateSafe += (_, candidate) => Send(session, Wire.Serialize(new
+        {
+            type = "media-link", link = number, candidate = candidate.Content.StartsWith("a=", StringComparison.Ordinal) ? candidate.Content[2..] : candidate.Content, mid = candidate.Mid,
+        }));
+        connection.OnConnectionStateChange += (_, state) =>
+        {
+            if (state == rtcState.RTC_CONNECTED && connection.TryGetSelectedCandidatePair(out var pair))
+                link.Relayed = pair.LocalCandidate?.Contains("typ relay") == true || pair.RemoteCandidate?.Contains("typ relay") == true;
+            if (state == rtcState.RTC_CONNECTED)
+                PlaybackDiagnostics.Record("remote-media-link", new { session = session.LogId, link = number, state = "connected", ms = Environment.TickCount64 - started, path = link.Relayed ? "relay" : "direct" });
+            if (state is rtcState.RTC_FAILED or rtcState.RTC_CLOSED or rtcState.RTC_DISCONNECTED)
+                CloseMediaLink(session, link, state.ToString().Replace("RTC_", "", StringComparison.Ordinal).ToLowerInvariant());
+        };
+        connection.OnDataChannel += (_, channel) =>
+        {
+            if (channel.Label != PhoneRemoteProtocol.MediaLabel || link.Channel is not null || link.Closed) { try { channel.Dispose(); } catch { } return; }
+            link.Channel = channel;
+            link.Media = new PhoneMediaServer(session, channel, Resolve);
+            // The link can close between the check above and here; its close may not have seen this server.
+            if (link.Closed) { link.Media.Dispose(); return; }
+            channel.OnClose += _ => CloseMediaLink(session, link, "channel-closed");
+        };
+        PlaybackDiagnostics.Record("remote-media-link", new { session = session.LogId, link = number, state = "opened", replacing = replaced is not null });
+        try { connection.SetRemoteDescription(new RtcDescription { Type = RtcDescriptionType.Offer, Sdp = sdp }); }
+        catch (Exception ex) when (ex.GetType().Namespace?.StartsWith("DataChannelDotnet") == true) { CloseMediaLink(session, link, "unreadable-offer"); }
+    }
+
+    // Closes a media link that is still the session's link by its number, and tells the phone, which opens it again if it
+    // still wants it. A link the session already replaced or closed is only closed.
+    private void CloseMediaLink(PhoneRemoteSession session, PhoneMediaLink link, string reason)
+    {
+        bool current;
+        lock (session.MediaLinks)
+        {
+            current = session.MediaLinks.TryGetValue(link.Number, out var found) && found == link;
+            if (current) session.MediaLinks.Remove(link.Number);
+        }
+        if (link.Closed) return;
+        link.Close();
+        PlaybackDiagnostics.Record("remote-media-link", new { session = session.LogId, link = link.Number, state = "closed", reason });
+        if (current && reason != "phone") Send(session, Wire.Serialize(new { type = "media-link", link = link.Number, closed = true }));
     }
 
     private static string? Text(JsonElement message, string name) =>
@@ -909,7 +1047,11 @@ public sealed class PhoneRemoteHost : IDisposable
             case "pong" when session.Greeted:
                 if (message.TryGetProperty("number", out var answered) && answered.TryGetInt64(out var pong)) session.Stats.Pong(pong, System.Diagnostics.Stopwatch.GetTimestamp());
                 break;
-            case { Length: > 0 and <= 40 } type when session.Greeted && session.PhoneId != "pair" && type is not ("hello" or "pair" or "command" or "clock" or "ping" or "pong"):
+            // An extra connection the phone reads video on (PHONE-REMOTE.md, "Media links").
+            case "media-link" when session.Greeted && session.PhoneId != "pair":
+                MediaLink(session, message);
+                break;
+            case { Length: > 0 and <= 40 } type when session.Greeted && session.PhoneId != "pair" && type is not ("hello" or "pair" or "command" or "clock" or "ping" or "pong" or "media-link"):
                 Request?.Invoke(session, type, message.Clone());
                 break;
         }
@@ -918,7 +1060,7 @@ public sealed class PhoneRemoteHost : IDisposable
 
     internal static string Welcome(PhoneRemoteOptions options, string pcId, object? lan)
     {
-        string[] features = [.. options.Features, "ping"];
+        string[] features = [.. options.Features, "ping", "media-links"];
         return lan is null
             ? Wire.Serialize(new { type = "welcome", protocol = PhoneRemoteProtocol.Version, app = options.AppVersion, pc = options.PcName, pcId, canStart = options.CanStart, features })
             : Wire.Serialize(new { type = "welcome", protocol = PhoneRemoteProtocol.Version, app = options.AppVersion, pc = options.PcName, pcId, canStart = options.CanStart, features, lan });
@@ -960,6 +1102,9 @@ public sealed class PhoneRemoteHost : IDisposable
     private static void Close(PhoneRemoteSession session, string reason)
     {
         PhoneRemoteDiagnostics.Closed(session, reason);
+        PhoneMediaLink[] links;
+        lock (session.MediaLinks) { session.MediaLinksClosed = true; links = [.. session.MediaLinks.Values]; session.MediaLinks.Clear(); }
+        foreach (var link in links) link.Close();
         _ = Task.Run(() =>
         {
             session.Media?.Dispose();

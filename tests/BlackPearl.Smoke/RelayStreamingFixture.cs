@@ -23,6 +23,11 @@ static class RelayStreamingFixture
             var source = new GeneratedSource(); host.ResolveMedia = id => id == source.Media.Id ? source : null;
             host.StartOffer();
             await Task.WhenAll(host.Ready, guest.Ready, host.ControlReady, guest.ControlReady).WaitAsync(TimeSpan.FromSeconds(35), timeout.Token);
+            // Through the relay the member who offered opens the extra media connections.
+            var waited = Stopwatch.StartNew();
+            while (guest.OpenMediaLanes < PeerTransport.MediaLanes && waited.Elapsed < TimeSpan.FromSeconds(30)) await Task.Delay(100, timeout.Token);
+            check(host.OpenMediaLanes == PeerTransport.MediaLanes && guest.OpenMediaLanes == PeerTransport.MediaLanes,
+                $"a relayed room opens {PeerTransport.MediaLanes} extra media connections ({host.OpenMediaLanes} and {guest.OpenMediaLanes} after {waited.ElapsedMilliseconds} ms)");
             var received = new System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource>();
             guest.ControlMessage += message => { if (received.TryGetValue(message.Number, out var done)) done.TrySetResult(); };
             var slowest = 0L;
@@ -45,7 +50,9 @@ static class RelayStreamingFixture
             });
             await Task.WhenAll(readers); await controls;
             check(host.UsesIsolatedMedia && guest.UsesIsolatedMedia, "media uses an independent connection on both peers");
-            Console.WriteLine($"Relay transfer: {source.Media.Length * 8 / timer.Elapsed.TotalSeconds / 1000000:F2} Mbps; slowest control {slowest} ms");
+            check(guest.LaneReads > source.Media.Length / MediaStreaming.ChunkBytes / 2, $"most reads went over the extra connections ({guest.LaneReads})");
+            Console.WriteLine($"Relay transfer: {source.Media.Length * 8 / timer.Elapsed.TotalSeconds / 1000000:F2} Mbps over {1 + guest.OpenMediaLanes} connections; slowest control {slowest} ms");
+            Console.WriteLine($"Relay transfer on one connection, as with an older version: {await OneConnection(identity.IceServers, source, timeout.Token):F2} Mbps");
             check(slowest < 3000, "playback controls remain responsive during continuous relay transfer");
             await StreamingAudioFixture.Run(Path.Combine("artifacts/relay-audio", Guid.NewGuid().ToString("N")), check, iceServers: identity.IceServers, relayOnly: true);
             timeout.Cancel(); try { await pump; } catch (OperationCanceledException) { }
@@ -54,6 +61,28 @@ static class RelayStreamingFixture
         {
             socket.Abort();
         }
+    }
+    // The same transfer with a member that never announces lanes, for comparison on today's network.
+    private static async Task<double> OneConnection(string[] iceServers, GeneratedSource source, CancellationToken ct)
+    {
+        using var host = new PeerTransport(iceServers, true);
+        using var guest = new PeerTransport(iceServers, true) { AnnounceLanes = false };
+        var signals = Channel.CreateUnbounded<(PeerTransport Peer, string Type, string Data)>();
+        host.Signal += (type, data) => signals.Writer.TryWrite((guest, type, data));
+        guest.Signal += (type, data) => signals.Writer.TryWrite((host, type, data));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pump = Task.Run(async () => { try { await foreach (var s in signals.Reader.ReadAllAsync(stop.Token)) s.Peer.ReceiveSignal(s.Type, s.Data); } catch (OperationCanceledException) { } });
+        host.ResolveMedia = id => id == source.Media.Id ? source : null;
+        host.StartOffer();
+        await Task.WhenAll(host.Ready, guest.Ready).WaitAsync(TimeSpan.FromSeconds(35), ct);
+        var timer = Stopwatch.StartNew();
+        await Task.WhenAll(Enumerable.Range(0, MediaStreaming.Window).Select(async reader => {
+            for (var offset = (long)reader * MediaStreaming.ChunkBytes; offset < source.Media.Length; offset += MediaStreaming.Window * MediaStreaming.ChunkBytes)
+                await guest.ReadAsync(source.Media.Id, offset, (int)Math.Min(MediaStreaming.ChunkBytes, source.Media.Length - offset), ct);
+        }));
+        var mbps = source.Media.Length * 8 / timer.Elapsed.TotalSeconds / 1000000;
+        stop.Cancel(); await pump;
+        return mbps;
     }
     private sealed class GeneratedSource : IMediaSource
     {
