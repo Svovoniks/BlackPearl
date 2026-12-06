@@ -1795,8 +1795,12 @@ public partial class MainWindow : Window
         }
         RefreshBufferedBar();
         var wantsPlayback = WantsMediaPlayback;
-        PlayButton.Content = wantsPlayback ? "\uF8AE" : "\uF5B0";
-        PlayButton.ToolTip = wantsPlayback ? "Pause (Space)" : "Play (Space)";
+        // A wait the room will end on its own turns the button a spinner instead; see RefreshPlayButtonWait.
+        if (!ShowsPlayWait)
+        {
+            PlayButton.Content = wantsPlayback ? "\uF8AE" : "\uF5B0";
+            PlayButton.ToolTip = wantsPlayback ? "Pause (Space)" : "Play (Space)";
+        }
         RefreshPlayButtonWait();
         var mono = Environment.TickCount64;
         // Stream events drive track refreshes; this slow poll only catches anything they miss.
@@ -1885,7 +1889,7 @@ public partial class MainWindow : Window
         var snapshot = room?.Snapshot;
         var explained = RoomPlaybackStatus.Explain(snapshot, room?.IsPeerRecovering == true);
         var explanation = explained?.Text;
-        RefreshPlaybackNotice(snapshot, PlayerEmpty.Visibility == Visibility.Visible ? null : explained);
+        RefreshPlaybackNotice(snapshot, explained, empty: PlayerEmpty.Visibility == Visibility.Visible);
         if (explanation is not null) RoomSubtitle.Text = explanation;
         else if (snapshot?.Media is { } movie)
             RoomSubtitle.Text = movie.Title + " · " + StreamCaption(room!);

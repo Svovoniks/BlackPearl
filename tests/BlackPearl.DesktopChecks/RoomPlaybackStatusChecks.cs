@@ -33,6 +33,8 @@ static class RoomPlaybackStatusChecks
         void Apply(RoomSnapshot value)
         {
             typeof(RoomClient).GetProperty("Snapshot")!.SetValue(client, value);
+            // The playback the app follows, which decides whether the room wants to play.
+            typeof(MainWindow).GetField("target", flags)!.SetValue(window, value.Playback);
             update.Invoke(window, null);
         }
         void Check(bool value, string name)
@@ -86,6 +88,13 @@ static class RoomPlaybackStatusChecks
             Check(Pill("playback") == "Waiting for Sam to buffer Resumes on its own" && play.Content is FrameworkElement,
                 "a buffering wait shows who the room waits for, and the play button spins");
             if (screenshots) Save(window, "buffering");
+            // Loading is a wait while the room is paused: a click on the button plays, so it says so.
+            Apply(snapshot with { People = people.Select(p => p with { Ready = p.IsHost }).ToArray(), Playback = state with { Stop = new("loading") } });
+            Check(Pill("playback") == "Loading video…" && play.Content is "" && play.ToolTip as string == "Play (Space)",
+                "a wait while the room is paused keeps the Play glyph and says Play");
+            Apply(buffering);
+            Check(play.Content is FrameworkElement && play.ToolTip as string == "Waiting for Sam to buffer · Pause (Space)", "a wait while the room wants to play spins and still says Pause");
+            CheckSpinnerRunsOnlyOnScreen(window, Check);
 
             typeof(MainWindow).GetField("fullscreen", flags)!.SetValue(window, true);
             controls.Visibility = Visibility.Collapsed;
@@ -138,6 +147,8 @@ static class RoomPlaybackStatusChecks
             empty.Visibility = Visibility.Visible;
             Apply(snapshot);
             Check(Pill("playback") is null, "an empty player shows no stale pause pill");
+            Apply(snapshot with { Playback = state with { Revision = 6, Playing = true, RequestedPlaying = true, Stop = null, StartedBy = new("guest", "Sam") } });
+            Check(Pill("resumed") is null, "an empty player shows nobody resuming");
             empty.Visibility = Visibility.Collapsed;
             Apply(snapshot);
             roomField.SetValue(window, null);
@@ -151,6 +162,30 @@ static class RoomPlaybackStatusChecks
             client.DisposeAsync().AsTask().GetAwaiter().GetResult();
             window.Close();
         }
+    }
+
+    // A forever animation keeps the app drawing frames while it runs, so a spinner turns only while it is on screen:
+    // not before it is shown, not once hidden, and not once it leaves the window.
+    private static void CheckSpinnerRunsOnlyOnScreen(MainWindow owner, Action<bool, string> check)
+    {
+        var make = typeof(MainWindow).GetMethod("RoomNoticeSpinner", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var spinner = (Grid)make.Invoke(owner, [Brushes.White, 16.0, 12.0])!;
+        var turn = (RotateTransform)spinner.Children.OfType<System.Windows.Shapes.Path>().Single().RenderTransform;
+        var animates = SystemParameters.ClientAreaAnimation;
+        void Settle() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        check(!turn.HasAnimatedProperties, "a spinner that is not on screen does not turn");
+        var host = new Window { Left = -20000, Top = 0, Width = 80, Height = 80, ShowActivated = false, ShowInTaskbar = false, WindowStyle = WindowStyle.None, Content = spinner };
+        try
+        {
+            host.Show(); Settle();
+            check(turn.HasAnimatedProperties == animates, animates ? "a spinner on screen turns" : "a spinner stands still when Windows' animations are off");
+            spinner.Visibility = Visibility.Collapsed; Settle();
+            check(!turn.HasAnimatedProperties, "a hidden spinner stops turning");
+            spinner.Visibility = Visibility.Visible; Settle();
+            host.Content = null; Settle();
+            check(!turn.HasAnimatedProperties, "a spinner taken out of the window stops turning");
+        }
+        finally { host.Close(); }
     }
 
     // Sets the scaling on the top of the element's tree, and measures and draws everything in it afresh.

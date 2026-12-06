@@ -161,7 +161,9 @@ public partial class MainWindow
         return null;
     }
 
-    // A quarter of a ring turning once a second; it stands still when Windows' animations are off.
+    // A quarter of a ring turning once a second, only while it is on screen: a forever animation keeps the app drawing
+    // frames for as long as it runs, also once the spinner is hidden or gone (see the ProgressBar style in App.xaml).
+    // It stands still when Windows' animations are off.
     private FrameworkElement RoomNoticeSpinner(Brush? brush, double size, double ring)
     {
         var radius = (ring - 2) / 2;
@@ -175,20 +177,21 @@ public partial class MainWindow
         else { arc.Stroke = brush; track.Stroke = brush; }
         var turn = new RotateTransform(0, ring / 2, ring / 2);
         arc.RenderTransform = turn;
-        if (SystemParameters.ClientAreaAnimation)
-            turn.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1)) { RepeatBehavior = RepeatBehavior.Forever });
         var spinner = new Grid { Width = size, Height = size, IsHitTestVisible = false };
+        spinner.IsVisibleChanged += (_, _) => turn.BeginAnimation(RotateTransform.AngleProperty, spinner.IsVisible && SystemParameters.ClientAreaAnimation
+            ? new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1)) { RepeatBehavior = RepeatBehavior.Forever } : null);
         spinner.Children.Add(track); spinner.Children.Add(arc);
         foreach (var part in spinner.Children.OfType<FrameworkElement>()) { part.HorizontalAlignment = HorizontalAlignment.Center; part.VerticalAlignment = VerticalAlignment.Center; }
         return spinner;
     }
 
-    // While the room waits, such as for someone to buffer, the play button turns a spinner in place of its glyph;
-    // it still pauses. The tick sets the glyph first, and this replaces it.
+    // While the room wants to play but waits, such as for someone to buffer, the play button turns a spinner in place of
+    // its Pause glyph, and still pauses. A wait while the room is paused, such as loading a video, keeps Play.
     private FrameworkElement? playWaitSpinner;
+    private bool ShowsPlayWait => shownPlaybackNotice is { Waiting: true } && WantsMediaPlayback;
     private void RefreshPlayButtonWait()
     {
-        if (shownPlaybackNotice is not { Waiting: true } wait)
+        if (!ShowsPlayWait || shownPlaybackNotice is not { } wait)
         {
             if (playWaitSpinner is not null && PlayButton.Content == playWaitSpinner)
             {
@@ -232,12 +235,14 @@ public partial class MainWindow
     // someone else paused shows who did.
     private RoomPlaybackExplanation? shownPlaybackNotice;
     private PlaybackState? noticedPlayback;
-    private void RefreshPlaybackNotice(RoomSnapshot? snapshot, RoomPlaybackExplanation? explanation)
+    // Empty: the player shows nothing to watch, so nothing about playback shows either.
+    private void RefreshPlaybackNotice(RoomSnapshot? snapshot, RoomPlaybackExplanation? explanation, bool empty = false)
     {
         var me = room?.Identity?.Peer;
+        if (empty) explanation = null;
         if (snapshot?.Playback is { } playback)
         {
-            if (RoomPlaybackStatus.Resumer(noticedPlayback, playback) is { } who && who.Peer != me)
+            if (!empty && RoomPlaybackStatus.Resumer(noticedPlayback, playback) is { } who && who.Peer != me)
                 ShowRoomNotice("resumed", who.Name + (noticedPlayback?.Stop?.Reason == "loading" ? " started the video" : " resumed"), null, 3, new(Person: who.Name));
             noticedPlayback = playback;
         }
@@ -245,7 +250,7 @@ public partial class MainWindow
         if (explanation == shownPlaybackNotice) return;
         shownPlaybackNotice = explanation;
         RefreshPlayButtonWait();
-        if (explanation is null) { DismissRoomNotice("playback"); return; }
+        if (explanation is null) { DismissRoomNotice("playback"); if (empty) DismissRoomNotice("resumed"); return; }
         // Someone pressing play ends the pause, so the two never show together.
         if (!explanation.Waiting) DismissRoomNotice("resumed");
         if (explanation.Waiting)

@@ -300,7 +300,7 @@ public partial class MainWindow
         // A pill changes in place, as when the microphone goes from muted to on; a toast gives way to the next.
         var previous = voiceToast;
         var off = text == "Microphone muted";
-        voiceToast = RoomMessage("voice", text, seconds, new(Glyph: off ? "" : "", GlyphBrush: off ? VoiceOff : null));
+        voiceToast = RoomMessage("voice", text, seconds, new(Glyph: off ? "" : "", GlyphBrush: off ? VoiceOff : null), flash: true);
         previous?.Invoke();
     }
     private void ToggleLocalVoiceMute(object sender, RoutedEventArgs e)
