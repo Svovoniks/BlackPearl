@@ -301,7 +301,12 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException or ArgumentException) { return null; }
     }
     private static string KindName(MetadataMatch match) => match.Kind == "Anime" ? "Anime" : match.Type == "tv" ? "Show" : "Movie";
-    private object? InLibrary(MetadataMatch match) => AddTitleDialog.Existing(match, Items()) is { } existing ? phoneLibrary.TitleEntry(existing) : null;
+    // The library's entries for titles it has already, one per match (null for the others), worked out together.
+    private async Task<PhoneLibrary.Entry?[]> InLibrary(IReadOnlyList<MetadataMatch> found)
+    {
+        var all = Items();
+        return await phoneLibrary.TitleEntries(found.Select(match => AddTitleDialog.Existing(match, all)).ToArray());
+    }
 
     // Looks a title up as the PC's Add title does: films from every provider, shows from those with episode lists.
     private async Task TitleSearch(PhoneRemoteHost remote, PhoneRemoteSession session, long number, JsonElement message, Action<string, string> fail)
@@ -313,13 +318,16 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         try { found = await Search(query, source.Token); }
         finally { Done(session, "title", source); }
         if (current() != remote) return;
-        var results = found.Matches.Where(x => x.Type == "movie" || x.Provider is "tmdb" or "tvmaze").Take(30).Select(match =>
+        var shown = found.Matches.Where(x => x.Type == "movie" || x.Provider is "tmdb" or "tvmaze").Take(30).ToArray();
+        var existing = await InLibrary(shown);
+        if (current() != remote) return;
+        var results = shown.Select((match, index) =>
         {
             var key = Remember(match);
             return new
             {
                 key, title = Limit(match.Title, 180), year = match.Year, kind = KindName(match), type = match.Type, provider = match.Provider, overview = Limit(match.Overview, 300),
-                upcoming = match.Type == "movie" && Upcoming(match.ReleaseDate), poster = PosterToken(key, match), existing = InLibrary(match),
+                upcoming = match.Type == "movie" && Upcoming(match.ReleaseDate), poster = PosterToken(key, match), existing = existing[index],
             };
         }).ToArray();
         for (var count = results.Length; ; count--)
@@ -350,6 +358,8 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         finally { Done(session, "title", source); }
         if (found is not ({ } match, { } seasons)) { fail("gone", "Search for the title again."); return; }
         if (current() != remote) return;
+        var existing = (await InLibrary([match]))[0];
+        if (current() != remote) return;
         var movie = match.Type == "movie";
         remote.SendMessage(session, new
         {
@@ -357,7 +367,7 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
             provider = match.Provider, overview = Limit(match.Overview, 1200), runtimeMinutes = match.RuntimeMinutes, releaseDate = match.ReleaseDate,
             upcoming = movie && Upcoming(match.ReleaseDate), movie, poster = PosterToken(key!, matches.GetValueOrDefault(key!) ?? match),
             seasons = seasons.Select(WantedTitles.Summary).OrderBy(x => x.Number == 0 ? int.MaxValue : x.Number).Take(200).Select(x => new { x.Number, x.Episodes, x.Aired }).ToArray(),
-            existing = InLibrary(match),
+            existing,
         });
     }
 
@@ -368,7 +378,9 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         var movie = match.Type == "movie";
         if (AddTitleDialog.Existing(match, Items()) is { } existing)
         {
-            remote.SendMessage(session, new { type = "title-added", request = number, entry = phoneLibrary.TitleEntry(existing), already = true });
+            var entry = await phoneLibrary.TitleEntry(existing);
+            if (current() != remote) return;
+            remote.SendMessage(session, new { type = "title-added", request = number, entry, already = true });
             return;
         }
         var kind = Text(message, "kind") is { } chosen && chosen is "Movie" or "Show" or "Anime" ? chosen : KindName(match);
@@ -385,6 +397,8 @@ internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrar
         var item = await Add(new AddTitleChoice(null, match, seasons, kind, tracked, addNew, watchedThrough, movie && Flag(message, "seen"), poster));
         if (current() != remote) return;
         if (item is null) { fail("failed", "The PC couldn't add it. Try again on the PC."); return; }
-        remote.SendMessage(session, new { type = "title-added", request = number, entry = phoneLibrary.TitleEntry(item), already = false });
+        var added = await phoneLibrary.TitleEntry(item);
+        if (current() != remote) return;
+        remote.SendMessage(session, new { type = "title-added", request = number, entry = added, already = false });
     }
 }

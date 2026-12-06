@@ -255,17 +255,30 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
 
     // A show's or film's card as Browse lists it, for a title the phone opens without browsing to it: one it just added,
     // or one that Add titles found already here. Its missing and upcoming episodes count, as they do in the phone's lists.
-    internal Entry TitleEntry(MediaItem item)
+    // Called on the dispatcher thread with the items, as many as a request needs at once; the cards and their watched marks
+    // are worked out on another, as Browse does, reading the playback settings once.
+    internal async Task<Entry?[]> TitleEntries(IReadOnlyList<MediaItem?> items)
     {
-        var members = item.Series is null ? [item] : Items().Where(x => !x.IsExtra && (x.Available || x.IsVirtual) && LibraryIdentity.SameShow(x, item)).ToArray();
-        var card = LibraryCatalog.Browse(members).FirstOrDefault(x => x.Media.Id == item.Id || item.Series is not null) ?? LibraryCatalog.Browse([item])[0];
-        var entry = SharedLibrary.Entry(card, ArtworkToken);
-        var playable = entry.Level == "movie" && !entry.Placeholder && card.Media.Available;
-        // Watched as the lists mark it: a show once every episode the library has is.
-        var watched = CardsWatched(Items().ToArray(), [entry], library.PlaybackSettings())[0];
-        return new Entry(entry.Id, entry.Title, entry.Caption, entry.Level, entry.Season, entry.Episode, entry.Overview, entry.Kind, entry.RuntimeMinutes,
-            entry.Year, entry.Episodes, null, 0, watched, entry.Thumbnail, playable, Placeholder: entry.Placeholder, AirDate: entry.AirDate);
+        var all = Items().ToArray();
+        return await Task.Run(() =>
+        {
+            var cards = items.Select(item =>
+            {
+                if (item is null) return null;
+                var members = item.Series is null ? [item] : all.Where(x => !x.IsExtra && (x.Available || x.IsVirtual) && LibraryIdentity.SameShow(x, item)).ToArray();
+                return LibraryCatalog.Browse(members).FirstOrDefault(x => x.Media.Id == item.Id || item.Series is not null) ?? LibraryCatalog.Browse([item])[0];
+            }).ToArray();
+            var entries = cards.Select(card => card is null ? null : SharedLibrary.Entry(card, ArtworkToken)).ToArray();
+            var listed = entries.OfType<SharedLibraryEntry>().ToArray();
+            // Watched as the lists mark it: a show once every episode the library has is.
+            var watched = listed.Length == 0 ? [] : CardsWatched(all, listed, library.PlaybackSettings());
+            var next = 0;
+            return entries.Select((entry, index) => entry is null ? null : new Entry(entry.Id, entry.Title, entry.Caption, entry.Level, entry.Season, entry.Episode,
+                entry.Overview, entry.Kind, entry.RuntimeMinutes, entry.Year, entry.Episodes, null, 0, watched[next++],
+                entry.Thumbnail, entry.Level == "movie" && !entry.Placeholder && cards[index]!.Media.Available, Placeholder: entry.Placeholder, AirDate: entry.AirDate)).ToArray();
+        });
     }
+    internal async Task<Entry> TitleEntry(MediaItem item) => (await TitleEntries([item]))[0]!;
 
     // Pictures that aren't the library's: a poster Add titles shows, fetched from its provider the first time a phone asks.
     internal Func<string, CancellationToken, Task<string?>>? OtherArtwork { get; set; }
