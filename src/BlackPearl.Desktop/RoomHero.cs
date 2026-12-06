@@ -40,13 +40,17 @@ public partial class MainWindow
         if (stored is not null && session with { UpdatedAt = 0, People = null } == stored with { UpdatedAt = 0, People = null } && (session.People ?? []).SequenceEqual(stored.People ?? [])) return;
         savedRoomSessions[SavedRoomSetting(saved, "session")] = session;
         library.Setting(SavedRoomSetting(saved, "session"), Wire.Serialize(session));
+        // Keep the room's copy current while playing for it: at once for a new title, otherwise every half minute.
+        if (identity.Host && (force || session.Title != stored?.Title || mono - lastRoomSessionPublish >= 30000)) PublishRoomSession(room, saved);
     }
 
     // Whoever holds the streaming role shares its record, so people who enter while nothing is playing still see the
     // room's last session.
+    private long lastRoomSessionPublish;
     private void PublishRoomSession(RoomClient client, SavedRoom saved)
     {
         if (client.Identity?.Host != true || LoadRoomSession(saved) is not { } session) return;
+        lastRoomSessionPublish = Environment.TickCount64;
         try { client.Send(new("last-session", Data: Wire.Serialize(session with { LibraryId = null }))); }
         catch (IOException) { }
     }
