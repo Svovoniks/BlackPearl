@@ -2087,18 +2087,22 @@ public partial class MainWindow : Window
     {
         if (player is null || !ready || room?.Identity?.Host == false) return;
         var picker = new OpenFileDialog { Filter = "Subtitles|*.srt;*.ass;*.ssa;*.sub" };
-        if (picker.ShowDialog(this) == true)
+        if (picker.ShowDialog(this) == true && LoadSubtitleFile(picker.FileName))
+            SetStatus(room is not null ? "Sharing subtitles with the room…" : "Subtitles loaded for your player.");
+    }
+    // Plays a subtitle file with the video: shared with the room for whoever streams it, or added to this player.
+    private bool LoadSubtitleFile(string path)
+    {
+        if (player is null) return false;
+        if (room is not null)
         {
-            if (room is not null)
-            {
-                try { room.ShareSubtitle(picker.FileName); subtitleTrackChosen = subtitleTrackManuallyChosen = true; SetStatus("Sharing subtitles with the room…"); }
-                catch (IOException ex) { SetStatus(ex.Message); }
-                return;
-            }
-            var before = player.SpuDescription.Select(t => t.Id).ToHashSet();
-            if (!player.AddSlave(MediaSlaveType.Subtitle, new Uri(picker.FileName).AbsoluteUri, true)) SetStatus("Subtitles could not be loaded. Check the file format and try again.");
-            else { subtitleTrackChosen = subtitleTrackManuallyChosen = true; RefreshTracks(); _ = WatchLoadedSubtitle(picker.FileName, before, loadGeneration); SetStatus("Subtitles loaded for your player."); }
+            try { room.ShareSubtitle(path); subtitleTrackChosen = subtitleTrackManuallyChosen = true; return true; }
+            catch (IOException ex) { SetStatus(ex.Message); return false; }
         }
+        var before = player.SpuDescription.Select(t => t.Id).ToHashSet();
+        if (!player.AddSlave(MediaSlaveType.Subtitle, new Uri(path).AbsoluteUri, true)) { SetStatus("Subtitles could not be loaded. Check the file format and try again."); return false; }
+        subtitleTrackChosen = subtitleTrackManuallyChosen = true; RefreshTracks(); _ = WatchLoadedSubtitle(path, before, loadGeneration);
+        return true;
     }
     private void CopyInvite(object sender, RoutedEventArgs e)
     {
@@ -2320,6 +2324,8 @@ public partial class MainWindow : Window
         QueueEarlier.IsEnabled = RemoveQueueButton.IsEnabled && QueueList.SelectedIndex > 0;
         QueueLater.IsEnabled = RemoveQueueButton.IsEnabled && QueueList.SelectedIndex < queue.Count - 1;
         LoadSubtitlesButton.IsEnabled = ready && room?.Identity?.Host != false;
+        // Online subtitles are saved beside the file being played, so only whoever plays a file of their own can search.
+        SearchSubtitlesButton.IsEnabled = LoadSubtitlesButton.IsEnabled && playingItem is not null;
         AudioPill.IsEnabled = AudioTracks.IsEnabled && AudioTracks.HasItems;
         RefreshQueueMode(canManageQueue); RefreshQueuePill(); RefreshAudioPreferenceHint();
         SubtitlePill.IsEnabled = SubtitleTracks.IsEnabled && SubtitleTracks.HasItems || LoadSubtitlesButton.IsEnabled;

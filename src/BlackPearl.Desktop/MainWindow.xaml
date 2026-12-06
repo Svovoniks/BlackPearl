@@ -605,7 +605,7 @@
         <TextBlock Text="Audio" Style="{StaticResource MutedText}" FontSize="14" FontWeight="SemiBold" Margin="0,0,14,4"/>
         <TextBlock x:Name="DetailAudio" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap" Margin="0,0,0,4" AutomationProperties.Name="Audio tracks"/>
         <TextBlock Grid.Row="1" Text="Subtitles" Style="{StaticResource MutedText}" FontSize="14" FontWeight="SemiBold" Margin="0,0,14,0"/>
-        <TextBlock x:Name="DetailSubtitles" Grid.Row="1" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap" AutomationProperties.Name="Subtitle tracks"/>
+        <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap" AutomationProperties.Name="Subtitle tracks"><Run x:Name="DetailSubtitles"/><Run Text="  "/><Hyperlink x:Name="DetailFindSubtitles" Click="FindDetailSubtitles" Foreground="{DynamicResource Accent}" TextDecorations="{x:Null}" ToolTip="Find subtitles on OpenSubtitles.com and save them beside this video" AutomationProperties.Name="Find subtitles online"><Run Text="Find online"/></Hyperlink></TextBlock>
        </Grid>
        <!-- One pill per release of this episode, such as a colour and a black-and-white version; the chosen one is highlighted. -->
        <WrapPanel x:Name="DetailVersions" Visibility="Collapsed" Margin="0,-10,0,16" AutomationProperties.Name="Versions"/>
@@ -1072,6 +1072,28 @@
        <TextBlock x:Name="TrackPreferencesError" Style="{StaticResource FieldError}"/>
       </StackPanel></local:Stone>
       <local:Stone Style="{StaticResource Card}"><StackPanel>
+       <TextBlock Text="Online subtitles" Style="{StaticResource CardTitle}" Margin="0,0,0,4"/>
+       <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,16">Search online, in the player's Subtitles menu or beside Subtitles on a video's page, finds subtitles on <Hyperlink NavigateUri="https://www.opensubtitles.com/" RequestNavigate="OpenOpenSubtitlesPage">OpenSubtitles.com</Hyperlink> in your subtitle languages. The one you pick is saved beside the video, so it plays next time too. Without an account OpenSubtitles allows a few downloads a day; a free account allows more. <Hyperlink NavigateUri="https://www.opensubtitles.com/en/users/sign_up" RequestNavigate="OpenOpenSubtitlesPage">Create an account</Hyperlink></TextBlock>
+       <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="100"/><ColumnDefinition Width="*" MaxWidth="360"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock Text="Username" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+        <TextBox x:Name="OnlineSubtitlesUser" Grid.Column="1" AutomationProperties.Name="OpenSubtitles username" TextChanged="OnlineSubtitlesFieldChanged" Margin="0,0,0,8"/>
+        <TextBlock Grid.Row="1" Text="Password" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+        <PasswordBox x:Name="OnlineSubtitlesPassword" Grid.Row="1" Grid.Column="1" AutomationProperties.Name="OpenSubtitles password" Margin="0,0,0,8"/>
+       </Grid>
+       <StackPanel Orientation="Horizontal" Margin="100,0,0,0"><Button x:Name="OnlineSubtitlesSave" Content="Save" Click="SaveOnlineSubtitles" Margin="0,0,8,0" VerticalAlignment="Center"/><Button x:Name="OnlineSubtitlesSignOut" Content="Sign out" Style="{StaticResource QuietButton}" Click="SignOutOnlineSubtitles" Visibility="Collapsed" VerticalAlignment="Center" Margin="0"/></StackPanel>
+       <TextBlock x:Name="OnlineSubtitlesStatus" Style="{StaticResource MutedText}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="100,8,0,0"/>
+       <Expander Header="Your own API key" Foreground="{DynamicResource Muted}" Margin="-6,12,0,0">
+        <StackPanel Margin="6,6,0,0">
+         <TextBlock Style="{StaticResource Hint}">Optional. Leave blank to use BlackPearl's key. Create a key at <Hyperlink NavigateUri="https://www.opensubtitles.com/en/consumers" RequestNavigate="OpenOpenSubtitlesPage">opensubtitles.com/consumers</Hyperlink>, then choose Save above.</TextBlock>
+         <PasswordBox x:Name="OnlineSubtitlesKey" AutomationProperties.Name="OpenSubtitles API key" Width="460" HorizontalAlignment="Left"/>
+         <TextBlock x:Name="OnlineSubtitlesKeyStatus" Style="{StaticResource MutedText}" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+       </Expander>
+       <TextBlock Text="The account and key are stored in Windows Credential Manager." Style="{StaticResource Hint}" Margin="0,8,0,0"/>
+      </StackPanel></local:Stone>
+      <local:Stone Style="{StaticResource Card}"><StackPanel>
        <TextBlock Text="Streaming buffer" Style="{StaticResource CardTitle}"/>
        <TextBlock Text="Playback starts as soon as a few seconds are ready. BlackPearl then keeps downloading the rest of the video ahead of where you are, also while it is paused, so an uneven connection has time to catch up. During a connection interruption, playback continues for as long as buffered video lasts. The video is kept in a temporary file that is deleted when the video ends or you leave the room. Downloading waits while the disk has less than 4 GB free." Style="{StaticResource Hint}"/>
       </StackPanel></local:Stone>
@@ -1491,6 +1513,7 @@
                <ListBox x:Name="SubtitleTracks" Style="{StaticResource PlayerMenuList}" ItemTemplate="{StaticResource PlayerTrackRow}" SelectionChanged="SubtitlesChanged" PreviewMouseLeftButtonUp="TrackMenuClicked" AutomationProperties.Name="Subtitle track"/>
                <Border Height="1" Background="{StaticResource PlayerLine}" Margin="6,4"/>
                <Button x:Name="LoadSubtitlesButton" Click="LoadSubtitles" Style="{StaticResource PlayerMenuButton}" AutomationProperties.Name="Load subtitles from file"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8E5;" FontFamily="{StaticResource IconFont}" FontSize="12" Foreground="{DynamicResource PlayerAccent}" Width="24" VerticalAlignment="Center"/><TextBlock Text="Load from file…"/></StackPanel></Button>
+               <Button x:Name="SearchSubtitlesButton" Click="SearchSubtitlesOnline" Style="{StaticResource PlayerMenuButton}" AutomationProperties.Name="Search for subtitles online" ToolTip="Find subtitles on OpenSubtitles.com in your subtitle languages"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE721;" FontFamily="{StaticResource IconFont}" FontSize="12" Foreground="{DynamicResource PlayerAccent}" Width="24" VerticalAlignment="Center"/><TextBlock Text="Search online…"/></StackPanel></Button>
               </StackPanel></ContentControl></local:MenuSizer>
              </local:PlayerMenuPopup>
              <ToggleButton x:Name="QueuePill" Style="{StaticResource PlayerMenuPill}" ToolTip="Queue" AutomationProperties.Name="Queue"><StackPanel Orientation="Horizontal"><TextBlock x:Name="QueuePillIcon" Text="&#xE8FD;" Style="{StaticResource PlayerPillIcon}"/><TextBlock x:Name="QueuePillText" Text="Queue" Style="{StaticResource PlayerPillText}"/><TextBlock x:Name="QueuePillDetail" Style="{StaticResource PlayerPillDetail}" Typography.NumeralAlignment="Tabular"/><TextBlock Text="&#xE70E;" Style="{StaticResource PlayerPillChevron}"/></StackPanel></ToggleButton>

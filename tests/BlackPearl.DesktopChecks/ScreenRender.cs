@@ -360,6 +360,27 @@ static class ScreenRender
                     { setRelay.Invoke(null, [state]); await Settle(300); await Capture($"{theme}-settings-metadata-relay-{state.ToString().ToLowerInvariant()}"); }
                     setRelay.Invoke(null, [BlackPearl.Core.TmdbRelayState.Direct]); await Settle(300);
                 }
+                // The Online subtitles card: as it opens, then with its key field open and an account signed in.
+                if (section == "Playback" && window.FindName("OnlineSubtitlesUser") is FrameworkElement account)
+                {
+                    DependencyObject? card = account;
+                    while (card is not null and not Stone) card = VisualTreeHelper.GetParent(card);
+                    if (card is FrameworkElement shown)
+                    {
+                        var playback = Descendants((DependencyObject)window.Content).OfType<ScrollViewer>().First(x => x.IsVisible && x.Tag as string == "Playback");
+                        playback.ScrollToVerticalOffset(shown.TranslatePoint(new Point(0, 0), (UIElement)playback.Content).Y - 110); await Settle(300);
+                        await Capture($"{theme}-settings-playback-subtitles");
+                        var expander = Descendants(shown).OfType<Expander>().First();
+                        expander.IsExpanded = true; ((PasswordBox)window.FindName("OnlineSubtitlesKey")).Password = "0123456789abcdef0123456789abcdef";
+                        var info = typeof(MainWindow).GetField("subtitleAccountInfo", flags)!;
+                        var user = (TextBox)account; user.Text = "pearl.diver";
+                        info.SetValue(window, new BlackPearl.Core.OpenSubtitlesAccount("pearl.diver", 20, 17, "Sub leecher"));
+                        typeof(MainWindow).GetField("subtitleAccount", flags)!.SetValue(window, Activator.CreateInstance(typeof(MainWindow).GetNestedType("SubtitleAccount", flags)!, "pearl.diver", "secret", "0123456789abcdef0123456789abcdef"));
+                        Call("ShowOnlineSubtitlesStatus", [null]);
+                        await Capture($"{theme}-settings-playback-subtitles-signed-in");
+                        Call("LoadOnlineSubtitleSettings"); info.SetValue(window, null); expander.IsExpanded = false; playback.ScrollToHome();
+                    }
+                }
                 // The phone remote's pairing window, a separate window, when the library has the phone remote on.
                 if (section == "Profile" && typeof(MainWindow).GetField("phoneRemote", flags)!.GetValue(window) is not null)
                 {

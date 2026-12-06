@@ -6,10 +6,10 @@ using System.Text;
 
 namespace BlackPearl.Desktop;
 
-/// <summary>Stores the TMDB token in the current Windows user's credential vault.</summary>
+/// <summary>Stores the TMDB token, and other services' secrets, in the current Windows user's credential vault.</summary>
 public static class MetadataCredential
 {
-    private static string Target(string directory, string app = "BlackPearl") => app + "/TMDB/" + Convert.ToHexString(
+    private static string Target(string directory, string app = "BlackPearl", string service = "TMDB") => app + "/" + service + "/" + Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(directory).TrimEnd('\\', '/').ToUpperInvariant())));
     // A key saved while the app was called Watchroom moves to the BlackPearl name the first time it is read.
     private static string FormerTarget(string directory) => Target(directory, "Watchroom");
@@ -49,6 +49,22 @@ public static class MetadataCredential
         if (token.Length == 0) { Delete(target); Delete(FormerTarget(directory)); return; }
         if (Encoding.Unicode.GetByteCount(token) > 2560)
             throw new ArgumentException("The TMDB token is too long.");
+        Write(target, token);
+        Delete(FormerTarget(directory));
+    }
+
+    // Another service's secret for this library folder, such as the OpenSubtitles sign-in: "" when none is saved.
+    public static string LoadSecret(string directory, string service) => Read(Target(directory, service: service)) ?? "";
+    public static void SaveSecret(string directory, string service, string value)
+    {
+        var target = Target(directory, service: service);
+        if (value.Length == 0) { Delete(target); return; }
+        if (Encoding.Unicode.GetByteCount(value) > 2560) throw new ArgumentException("The saved value is too long.");
+        Write(target, value);
+    }
+
+    private static void Write(string target, string token)
+    {
         var pointer = Marshal.StringToCoTaskMemUni(token);
         try
         {
@@ -57,7 +73,6 @@ public static class MetadataCredential
             if (!CredWrite(ref credential, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         finally { Marshal.ZeroFreeCoTaskMemUnicode(pointer); }
-        Delete(FormerTarget(directory));
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
