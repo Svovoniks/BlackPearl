@@ -57,6 +57,63 @@ static class PeerMediaFixture
         }
         await SendWhileDisposed(check);
         await FileBesideConversion(check);
+        await MediaLanes(check, announced: true);
+        await MediaLanes(check, announced: false);
+    }
+    // Where the media route leaves the local network, reads are spread over a few more connections, as one connection's
+    // speed falls with the round trip and lost packets. A lane that closes takes no read with it, and is replaced. A
+    // member on an older version never announces lanes and keeps the one media connection.
+    private static async Task MediaLanes(Action<bool, string> check, bool announced)
+    {
+        using var host = new PeerTransport([]) { LanesOnLocalRoutes = true };
+        using var guest = new PeerTransport([]) { AnnounceLanes = announced };
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var signals = Channel.CreateUnbounded<Action>();
+        host.Signal += (type, data) => signals.Writer.TryWrite(() => guest.ReceiveSignal(type, data));
+        guest.Signal += (type, data) => signals.Writer.TryWrite(() => host.ReceiveSignal(type, data));
+        var pump = Task.Run(async () => { try { await foreach (var action in signals.Reader.ReadAllAsync(cancellation.Token)) action(); } catch (OperationCanceledException) { } });
+        var file = new BytesSource(); var guestFile = new BytesSource();
+        host.ResolveMedia = id => id == file.Media.Id ? file : null;
+        guest.ResolveMedia = id => id == guestFile.Media.Id ? guestFile : null;
+        host.StartOffer();
+        await Task.WhenAll(host.Ready, guest.Ready).WaitAsync(cancellation.Token);
+        async Task<bool> ReadAll(PeerTransport reader, int rounds)
+        {
+            var ok = true;
+            for (var round = 0; round < rounds; round++)
+            {
+                var reads = Enumerable.Range(0, 16).Select(i => (Offset: (long)(i * 4001 % 32768), Task: reader.ReadAsync(file.Media.Id, i * 4001 % 32768, 32768, cancellation.Token))).ToArray();
+                foreach (var (offset, task) in reads) ok &= (await task).SequenceEqual(file.Bytes(offset, 32768));
+            }
+            return ok;
+        }
+        if (!announced)
+        {
+            await Task.Delay(2000);
+            check(await ReadAll(guest, 4) && host.OpenMediaLanes == 0 && guest.OpenMediaLanes == 0 && guest.LaneReads == 0,
+                "a member that does not announce lanes keeps reading on the one media connection");
+            cancellation.Cancel(); await pump; return;
+        }
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while ((host.OpenMediaLanes < PeerTransport.MediaLanes || guest.OpenMediaLanes < PeerTransport.MediaLanes) && waited.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(100);
+        check(host.OpenMediaLanes == PeerTransport.MediaLanes && guest.OpenMediaLanes == PeerTransport.MediaLanes,
+            $"both members open {PeerTransport.MediaLanes} extra media connections ({host.OpenMediaLanes} and {guest.OpenMediaLanes})");
+        check(await ReadAll(guest, 6) && guest.LaneReads >= 48, $"a viewer's reads are spread over the extra connections ({guest.LaneReads} of 96 on them)");
+        // Reads go both ways: whoever answered reads from the other on the same lanes.
+        guestFile.GetType();
+        var back = await host.ReadAsync(guestFile.Media.Id, 0, 32768, cancellation.Token);
+        check(back.SequenceEqual(guestFile.Bytes(0, 32768)), "the member who offered reads from the other over the same connections");
+        // One lane closes under reads on their way: they go out again on another connection.
+        var reading = ReadAll(guest, 20);
+        await Task.Delay(50);
+        var dropped = guest.Lanes.First();
+        dropped.Peer.Dispose();
+        check(await reading && guest.LaneRetries > 0, $"reads on a lane that closes are answered over another connection ({guest.LaneRetries} sent again)");
+        waited.Restart();
+        while ((host.OpenMediaLanes < PeerTransport.MediaLanes || host.Lanes.Any(lane => lane.Number == dropped.Number)) && waited.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(100);
+        check(host.OpenMediaLanes == PeerTransport.MediaLanes && host.Lanes.All(lane => lane.Number != dropped.Number),
+            $"a lane that closed is replaced by a new one ({host.OpenMediaLanes} open)");
+        cancellation.Cancel(); await pump;
     }
     // A viewer changing to a lower quality fetches the converted stream's pieces while the file plays on. A piece that is
     // still converting is answered only after the converter's few seconds, then asked for again. The host answered its
