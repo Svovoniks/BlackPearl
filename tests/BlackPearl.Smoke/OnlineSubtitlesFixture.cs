@@ -203,6 +203,16 @@ static class OnlineSubtitlesFixture
         using (var client = new OpenSubtitlesClient("abcDEF123", http: new HttpClient(api)))
             check((await Catch(() => client.SearchAsync(search, CancellationToken.None)))?.Message == "OpenSubtitles didn't accept BlackPearl's key: You cannot consume this service.",
                 "a refused key is reported with OpenSubtitles' reason");
+        // Only OpenSubtitles' own hosts may receive the sign-in's token and key.
+        api.Requests.Clear();
+        api.Respond = (request, _) => request.RequestUri!.AbsolutePath == "/api/v1/login"
+            ? Json(new JsonObject { ["token"] = "TOKEN", ["base_url"] = "evilopensubtitles.com" })
+            : Json(new JsonObject { ["data"] = new JsonObject() });
+        using (var client = new OpenSubtitlesClient("abcDEF123", "someone", "secret", new HttpClient(api)))
+        {
+            await client.SignInAsync(CancellationToken.None);
+            check(api.Requests.Skip(1).All(x => x.Url.StartsWith("https://api.opensubtitles.com/")), "a sign-in naming a host outside opensubtitles.com is not followed there");
+        }
         api.Respond = (_, _) => Json(new JsonObject { ["message"] = "Invalid username/password" }, HttpStatusCode.Unauthorized);
         using (var client = new OpenSubtitlesClient("abcDEF123", "someone", "wrong", new HttpClient(api)))
             check((await Catch(() => client.SignInAsync(CancellationToken.None))) is { SignIn: true, Message: "OpenSubtitles didn't accept that username and password." }, "a wrong password is reported as such");
@@ -224,7 +234,8 @@ static class OnlineSubtitlesFixture
                 "an answer that isn't OpenSubtitles' JSON, such as a proxy's page, is reported instead of thrown");
         if (!OpenSubtitlesCredentials.HasBundledKey)
             using (var client = new OpenSubtitlesClient("not a key!", http: new HttpClient(api)))
-                check(!client.HasKey && (await Catch(() => client.DownloadAsync(subtitle, CancellationToken.None)))?.Message.Contains("no OpenSubtitles key") == true,
+                check(!client.HasKey && (await Catch(() => client.DownloadAsync(subtitle, CancellationToken.None)))?.Message.Contains("no OpenSubtitles key") == true &&
+                    (await Catch(() => client.SearchAsync(search, CancellationToken.None)))?.Message.Contains("no OpenSubtitles key") == true,
                     "without a usable key, BlackPearl says where to add one instead of sending anything");
         check(OpenSubtitlesCredentials.Normalize(" \uFEFFabcDEF123\n") == "abcDEF123" && OpenSubtitlesCredentials.Normalize("Bearer x y") is null, "a pasted key is trimmed, and a malformed one ignored");
     }

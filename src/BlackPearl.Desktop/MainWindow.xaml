@@ -605,7 +605,7 @@
         <TextBlock Text="Audio" Style="{StaticResource MutedText}" FontSize="14" FontWeight="SemiBold" Margin="0,0,14,4"/>
         <TextBlock x:Name="DetailAudio" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap" Margin="0,0,0,4" AutomationProperties.Name="Audio tracks"/>
         <TextBlock Grid.Row="1" Text="Subtitles" Style="{StaticResource MutedText}" FontSize="14" FontWeight="SemiBold" Margin="0,0,14,0"/>
-        <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap"><Run x:Name="DetailSubtitles" AutomationProperties.Name="Subtitle tracks"/><Run Text="  "/><Hyperlink x:Name="DetailFindSubtitles" Click="FindDetailSubtitles" Foreground="{DynamicResource Accent}" TextDecorations="{x:Null}" ToolTip="Find subtitles on OpenSubtitles.com and save them beside this video" AutomationProperties.Name="Find subtitles online"><Run Text="Find online"/></Hyperlink></TextBlock>
+        <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource MutedText}" FontSize="14" TextWrapping="Wrap" AutomationProperties.Name="Subtitle tracks"><Run x:Name="DetailSubtitles"/><Run Text="  "/><Hyperlink x:Name="DetailFindSubtitles" Click="FindDetailSubtitles" Foreground="{DynamicResource Accent}" TextDecorations="{x:Null}" ToolTip="Find subtitles on OpenSubtitles.com and save them beside this video" AutomationProperties.Name="Find subtitles online"><Run Text="Find online"/></Hyperlink></TextBlock>
        </Grid>
        <!-- One pill per release of this episode, such as a colour and a black-and-white version; the chosen one is highlighted. -->
        <WrapPanel x:Name="DetailVersions" Visibility="Collapsed" Margin="0,-10,0,16" AutomationProperties.Name="Versions"/>

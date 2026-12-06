@@ -151,8 +151,9 @@ public static class OnlineSubtitles
                 if (same is not null) return (same, beside);
                 var path = SavePath(videoPath, subtitle, extension, directory);
                 var temporary = path + ".part";
-                File.WriteAllBytes(temporary, download.Content);
-                File.Move(temporary, path);
+                try { File.WriteAllBytes(temporary, download.Content); File.Move(temporary, path); }
+                // A file that couldn't be finished leaves nothing beside the video.
+                catch { try { File.Delete(temporary); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } throw; }
                 return (path, beside);
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && beside) { }
@@ -200,6 +201,7 @@ public sealed class OpenSubtitlesClient : IDisposable
     /// <summary>Finds subtitles for the video, in the given languages, best first.</summary>
     public async Task<IReadOnlyList<OnlineSubtitle>> SearchAsync(SubtitleSearch search, CancellationToken ct)
     {
+        RequireKey();
         var languages = search.Languages.Where(language => language != "off").Distinct().ToArray();
         var common = new Dictionary<string, string>();
         if (languages.Length > 0) common["languages"] = string.Join(',', languages.SelectMany(ProviderLanguages).Order(StringComparer.Ordinal));
@@ -305,7 +307,8 @@ public sealed class OpenSubtitlesClient : IDisposable
         var body = await Body(response, ct);
         token = body["token"].Text() ?? throw new OnlineSubtitlesException("OpenSubtitles didn't sign you in. Try again later.", signIn: true);
         // Each account is served from its own address, such as VIP members' faster one.
-        if (body["base_url"].Text() is { Length: > 0 } host && Uri.CheckHostName(host) == UriHostNameType.Dns && host.EndsWith("opensubtitles.com", StringComparison.OrdinalIgnoreCase))
+        if (body["base_url"].Text() is { Length: > 0 } host && Uri.CheckHostName(host) == UriHostNameType.Dns &&
+            (host.Equals("opensubtitles.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".opensubtitles.com", StringComparison.OrdinalIgnoreCase)))
             address = new Uri($"https://{host}/api/v1/");
         var account = body["user"] as JsonObject;
         int? remaining = null;
