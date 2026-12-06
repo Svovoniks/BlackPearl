@@ -470,6 +470,12 @@ public sealed class PeerTransport : IDisposable
             {
                 while (reading.Count < 4 && requests.Reader.TryRead(out var queued))
                 {
+                    // A read from a lane that has closed since is sent again on another connection; nobody waits for this one.
+                    if (!queued.Reply.IsOpen)
+                    {
+                        if (serving.TryRemove(queued.Request.Id, out var dropped)) dropped.Dispose();
+                        continue;
+                    }
                     var active = serving.GetValueOrDefault(queued.Request.Id);
                     reading.Add((queued.Request, queued.Reply, active, Read(queued.Request, active)));
                 }
@@ -673,7 +679,7 @@ public sealed class PeerTransport : IDisposable
         data.OnOpen += _ => Opened();
         if (data.IsOpen) Opened();
     }
-    private void CloseLane(MediaLane lane, string reason)
+    internal void CloseLane(MediaLane lane, string reason)
     {
         if (Interlocked.Exchange(ref lane.Gone, 1) != 0) return;
         var wasOpen = lane.Open;

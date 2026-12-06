@@ -942,6 +942,8 @@ public sealed class PhoneRemoteHost : IDisposable
             if (channel.Label != PhoneRemoteProtocol.MediaLabel || link.Channel is not null || link.Closed) { try { channel.Dispose(); } catch { } return; }
             link.Channel = channel;
             link.Media = new PhoneMediaServer(session, channel, Resolve);
+            // The link can close between the check above and here; its close may not have seen this server.
+            if (link.Closed) { link.Media.Dispose(); return; }
             channel.OnClose += _ => CloseMediaLink(session, link, "channel-closed");
         };
         PlaybackDiagnostics.Record("remote-media-link", new { session = session.LogId, link = number, state = "opened", replacing = replaced is not null });
@@ -1042,11 +1044,12 @@ public sealed class PhoneRemoteHost : IDisposable
                 Send(session, Wire.Serialize(new { type = "pong", number = message.TryGetProperty("number", out var n) && n.TryGetInt64(out var ping) ? ping : 0 }));
                 break;
             // The answer to the PC's own ping (PHONE-REMOTE.md, "Measuring the link"), timed here on the native thread too.
-            case "media-link" when session.Greeted && session.PhoneId != "pair":
-                MediaLink(session, message);
-                break;
             case "pong" when session.Greeted:
                 if (message.TryGetProperty("number", out var answered) && answered.TryGetInt64(out var pong)) session.Stats.Pong(pong, System.Diagnostics.Stopwatch.GetTimestamp());
+                break;
+            // An extra connection the phone reads video on (PHONE-REMOTE.md, "Media links").
+            case "media-link" when session.Greeted && session.PhoneId != "pair":
+                MediaLink(session, message);
                 break;
             case { Length: > 0 and <= 40 } type when session.Greeted && session.PhoneId != "pair" && type is not ("hello" or "pair" or "command" or "clock" or "ping" or "pong" or "media-link"):
                 Request?.Invoke(session, type, message.Clone());
