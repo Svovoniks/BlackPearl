@@ -288,6 +288,17 @@ static class Program
             });
             app.Run(); return;
         }
+        if (args.FirstOrDefault() == "--phone-titles")
+        {
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            app.Dispatcher.BeginInvoke(async () =>
+            {
+                try { await PhoneTitlesChecks.Run(directory); }
+                catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+                finally { app.Shutdown(); }
+            });
+            app.Run(); return;
+        }
         if (args.FirstOrDefault() == "--room-tracks")
         {
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;

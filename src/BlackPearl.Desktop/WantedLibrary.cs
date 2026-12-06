@@ -48,6 +48,13 @@ public partial class MainWindow
             else NavigateLibrary(CategoryFor(existing), LibraryIdentity.ShowKey(existing), existing.Kind);
             SetStatus(existing.DisplayTitle + " is already in your library."); return;
         }
+        var (title, text) = await AddWanted(choice);
+        OpenWanted(title);
+        SetStatus(text); InAppDialog.Toast(this, text, TimeSpan.FromSeconds(6));
+    }
+    // Adds a title the Add title dialog, or a phone's Add titles, settled on; and what to say about it.
+    private async Task<(WantedTitle Title, string Text)> AddWanted(AddTitleChoice choice)
+    {
         var match = choice.Match!;
         var title = WantedTitles.FromMatch(match, choice.Kind, choice.Tracked ?? [], choice.AddNewSeasons, choice.Poster, choice.Seasons);
         title = await Task.Run(() =>
@@ -59,12 +66,23 @@ public partial class MainWindow
         });
         watchedState.Clear();
         await RefreshLibrary();
-        OpenWanted(title);
         var progress = WantedProgress(title);
         var arrived = library.LastWantedArrivals.FirstOrDefault();
         var text = $"{title.Title} added to {CategoryName(title.Kind == "Anime" ? 3 : title.IsMovie ? 1 : 2)}" + (arrived is not null ? " · its files were already in your library" :
             title.IsMovie ? progress.Upcoming > 0 ? " · Upcoming" : " · Missing" : $" · {progress.Missing} missing" + (progress.Upcoming > 0 ? $", {progress.Upcoming} upcoming" : ""));
-        SetStatus(text); InAppDialog.Toast(this, text, TimeSpan.FromSeconds(6));
+        return (title, text);
+    }
+    // A phone added a title: the PC says so without leaving the page it shows, and the phone opens the title's entry.
+    private async Task<MediaItem?> AddTitleFromPhone(AddTitleChoice choice)
+    {
+        if (GuestLibrary) return null;
+        var (title, text) = await AddWanted(choice);
+        SetStatus(text + " from your phone"); InAppDialog.Toast(this, text + " from your phone", TimeSpan.FromSeconds(6));
+        // A film whose file was already here is done, and the file stands for it.
+        if (title.IsMovie && !wanted.ContainsKey(title.Id))
+            return items.FirstOrDefault(x => x.Series is null && !x.IsVirtual && LibraryIdentity.ProviderId(x, title.Provider) == title.ProviderId.ToString());
+        return items.Where(x => !x.IsExtra && (title.IsMovie ? x.Id == title.Id : x.Series is not null && LibraryIdentity.ShowKey(x) == title.Id))
+            .OrderBy(x => x.IsVirtual).FirstOrDefault();
     }
     private void OpenWanted(WantedTitle title)
     {

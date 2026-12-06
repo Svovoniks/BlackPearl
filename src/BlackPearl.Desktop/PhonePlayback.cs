@@ -10,7 +10,8 @@ public partial class MainWindow
 {
     // The window also has a player, whose Shuffle a phone can turn on, whose tracks it can change and whose sound it can
     // play (PhoneSound.cs); the phone host (PhoneHost.cs) has none.
-    private static readonly string[] PhoneFeatures = [.. PhoneLibrary.Features, "shuffle", "tracks", "sound"];
+    // It also has the acquisition plugins and the metadata token that Acquire and Add titles need (PhoneTitles.cs).
+    private static readonly string[] PhoneFeatures = [.. PhoneLibrary.Features, "shuffle", "tracks", "sound", .. PhoneTitles.Features];
     private PhoneLibrary? phoneLibrary;
     // The title of the video a phone took over, which the empty player names; see RefreshPlayerEmpty.
     private string? watchingOnPhone;
@@ -24,7 +25,21 @@ public partial class MainWindow
         Ready = libraryReady.Task,
     };
 
-    private void AttachPhonePlayback(PhoneRemoteHost remote) => PhoneLibrary.Attach(remote);
+    private PhoneTitles? phoneTitles;
+    private PhoneTitles PhoneTitles => phoneTitles ??= new(library, PhoneLibrary, () => phoneRemote, action => Dispatcher.BeginInvoke(action), lifetime.Token)
+    {
+        Items = () => items, Folders = () => folders, Plugins = () => GuestLibrary ? [] : acquisitionPlugins, Saved = AcquisitionPreferences,
+        Acquire = RunAcquisition, Add = AddTitleFromPhone, Ready = libraryReady.Task,
+        Search = (query, ct) => MetadataIdentification.SearchAsync(library, new MediaItem("add-title", "", query, "Mixed"), query, savedMetadataToken, ct),
+        Details = (match, ct) => WantedTitles.DetailsAsync(library, match, savedMetadataToken, ct),
+        Poster = (match, ct) => MetadataIdentification.PosterAsync(match, App.DataDirectory, savedMetadataToken, ct),
+    };
+
+    private void AttachPhonePlayback(PhoneRemoteHost remote)
+    {
+        PhoneLibrary.Attach(remote);
+        PhoneTitles.Attach(remote);
+    }
     private void ClosePhoneStreams() => phoneLibrary?.CloseStreams();
 
     // The phone continues the video playing here: this PC saves where it was and closes its player. Where the PC is now,

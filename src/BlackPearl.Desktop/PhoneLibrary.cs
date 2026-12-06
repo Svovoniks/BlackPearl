@@ -18,7 +18,8 @@ namespace BlackPearl.Desktop;
 internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> current, Action<Action> post, CancellationToken lifetime)
 {
     public const int PageSize = 40;
-    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue"];
+    // missing: a browse with "missing" lists missing and upcoming episodes and films (placeholders) as the PC does.
+    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing"];
     public static string StreamCacheDirectory => Path.Combine(Path.GetTempPath(), "BlackPearl", "stream-cache");
 
     // The library's videos, read on the dispatcher thread.
@@ -188,6 +189,7 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             Number(message, "season") is { } season ? (int)season : null, (int)(Number(message, "page") ?? 0), Flag(message, "home"), (int)(Number(message, "seed") ?? 0),
             Flag(message, "unwatched"));
         var source = Items().ToArray();
+        var placeholders = Flag(message, "missing");
         Dictionary<string, string> playback;
         LibraryBrowsePage page;
         bool[] watched;
@@ -196,7 +198,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             (playback, page, watched) = await Task.Run(() =>
             {
                 var settings = library.PlaybackSettings();
-                var page = SharedLibrary.Browse(source, browse, ArtworkToken, settings, PageSize);
+                var page = SharedLibrary.Browse(source, browse, ArtworkToken, settings, PageSize,
+                    placeholders ? library.Wanted().Select(title => title.Id).ToHashSet() : null);
                 return (settings, page, CardsWatched(source, page.Entries, settings));
             });
         }
@@ -211,12 +214,12 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         var byId = source.ToDictionary(x => x.Id);
         var entries = page.Entries.Select((entry, index) =>
         {
-            var file = entry.Level is "movie" or "episode" || entry.HomeSection == "continue";
+            var file = (entry.Level is "movie" or "episode" || entry.HomeSection == "continue") && !entry.Placeholder;
             // A show's or season's card stands on one of its episodes; it describes the show, not that episode.
             var overview = entry.Level is "series" or "season" && byId.GetValueOrDefault(entry.Id)?.Overview is { Length: > 0 } show ? show[..Math.Min(show.Length, 400)] : entry.Overview;
             return new Entry(entry.Id, entry.Title, entry.Caption, entry.Level, entry.Season, entry.Episode, overview, entry.Kind,
                 entry.RuntimeMinutes, entry.Year, entry.Episodes, entry.HomeSection, file ? Math.Max(entry.PositionMs, Position(entry.Id)) : 0,
-                watched[index], entry.Thumbnail, file);
+                watched[index], entry.Thumbnail, file, Placeholder: entry.Placeholder, AirDate: entry.AirDate);
         }).ToArray();
         // Each message is at most 64 KiB: summaries shorten first, then the page drops entries from its end.
         for (var limit = 400; ; limit /= 2)
@@ -246,11 +249,27 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             new LibraryCard("", "", null, item, entry.Level, entry.Season, Versions: members[Title(item)].Count()), Watched, Position)).ToArray();
     }
 
-    private record Entry(string Id, string Title, string Caption, string Level, int? Season, int? Episode, string Overview, string Kind,
-        int? RuntimeMinutes, int? Year, int Episodes, string? HomeSection, long PositionMs, bool Watched, string? Artwork, bool Playable, int? Index = null);
+    internal record Entry(string Id, string Title, string Caption, string Level, int? Season, int? Episode, string Overview, string Kind,
+        int? RuntimeMinutes, int? Year, int Episodes, string? HomeSection, long PositionMs, bool Watched, string? Artwork, bool Playable, int? Index = null,
+        bool Placeholder = false, string? AirDate = null);
+
+    // A show's or film's card as Browse lists it, for a title the phone opens without browsing to it: one it just added,
+    // or one that Add titles found already here. Its missing and upcoming episodes count, as they do in the phone's lists.
+    internal Entry TitleEntry(MediaItem item)
+    {
+        var members = item.Series is null ? [item] : Items().Where(x => !x.IsExtra && (x.Available || x.IsVirtual) && LibraryIdentity.SameShow(x, item)).ToArray();
+        var card = LibraryCatalog.Browse(members).FirstOrDefault(x => x.Media.Id == item.Id || item.Series is not null) ?? LibraryCatalog.Browse([item])[0];
+        var entry = SharedLibrary.Entry(card, ArtworkToken);
+        var playable = entry.Level == "movie" && !entry.Placeholder && card.Media.Available;
+        return new Entry(entry.Id, entry.Title, entry.Caption, entry.Level, entry.Season, entry.Episode, entry.Overview, entry.Kind, entry.RuntimeMinutes,
+            entry.Year, entry.Episodes, null, 0, WasWatched(entry.Id), entry.Thumbnail, playable, Placeholder: entry.Placeholder, AirDate: entry.AirDate);
+    }
+
+    // Pictures that aren't the library's: a poster Add titles shows, fetched from its provider the first time a phone asks.
+    internal Func<string, CancellationToken, Task<string?>>? OtherArtwork { get; set; }
 
     // The library page names each picture by a token rather than its path.
-    private string? ArtworkToken(string? path)
+    internal string? ArtworkToken(string? path)
     {
         if (string.IsNullOrEmpty(path)) return null;
         var token = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)))[..24].ToLowerInvariant();
@@ -288,7 +307,7 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
                 // restarted) is a picture of the library this one hasn't listed yet: it is looked for among them all.
                 if (!artwork.TryGetValue(token, out var path))
                 {
-                    if (await FindArtwork(token, ct) is not { } found) return Missing(session, "art", "unknown-picture");
+                    if (((OtherArtwork is { } other ? await other(token, ct) : null) ?? await FindArtwork(token, ct)) is not { } found) return Missing(session, "art", "unknown-picture");
                     path = found;
                 }
                 width = Math.Clamp(width, 64, 1280);

@@ -99,21 +99,27 @@ public partial class MainWindow
     private async Task Acquire(AcquisitionPlugin plugin, AcquisitionRequest request)
     {
         if (plugin.Interactive && request.Action is null) { await PickAcquisition(request, plugin); return; }
+        await RunAcquisition(plugin, request);
+    }
+    // Runs a download, shows here how it went, and says so to a phone that asked for it (PhoneTitles.cs).
+    private async Task<AcquisitionResult> RunAcquisition(AcquisitionPlugin plugin, AcquisitionRequest request)
+    {
         var key = plugin.Id + "\n" + request.Scope + "\n" + request.Name;
-        if (!acquiring.Add(key)) { SetStatus($"{plugin.Name} is already working on {request.Name}."); return; }
+        if (!acquiring.Add(key)) { var busy = $"{plugin.Name} is already working on {request.Name}."; SetStatus(busy); return new(false, busy); }
         try
         {
             SetStatus($"Asking {plugin.Name} for {request.Name}…");
             var result = await Task.Run(() => ContentAcquisition.RunAsync(plugin, request, lifetime.Token));
-            if (closing) return;
             // A plugin's message that already names the video isn't prefixed with it again.
             var named = result.Message.Contains(request.Name, StringComparison.OrdinalIgnoreCase) || result.Message.Contains(request.Title, StringComparison.OrdinalIgnoreCase);
             var text = result.Success ? named ? result.Message : $"{request.Name} · {result.Message}" : $"{request.Name} · not acquired · {result.Message}";
+            if (closing) return result with { Message = text };
             SetStatus(text); InAppDialog.Toast(this, text, TimeSpan.FromSeconds(result.Success ? 6 : 10));
             // A plugin that finished downloading leaves files for the next scan; the folder watcher may not see a folder it just made.
             if (result.Success) { scanDelay.Stop(); scanDelay.Start(); }
+            return result with { Message = text };
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return new(false, "BlackPearl on the PC is closing."); }
         finally { acquiring.Remove(key); }
     }
 

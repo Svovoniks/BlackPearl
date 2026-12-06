@@ -434,6 +434,42 @@ player's, as playing it there does; with BlackPearl closed, the phone host saves
 The `state` carries `"queue":{"id":"…","name":"…","index":<place>}` while the PC plays a video from a saved queue (not
 in a room), or null.
 
+### Getting what's missing
+
+A PC whose welcome lists `missing` lists placeholders when a `browse` adds `"missing":true`: missing and upcoming
+episodes in the shows that have a playable file, and the shows and films added with **Add title** before any of their
+files, the same ones the PC's own Library shows. Their entries have `"placeholder":true`, `"playable":false` and the
+`airDate`; a show or season is a placeholder only when it has no file at all. A browse without `missing` lists files
+only, as before.
+
+A PC that also lists `acquire` runs its acquisition plugins (PLUGINS.md) for the phone, step by step as its own
+**Acquire** picker. The phone names a placeholder `episode` or `movie` by its entry id, or a `season` by any entry of the
+show and the season's number; the PC works out the request, its folders and the plugins from its library, and the
+phone never sees them. Each request carries `id`, `level` and `season` this way:
+
+- `acquire-options` → `{"type":"acquire-options","request":n,"name":"Harbor Lights S01","scope":"season","title":"…","year":2023,"season":1,"contentType":"show","episodes":[{"season":1,"episode":3,"title":"…","airDate":"…","upcoming":false}],"episodeCount":1,"plugins":[{"id":"…","name":"SubsPlease","description":"…","interactive":true,"timeoutSeconds":120,"options":{"query":"…","sourceUrl":null,"resolution":null,"filter":"","episodeOffset":null,"providerSeason":null}}],"plugin":"<the one to start with>"}`.
+  `options` are those the PC's picker would start that plugin with (what **Remember** saved, or the title). No
+  `plugins` means none gets this kind of title. An `error` with code `nothing-to-acquire` says why there is nothing.
+- `acquire-browse` with `plugin`, `action` (`search` or `releases`) and `options` → `{"type":"acquire-results","request":n,"success":true,"message":"…","stage":"shows|releases|null","choices":[{"id":"…","title":"…","detail":"…","matches":true,"episode":"S01E03","code":"S01E03","resolution":1080,"suggestedFilter":"…","assignable":false}],"total":12,"picks":["<id>"],"best":"<id>"}`.
+  Releases come ranked as the picker ranks them, and `picks` are the best release of each episode (**Select best
+  matches**). For titles, `best` is the one that is clearly this show or film, which the picker would open by itself.
+  A search ignores `sourceUrl`; to list a title's releases, send `releases` with its `id` as `sourceUrl` and its title as
+  `query`. A phone's newer `acquire-browse` stops its older one, which is answered with an `error` coded `replaced`.
+  Plugins may take up to their `timeoutSeconds` to answer.
+- `acquire-start` with `plugin`, `options`, `selected` (release ids) and `remember` → `{"type":"acquire-done","request":n,"success":true,"message":"…"}`
+  once the plugin has finished, which the PC shows too. A plugin without `interactive` ignores `options` and
+  `selected`. `remember` saves the plugin and its options for the title's season, as the picker's checkbox does.
+
+A PC that lists `add-title` looks titles up and adds them as its **Add title**:
+
+- `title-search` with `query` (2 to 100 characters) → `{"type":"title-results","request":n,"results":[{"key":"…","title":"…","year":"2025","kind":"Show|Anime|Movie","type":"tv|movie","provider":"tmdb|tvmaze|wikipedia","overview":"…","upcoming":false,"poster":"<token or null>","existing":<entry or null>}],"warnings":[]}`.
+  `existing` is the library's entry for a title it has already, as a `page` lists it, to open instead. `poster` reads
+  as `art/<token>/<width>`, fetched from the provider the first time.
+- `title-details` with `key` → `{"type":"title-details","request":n,"key":"…","title":"…","year":"…","kind":"Show","provider":"tmdb","overview":"…","runtimeMinutes":null,"releaseDate":null,"upcoming":false,"movie":false,"poster":"…","seasons":[{"number":1,"episodes":8,"aired":8}],"existing":null}`.
+- `title-add` with `key`, `kind`, and for a show `seasons` (the numbers to track), `addNewSeasons` and `watchedThrough`
+  (watched through that season, 0 for none), or for a film `seen` → `{"type":"title-added","request":n,"entry":<entry>,"already":false}`,
+  the entry to open. A show needs at least one season (`no-seasons`); a key the phone wasn't given is `gone`.
+
 ### The media channel, `media-v1`
 
 The phone opens a second data channel labelled `media-v1`, reliable and ordered, with the first. A PC that doesn't

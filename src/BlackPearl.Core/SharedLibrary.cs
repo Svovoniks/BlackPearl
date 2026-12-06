@@ -3,9 +3,11 @@ namespace BlackPearl.Core;
 // Unwatched lists every unstarted title, newest first, as Home's Unwatched row begins it.
 public record LibraryBrowseRequest(string Query = "", int Category = 0, string? ParentId = null, int? Season = null, int Page = 0, bool Home = false, int Seed = 0,
     bool Unwatched = false);
+// Placeholder: a missing or upcoming episode or film, or a show or season with no file at all, listed only when the
+// browse asked for placeholders (the phone's Acquire). AirDate is a placeholder's air or release date.
 public record SharedLibraryEntry(string Id, string Title, string Caption, string Level, int? Season, string Overview,
     string? Thumbnail = null, string Kind = "Movie", int? Episode = null, int? RuntimeMinutes = null,
-    string? HomeSection = null, long PositionMs = 0, int? Year = null, int Episodes = 0);
+    string? HomeSection = null, long PositionMs = 0, int? Year = null, int Episodes = 0, bool Placeholder = false, string? AirDate = null);
 public record LibraryBrowsePage(SharedLibraryEntry[] Entries, int Total, int Page, string Location);
 // Home's random pick in someone else's library: Current is the entry id shown now, kept while it still matches unless Redraw.
 public record LibraryDrawRequest(string? Kind = null, MysteryLength Length = MysteryLength.Any, int Seed = 0, string? Current = null, bool Redraw = false);
@@ -69,15 +71,21 @@ public static class SharedLibrary
     }
     public const int PageSize = 8;
     private static string Limit(string? value, int length) => value is null ? "" : value[..Math.Min(value.Length, length)];
+    // placeholders: the keys of wanted titles (WantedTitles), whose missing and upcoming episodes list as the PC's own
+    // library lists them: in shows that have a playable file, and in wanted titles, which have them before any file.
+    // Null lists files only, as rooms and older phones see the library.
     public static LibraryBrowsePage Browse(IEnumerable<MediaItem> source, LibraryBrowseRequest request, Func<string?, string?>? thumbnail = null,
-        IReadOnlyDictionary<string, string>? playback = null, int pageSize = PageSize)
+        IReadOnlyDictionary<string, string>? playback = null, int pageSize = PageSize, IReadOnlySet<string>? placeholders = null)
     {
         if (pageSize is < 1 or > 60) throw new ArgumentOutOfRangeException(nameof(pageSize));
         if (request.Query is null || request.Query.Length > 100 || request.Category is < 0 or > 3 and not LibraryCatalog.Music || request.Page is < 0 or > 100000 || request.ParentId?.Length > 128)
             throw new InvalidDataException("Invalid library search");
         // Keep artwork paths internal; only bounded thumbnail bytes leave the host.
         var all = source.ToArray();
-        var items = all.Where(x => x.Available && !x.IsVirtual && !x.IsExtra).ToArray();
+        var playableShows = placeholders is null || request.Home || request.Unwatched ? null
+            : all.Where(x => x.Available && !x.IsVirtual && x.Series is not null).Select(LibraryIdentity.ShowKey).ToHashSet();
+        var items = all.Where(x => !x.IsExtra && (x.Available && !x.IsVirtual ||
+            playableShows is not null && x.IsVirtual && (playableShows.Contains(LibraryIdentity.ShowKey(x)) || placeholders!.Contains(LibraryIdentity.ShowKey(x))))).ToArray();
         var parent = request.ParentId is null ? null : items.FirstOrDefault(x => x.Id == request.ParentId);
         if (request.ParentId is not null && parent is null) throw new InvalidDataException("This title is no longer available. Return to all titles.");
         var location = request.Home ? "Home" : request.Unwatched ? "Unwatched" : parent is null ? "All titles" : parent.DisplayTitle + (request.Season is null ? "" : $" · Season {request.Season}");
@@ -88,7 +96,7 @@ public static class SharedLibrary
             GeneratedEpisodePoster: x.GeneratedEpisodePoster, PosterSource: x.PosterSource, RuntimeMinutes: x.RuntimeMinutes,
             Artist: x.Artist, DurationSeconds: x.DurationSeconds,
             // A film's clips (its Featurettes folder) belong on the film's page; without these they'd list as titles of their own.
-            ExtraOf: x.ExtraOf, IsBonus: x.IsBonus, BonusKind: x.BonusKind)).ToArray();
+            ExtraOf: x.ExtraOf, IsBonus: x.IsBonus, BonusKind: x.BonusKind, IsVirtual: x.IsVirtual, AirDate: x.AirDate)).ToArray();
         // All lists videos; music has its own category. An album opened from it keeps browsing within it.
         var visible = publicItems.Where(x => request.Category switch { 1 => x.Kind == "Movie", 2 => x.Kind == "Show", 3 => x.Kind == "Anime",
             LibraryCatalog.Music => x.IsMusic, _ => parent is not null || !x.IsMusic });
@@ -116,9 +124,14 @@ public static class SharedLibrary
             result.Entries[index] = result.Entries[index] with { Thumbnail = null };
         return result;
     }
-    private static SharedLibraryEntry Entry(LibraryCard c, Func<string?, string?>? thumbnail) => new(c.Media.Id,
+    // A card as phones and rooms list it. The thumbnail turns the card's picture path into what they get instead of it.
+    public static SharedLibraryEntry Entry(LibraryCard c, Func<string?, string?>? thumbnail) => new(c.Media.Id,
         Limit(string.IsNullOrWhiteSpace(c.DisplayTitle) ? c.Media.Title : c.DisplayTitle, 180), Limit(c.Caption, 240), c.Level, c.Season, Limit(c.Media.DetailOverview, 400),
-        thumbnail?.Invoke(c.Poster) is { Length: <= 5400 } image ? image : null, c.Media.Kind, c.Media.Episode, c.Media.RuntimeMinutes, Year: c.Media.Year);
+        thumbnail?.Invoke(c.Poster) is { Length: <= 5400 } image ? image : null, c.Media.Kind, c.Media.Episode, c.Media.RuntimeMinutes, Year: c.Media.Year,
+        // A show or season is one only when it has no file at all: its status is then Missing or Upcoming, rather than
+        // the "S2 missing" or "3 missing" of one that has files.
+        Placeholder: c.Level is "episode" or "movie" ? c.Media.IsVirtual : c.Status is "Missing" or "Upcoming",
+        AirDate: c.Media.IsVirtual ? c.Media.AirDate : null);
     // Draws Home's random pick from the host's unstarted titles, the same way the host's own Home does.
     public static LibraryDraw Draw(IEnumerable<MediaItem> source, LibraryDrawRequest request, Func<string?, string?>? thumbnail = null,
         IReadOnlyDictionary<string, string>? playback = null)
