@@ -65,11 +65,14 @@ public record SharedMedia(string Id, string Title, long Length, string Extension
 // service moves it to whoever starts a video, and to someone else when that person leaves. Owner marks the room's creator.
 public record Participant(string Id, string Name, bool IsHost, bool Approved, bool Ready = false, string? GuestId = null, bool Owner = false);
 public record PlaybackState(long Revision, string MediaId, bool Playing, long PositionMs, long AtUnixMs, string? CommandId = null,
-    bool? RequestedPlaying = null, long Generation = 0, bool Seek = false, PlaybackStop? Stop = null)
+    bool? RequestedPlaying = null, long Generation = 0, bool Seek = false, PlaybackStop? Stop = null,
+    // Who last asked the room to play, set by the app that keeps the room's playback; null from older apps.
+    PlaybackActor? StartedBy = null)
 {
     public bool WantsPlayback => RequestedPlaying ?? Playing;
 }
 public record PlaybackStop(string Reason, string? Peer = null, string? Name = null);
+public record PlaybackActor(string Peer, string Name);
 public record PlaybackReadiness(string MediaId, long Generation);
 public record SharedTrack(int Index, string? AssetId = null);
 public record RoomTracks(string MediaId, SharedTrack? Audio = null, SharedTrack? Subtitles = null, long Revision = 0);

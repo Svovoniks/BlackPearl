@@ -998,7 +998,8 @@ try
         await reopened.ConnectAsync(serverUrl, "Persistent Host", savedIdentity.Room, savedIdentity.HostKey);
         Check(reopened.Identity is { Host: true, Owner: true } && reopened.Identity.Room == savedIdentity.Room, "the creator re-enters an empty room with the same invitation and holds the streaming role");
         Check(reopened.Snapshot?.SharedControls == false, "a streamer's choice about shared playback is restored when it returns");
-        Check(reopened.Snapshot?.Name == "Anime night", "the room name survives everyone leaving");
+        // Entering completes on the welcome; the room service sends the saved name in the snapshot right after it.
+        await Wait(() => reopened.Snapshot?.Name == "Anime night", "the room name survives everyone leaving");
         await using (var returning = new RoomClient(new LibraryStore(guestSettingsPath)))
         {
             await returning.ConnectAsync(serverUrl, "Renamed Guest", savedIdentity.Room);

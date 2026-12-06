@@ -372,7 +372,8 @@ async Task ServeHosted(HttpContext context, WebSocket socket, CancellationTokenS
                     var desired = Wire.Read<PlaybackState>(message.Data!);
                     if (session.Media is null || desired.MediaId != session.Media.Id || desired.PositionMs < 0 || desired.PositionMs > 7 * 86400000L) break;
                     session.ResumeWhenReady = desired.Playing && session.People.Values.Any(x => x.Approved && !x.Ready);
-                    session.Playback = desired with { Revision = ++session.Revision, Playing = desired.Playing && !session.ResumeWhenReady, AtUnixMs = Wire.Now + (desired.Playing && !session.ResumeWhenReady ? 200 : 0) };
+                    // Who resumed comes only from apps that keep a room's playback themselves; a client's own claim is dropped.
+                    session.Playback = desired with { StartedBy = null, Revision = ++session.Revision, Playing = desired.Playing && !session.ResumeWhenReady, AtUnixMs = Wire.Now + (desired.Playing && !session.ResumeWhenReady ? 200 : 0) };
                     session.Broadcast(new("playback", Data: Wire.Serialize(session.Playback))); break;
                 // Readiness broadcasts reach every member; ignore unchanged state and bound each member's rate.
                 case "buffering" when (member.Ready || session.Playback is { Playing: true }) && member.AllowBroadcast():

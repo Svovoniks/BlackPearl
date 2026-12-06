@@ -292,12 +292,16 @@ public partial class MainWindow
         // The player controls hide while watching, so V gets visible confirmation.
         VoiceToast(voiceMuted ? "Microphone muted" : "Microphone on", 1.5);
     }
-    // Voice messages appear as toasts; the player's status chip stays about the room connection.
+    // Voice messages appear with the room's other messages: a pill in the player, a toast elsewhere.
+    // The player's status chip stays about the room connection.
     private Action? voiceToast;
     private void VoiceToast(string text, double seconds)
     {
-        voiceToast?.Invoke();
-        voiceToast = InAppDialog.Toast(this, text, TimeSpan.FromSeconds(seconds));
+        // A pill changes in place, as when the microphone goes from muted to on; a toast gives way to the next.
+        var previous = voiceToast;
+        var off = text == "Microphone muted";
+        voiceToast = RoomMessage("voice", text, seconds, new(Glyph: off ? "" : "", GlyphBrush: off ? VoiceOff : null), flash: true);
+        previous?.Invoke();
     }
     private void ToggleLocalVoiceMute(object sender, RoutedEventArgs e)
     {

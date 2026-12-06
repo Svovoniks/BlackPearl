@@ -154,7 +154,7 @@ public partial class MainWindow : Window
         ApplyTheme();
         if (startupFile is null) ShowPage("Home");
         foreach (var f in savedFolders) folders.Add(f);
-        InitializePlayerChrome(); LoadAcquisitionPlugins();
+        InitializePlayerChrome(); InitializeRoomNotices(); LoadAcquisitionPlugins();
         ScanButton.IsEnabled = folders.Count > 0;
         try
         {
@@ -1795,8 +1795,13 @@ public partial class MainWindow : Window
         }
         RefreshBufferedBar();
         var wantsPlayback = WantsMediaPlayback;
-        PlayButton.Content = wantsPlayback ? "\uF8AE" : "\uF5B0";
-        PlayButton.ToolTip = wantsPlayback ? "Pause (Space)" : "Play (Space)";
+        // A wait the room will end on its own turns the button a spinner instead; see RefreshPlayButtonWait.
+        if (!ShowsPlayWait)
+        {
+            PlayButton.Content = wantsPlayback ? "\uF8AE" : "\uF5B0";
+            PlayButton.ToolTip = wantsPlayback ? "Pause (Space)" : "Play (Space)";
+        }
+        RefreshPlayButtonWait();
         var mono = Environment.TickCount64;
         // Stream events drive track refreshes; this slow poll only catches anything they miss.
         if (ready && mono - lastTrackRefresh >= 10000) { lastTrackRefresh = mono; RefreshTracks(); }
@@ -1882,9 +1887,9 @@ public partial class MainWindow : Window
     private void UpdateRoomPlaybackStatus()
     {
         var snapshot = room?.Snapshot;
-        var explanation = RoomPlaybackStatus.Describe(snapshot, room?.IsPeerRecovering == true);
-        RoomPlaybackNoticeText.Text = explanation ?? "";
-        RoomPlaybackNotice.Visibility = explanation is null || PlayerEmpty.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        var explained = RoomPlaybackStatus.Explain(snapshot, room?.IsPeerRecovering == true);
+        var explanation = explained?.Text;
+        RefreshPlaybackNotice(snapshot, explained, empty: PlayerEmpty.Visibility == Visibility.Visible);
         if (explanation is not null) RoomSubtitle.Text = explanation;
         else if (snapshot?.Media is { } movie)
             RoomSubtitle.Text = movie.Title + " · " + StreamCaption(room!);
@@ -2221,8 +2226,9 @@ public partial class MainWindow : Window
         PlayerEmpty.Visibility = Visibility.Visible;
         SetAudioPlayback(false);
         UpdateSystemMediaControls();
-        RoomPlaybackNotice.Visibility = Visibility.Collapsed;
-        RoomPlaybackNoticeText.Text = "";
+        // Voice and people leaving stay while this app reconnects; what playback was doing does not.
+        ClearRoomNotices(key => !reconnecting || key is "playback" or "resumed");
+        shownPlaybackNotice = null; noticedPlayback = null; RefreshPlayButtonWait();
         streamEndTimer.Stop(); followedStreamer = null; browsedOwner = null;
         CancelStreamSwitch(); streamSwitchSkipped = null; ReleaseHeldFrame();
         pendingSeek = null; seeking = false; playbackPause.Clear(); playbackIntent.Clear(); appliedGeneration = readyGeneration = -1; ++loadGeneration; var old = room; room = null; target = null; loadedMedia = null; ready = false;

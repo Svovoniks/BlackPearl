@@ -128,8 +128,9 @@ public partial class MainWindow
     private void NotifyDisconnected(string name)
     {
         System.Media.SystemSounds.Exclamation.Play();
-        disconnectToast?.Invoke();
-        disconnectToast = InAppDialog.Toast(this, name + " disconnected", TimeSpan.FromSeconds(7));
+        // In the player each departure keeps its own pill; elsewhere one toast replaces the last.
+        if (!PlayerOnScreen) disconnectToast?.Invoke();
+        disconnectToast = RoomMessage("left:" + name, name + " disconnected", 7, new(Person: name), flash: true);
     }
 
     private async Task ReconnectRoomAsync(RoomClient previous)

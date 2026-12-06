@@ -164,7 +164,7 @@ internal sealed class HostRoomCoordinator
                     : desired.Stop?.Reason == "stopped" ? new PlaybackStop("stopped", sender, people[sender].Name)
                     : desired.Seek && Playback is { Playing: false, WantsPlayback: false, Stop: { Reason: "paused" or "stopped" or "ended" } previousStop }
                         ? previousStop : new PlaybackStop("paused", sender, people[sender].Name);
-                Playback = desired with { Stop = stop, RequestedPlaying = desired.Playing, Generation = generation, Revision = ++revision, Playing = desired.Playing && !resumeWhenReady, AtUnixMs = now + (desired.Playing && !resumeWhenReady ? 200 : 0) };
+                Playback = desired with { Stop = stop, StartedBy = desired.Playing ? new(sender, people[sender].Name) : null, RequestedPlaying = desired.Playing, Generation = generation, Revision = ++revision, Playing = desired.Playing && !resumeWhenReady, AtUnixMs = now + (desired.Playing && !resumeWhenReady ? 200 : 0) };
                 return true;
             case "ready":
                 if (!CurrentReadiness(sender, message)) return true;
