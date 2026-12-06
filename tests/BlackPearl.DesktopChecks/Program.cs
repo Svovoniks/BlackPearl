@@ -121,6 +121,19 @@ static class Program
             };
             layoutWindow.Show(); app.Run(); return;
         }
+        if (args.FirstOrDefault() == "--subtitle-search")
+        {
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            var subtitleWindow = new MainWindow { Left = 0, Top = 0, WindowStartupLocation = WindowStartupLocation.Manual };
+            subtitleWindow.Loaded += async (_, _) =>
+            {
+                var count = 0;
+                try { await SubtitleSearchChecks.Run(subtitleWindow, directory, (condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); count++; }); Console.WriteLine($"{count} subtitle search checks passed."); }
+                catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+                finally { subtitleWindow.Close(); app.Shutdown(); }
+            };
+            subtitleWindow.Show(); app.Run(); return;
+        }
         if (args.FirstOrDefault() == "--voice-ui")
         {
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;

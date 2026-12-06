@@ -176,6 +176,68 @@ if (args.FirstOrDefault() == "--crash-reports")
     await CrashReportFixture.Run(crashCheck); MetadataReportFixture.Run(crashCheck); return;
 }
 
+if (args.FirstOrDefault() == "--online-subtitles")
+{
+    var checks = 0;
+    await OnlineSubtitlesFixture.Run(Path.GetFullPath(Path.Combine("artifacts", "online-subtitles-" + Guid.NewGuid().ToString("N"))), (condition, name) =>
+    { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); checks++; });
+    Console.WriteLine($"{checks} online subtitle checks passed."); return;
+}
+
+// Real OpenSubtitles.com: --online-subtitles-live <key file> [download] [video path]. Searches a film and an episode,
+// and a video file by its hash; "download" also fetches the best result (it counts against the day's allowance).
+if (args.FirstOrDefault() == "--online-subtitles-live")
+{
+    using var client = new OpenSubtitlesClient(File.ReadAllText(args[1]));
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(args.ElementAtOrDefault(2) == "corpus" ? 900 : 90));
+    // corpus <json of library items> <languages>: how a library's videos fare, by identity and file hash, as the dialog opens.
+    if (args.ElementAtOrDefault(2) == "corpus")
+    {
+        var items = System.Text.Json.JsonSerializer.Deserialize<MediaItem[]>(File.ReadAllText(args[3]), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+        var languages = args[4].Split(',');
+        int found = 0, hashed = 0, inFirst = 0, films = 0, filmsFound = 0;
+        var watch = Stopwatch.StartNew();
+        foreach (var item in items)
+        {
+            var search = SubtitleSearch.For(item, languages);
+            var results = await client.SearchAsync(search, timeout.Token);
+            if (!search.IsEpisode) { films++; if (results.Count > 0) filmsFound++; }
+            if (results.Count > 0) found++;
+            if (results.Any(x => x.MatchesFile)) hashed++;
+            if (results.FirstOrDefault() is { } top && languages.Contains(top.Language)) inFirst++;
+            var wrong = results.Count(x => search.IsEpisode && x.Feature is { } f && !f.EndsWith($"S{search.Season:00}E{search.Episode:00}"));
+            Console.WriteLine($"{(search.IsEpisode ? "episode" : "film   ")} {results.Count,3} results, {results.Count(x => x.MatchesFile)} for the file, {wrong} for another episode: {search.DefaultQuery}");
+            await Task.Delay(300);
+        }
+        Console.WriteLine($"{items.Length} videos in {watch.Elapsed.TotalSeconds:N0} s: {found} with results ({filmsFound}/{films} films, {found - filmsFound}/{items.Length - films} episodes), {hashed} with a result made for the file, {inFirst} with a top result in the first language");
+        return;
+    }
+    var searches = new List<SubtitleSearch>
+    {
+        new("Inception", ["en", "ru"], null, 2010, TmdbId: "27205"),
+        new("Breaking Bad", ["en"], null, 2008, 1, 1, "1396", null, true),
+        new("Breaking Bad", ["ru"], Query: "Breaking Bad S01E01"),
+    };
+    if (args.ElementAtOrDefault(3) is { } video)
+        searches.Add(new SubtitleSearch(Path.GetFileNameWithoutExtension(video), ["en", "ru"], video, Query: Path.GetFileNameWithoutExtension(video)));
+    OnlineSubtitle? best = null;
+    foreach (var search in searches)
+    {
+        var found = await client.SearchAsync(search, timeout.Token);
+        Console.WriteLine($"{search.DefaultQuery} [{string.Join(",", search.Languages)}]{(search.Query is { } q ? " query \"" + q + "\"" : "")}: {found.Count} results, {found.Count(x => x.MatchesFile)} made for the file");
+        foreach (var result in found.Take(4)) Console.WriteLine($"  {result.Variant,-6} {result.Release} · {result.Downloads} · {result.Feature} · hash={result.MatchesFile} hi={result.HearingImpaired} forced={result.ForcedOnly} mt={result.MachineTranslated}");
+        best ??= found.FirstOrDefault();
+    }
+    if (args.ElementAtOrDefault(2) == "download" && best is not null)
+    {
+        var download = await client.DownloadAsync(best, timeout.Token);
+        var text = System.Text.Encoding.UTF8.GetString(download.Content);
+        Console.WriteLine($"downloaded {download.FileName}: {download.Content.Length} bytes, {download.Remaining} left, renews in {download.Reset}, valid UTF-8: {!text.Contains('�')}");
+        Console.WriteLine(string.Join(" | ", text.Split('\n').Take(6).Select(x => x.Trim())));
+    }
+    return;
+}
+
 if (args.FirstOrDefault() == "--track-languages")
 {
     TrackLanguageFixture.Run((condition, name) => { if (!condition) throw new Exception("FAIL: " + name); Console.WriteLine("PASS: " + name); }); return;
@@ -535,6 +597,7 @@ if (part != 2)
     await MetadataFixesFixture.Run(Path.Combine(root, "metadata-fixes"), Check);
     await MetadataLanguageFixture.Run(Path.Combine(root, "metadata-language"), Check);
     TrackLanguageFixture.Run(Check);
+    await OnlineSubtitlesFixture.Run(Path.Combine(root, "online-subtitles"), Check);
     VideoFileDetailsFixture.Run(Check);
     await LibraryPicturesFixture.Run(Path.Combine(root, "library-pictures"), Check);
     EpisodePlaybackFixture.Run(Check);
