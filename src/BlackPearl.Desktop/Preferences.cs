@@ -110,6 +110,7 @@ public partial class MainWindow
             AutoArtwork.IsChecked = SavedAutoArtwork; TmdbRelayBox.IsChecked = SavedTmdbRelay;
             MetadataToken.Password = savedMetadataToken;
             LoadTrackPreferences();
+            LoadOnlineSubtitleSettings();
             LoadVoicePreferenceControls();
             var options = MetadataOptions.Load(library);
             providerChoices.Clear();

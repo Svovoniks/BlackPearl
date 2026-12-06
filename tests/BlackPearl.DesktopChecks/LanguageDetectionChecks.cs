@@ -174,7 +174,7 @@ static class LanguageDetectionChecks
             while (!condition() && DateTime.UtcNow < until) await Task.Delay(25);
             if (!condition()) throw new Exception("Timed out: " + what);
         }
-        string Text(string name) => ((TextBlock)window.FindName(name)).Text;
+        string Text(string name) => window.FindName(name) is System.Windows.Documents.Run run ? run.Text : ((TextBlock)window.FindName(name)).Text;
         static object? Property(object target, string name) => target.GetType().GetProperty(name)!.GetValue(target);
         var library = Get<LibraryStore>("library");
         var work = Get<Dictionary<string, Task>>("languageWork");
