@@ -10,12 +10,15 @@ public static class RoomSessions
 {
     public const int MaxPeople = 12;
 
-    // Snapshots come from the host, so a connected participant's record always follows the host's state.
+    // Snapshots come from the host, so a connected participant's record follows what the room plays. With nothing
+    // playing, a guest takes the room's record only when it is newer than its own: the room's copy can be older than
+    // what this member just watched, such as in the moment after the streamer leaves.
     public static RoomSession? Observe(RoomSession? stored, RoomSnapshot snapshot, string self, bool host, long serverNow, long now,
         long durationMs = 0, string? libraryId = null)
     {
         if (snapshot.Media is not { } media)
-            return !host && snapshot.LastSession is { } shared && Valid(shared) ? shared with { LibraryId = null } : stored;
+            return !host && snapshot.LastSession is { } shared && Valid(shared) && (stored is null || shared.UpdatedAt > stored.UpdatedAt)
+                ? shared with { LibraryId = null } : stored;
         var same = stored?.Title == media.Title ? stored : null;
         var playback = snapshot.Playback is { } state && state.MediaId == media.Id ? state : null;
         // While the host reopens a video the room briefly reports its start; keep the saved position until it seeks.
