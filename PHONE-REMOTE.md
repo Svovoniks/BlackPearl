@@ -459,7 +459,7 @@ phone never sees them. Each request carries `id`, `level` and `season` this way:
   list is refused with code `stale`. A phone's newer `acquire-browse` stops its older one, which is answered with an `error` coded `replaced`.
   Plugins may take up to their `timeoutSeconds` to answer.
 - `acquire-start` with `plugin`, `options`, `selected` (release ids) and `remember` → `{"type":"acquire-done","request":n,"success":true,"message":"…"}`
-  once the plugin has finished, which the PC shows too. A plugin without `interactive` ignores `options` and
+  once the plugin has finished, which BlackPearl's window shows too when it's open. A plugin without `interactive` ignores `options` and
   `selected`. `remember` saves the plugin and its options for the title's season, as the picker's checkbox does.
 
 A PC that lists `add-title` looks titles up and adds them as its **Add title**:
@@ -564,9 +564,13 @@ again. A phone that comes back asks with `listen` again. Joining or hosting a ro
 With **Phones can browse and watch while BlackPearl is closed** on (Settings › Profile › Phone remote, on by default),
 BlackPearl starts a small process of itself with no window, `BlackPearl.exe --phone-host`, once it has closed, and
 optionally at Windows sign-in (`--phone-host --signed-in`, from a `Run` entry named `BlackPearl phone access`). It
-connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched`, `hide-continue` and `missing`; not `acquire` or `add-title`, which need the app open,
-its state says nothing is playing, and the remote's commands get `error` `nothing-playing`. Browsing, watching, watched marks, removing from Continue watching and
-progress work as with the app. Continuing on the PC opens BlackPearl with the video (`--play-id <id>`), which plays it
+connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched`, `hide-continue`,
+`missing`, `acquire` and `add-title`, its state says nothing is playing, and the remote's commands get `error` `nothing-playing`. Browsing, watching, watched marks,
+removing from Continue watching, progress, Acquire and Add titles work as with the app: the host loads the acquisition plugins and the TMDB key as the
+hourly auto-download check does. Like the app, it watches the library folders and scans them a few seconds after files arrive or leave, and after a
+plugin succeeds, so what a phone acquired plays on the phone once its files are there. Its scans leave the files of a library folder that is offline
+(an unplugged drive) as they were, where the app's show them as unavailable: nothing would scan again to bring them back while BlackPearl is closed.
+A plugin still running when BlackPearl opens is stopped, as when BlackPearl closes during one, and the host waits a few seconds for it before ending. Continuing on the PC opens BlackPearl with the video (`--play-id <id>`), which plays it
 from the position the host saved once its library has loaded.
 
 The host shows an icon in the notification area whose menu opens BlackPearl or turns the host off. It ends once
