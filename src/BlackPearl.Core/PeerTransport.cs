@@ -198,7 +198,7 @@ public sealed class PeerTransport : IDisposable
         PlaybackDiagnostics.Record("transport-created", new { transport = DiagnosticId, iceServers = iceServers.Length, relayOnly });
         configuration = new RtcPeerConfiguration
         {
-            IceServers = iceServers, MaxMessageSize = 65536, Mtu = 1200,
+            IceServers = TurnOverTls.Route(iceServers), MaxMessageSize = 65536, Mtu = 1200,
             TransportPolicy = relayOnly ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
         };
         try { peer = new RtcPeerConnection(configuration); }

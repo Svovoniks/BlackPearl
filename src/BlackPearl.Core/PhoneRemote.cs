@@ -790,6 +790,7 @@ public sealed class PhoneRemoteHost : IDisposable
         // On the home network the two reach each other's own addresses; the room server's STUN and TURN servers may be
         // the very thing that is down, and a relay-only setting can't be kept without one.
         if (viaLan) { servers = []; relay = false; }
+        else servers = TurnOverTls.Route(servers);
         var connection = new RtcPeerConnection(new RtcPeerConfiguration
         {
             IceServers = servers, MaxMessageSize = 65536, Mtu = 1200,
