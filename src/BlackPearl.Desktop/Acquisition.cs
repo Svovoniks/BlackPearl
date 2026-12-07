@@ -31,22 +31,7 @@ public partial class MainWindow
         { Dialogs.Alert(this, row.Name + " settings", "Couldn't load plugin settings: " + ex.Message); }
     }
     private static string AcquisitionPreferenceKey(AcquisitionPlugin plugin, AcquisitionRequest request) => ContentAcquisition.PreferenceKey(plugin.Id, request);
-    private AcquisitionOptions? AcquisitionPreferences(AcquisitionPlugin plugin, AcquisitionRequest request)
-    {
-        var json = library.Setting(AcquisitionPreferenceKey(plugin, request));
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(json)) return Wire.Read<AcquisitionOptions>(json);
-            var path = Path.Combine(plugin.Directory, "settings.json");
-            if (!File.Exists(path)) return null;
-            var settings = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path));
-            var title = settings?["titles"]?[request.Title];
-            return new(title?["title"]?.GetValue<string>() ?? request.Title, title?["url"]?.GetValue<string>(),
-                title?["resolution"]?.GetValue<int>() ?? settings?["resolution"]?.GetValue<int>(), title?["filter"]?.GetValue<string>(),
-                title?["episodeOffset"]?.GetValue<int>(), title?["season"]?.GetValue<int>());
-        }
-        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
-    }
+    private AcquisitionOptions? AcquisitionPreferences(AcquisitionPlugin plugin, AcquisitionRequest request) => SavedAcquisition.Options(library, plugin, request);
     private async Task PickAcquisition(AcquisitionRequest request, AcquisitionPlugin? initial = null)
     {
         var plugins = PluginsFor(request);
@@ -110,9 +95,7 @@ public partial class MainWindow
         {
             SetStatus($"Asking {plugin.Name} for {request.Name}…");
             var result = await Task.Run(() => ContentAcquisition.RunAsync(plugin, request, lifetime.Token));
-            // A plugin's message that already names the video isn't prefixed with it again.
-            var named = result.Message.Contains(request.Name, StringComparison.OrdinalIgnoreCase) || result.Message.Contains(request.Title, StringComparison.OrdinalIgnoreCase);
-            var text = result.Success ? named ? result.Message : $"{request.Name} · {result.Message}" : $"{request.Name} · not acquired · {result.Message}";
+            var text = SavedAcquisition.Text(request, result);
             if (closing) return result with { Message = text };
             SetStatus(text); InAppDialog.Toast(this, text, TimeSpan.FromSeconds(result.Success ? 6 : 10));
             // A plugin that finished downloading leaves files for the next scan; the folder watcher may not see a folder it just made.
@@ -158,4 +141,33 @@ public partial class MainWindow
         if (member is null || ContentAcquisition.ForSeason(member, browseSeason!.Value, items, folders) is not { } request) { SetStatus("Nothing in this season is missing."); return; }
         await ChoosePlugin(AcquireSeasonButton, request);
     });
+}
+
+// What the window and the phone host (PhoneHost.cs) share about running a plugin.
+internal static class SavedAcquisition
+{
+    // The options the picker starts a plugin with for a request: those Remember saved, or the plugin's own settings for the title.
+    public static AcquisitionOptions? Options(LibraryStore library, AcquisitionPlugin plugin, AcquisitionRequest request)
+    {
+        var json = library.Setting(ContentAcquisition.PreferenceKey(plugin.Id, request));
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(json)) return Wire.Read<AcquisitionOptions>(json);
+            var path = Path.Combine(plugin.Directory, "settings.json");
+            if (!File.Exists(path)) return null;
+            var settings = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path));
+            var title = settings?["titles"]?[request.Title];
+            return new(title?["title"]?.GetValue<string>() ?? request.Title, title?["url"]?.GetValue<string>(),
+                title?["resolution"]?.GetValue<int>() ?? settings?["resolution"]?.GetValue<int>(), title?["filter"]?.GetValue<string>(),
+                title?["episodeOffset"]?.GetValue<int>(), title?["season"]?.GetValue<int>());
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
+    }
+
+    // How a run went, naming the video. A plugin's message that already names it isn't prefixed with it again.
+    public static string Text(AcquisitionRequest request, AcquisitionResult result)
+    {
+        var named = result.Message.Contains(request.Name, StringComparison.OrdinalIgnoreCase) || result.Message.Contains(request.Title, StringComparison.OrdinalIgnoreCase);
+        return result.Success ? named ? result.Message : $"{request.Name} · {result.Message}" : $"{request.Name} · not acquired · {result.Message}";
+    }
 }

@@ -95,11 +95,34 @@ static class LibraryIngestionFixture
         await store.ScanAsync([new(root, "Mixed")]);
         check(store.All().Count == 0, "a library folder holding .nomedia lists nothing");
     }
+    // A scan while a library folder is offline, such as an unplugged drive: the app's scan shows its files as unavailable,
+    // and the phone host's (keepOffline) leaves them as they were, since nothing would scan again once the drive is back.
+    private static async Task OfflineFolders(string directory, Action<bool, string> check)
+    {
+        var drive = Path.Combine(directory, "Drive"); var home = Path.Combine(directory, "Home"); var away = Path.Combine(directory, "Drive-away");
+        var film = Path.Combine(drive, "Example Film 2021.mkv"); var arrived = Path.Combine(home, "New Film 2025.mkv");
+        foreach (var file in new[] { film, Path.Combine(home, "Old Film 2019.mkv") }) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); await File.WriteAllBytesAsync(file, [0]); }
+        var store = new LibraryStore(Path.Combine(directory, "db"));
+        LibraryFolder[] roots = [new(drive, "Movie"), new(home, "Movie")];
+        await store.ScanAsync(roots);
+        var id = store.ByPath(film)!.Id; store.Setting("position:" + id, "3000");
+        Directory.Move(drive, away);
+        await File.WriteAllBytesAsync(arrived, [0]);
+        await store.ScanAsync(roots, keepOffline: true);
+        check(store.Get(id) is { Available: true } && store.Setting("position:" + id) == "3000" && store.ByPath(arrived) is { Available: true },
+            "a scan that keeps offline folders lists new files elsewhere and leaves an unplugged drive's files as they were");
+        await store.ScanAsync(roots);
+        check(store.Get(id) is { Available: false } && store.Setting("position:" + id) == "3000", "the app's scan shows an unplugged drive's files as unavailable, keeping their progress");
+        Directory.Move(away, drive);
+        await store.ScanAsync(roots, keepOffline: true);
+        check(store.Get(id) is { Available: true }, "the drive's files are available again once a scan finds it back");
+    }
     public static async Task Run(string directory, Action<bool, string> check)
     {
         Directory.CreateDirectory(directory);
         await CodeFiles(Path.Combine(directory, "code-files"), check);
         await NoMediaFolders(Path.Combine(directory, "nomedia"), check);
+        await OfflineFolders(Path.Combine(directory, "offline"), check);
         var gto = FileNames.Parse(Path.Combine(directory, "[Kanjouteki] GTO - Great Teacher Onizuka - E01v2 [1080p AI Upscale][x265].mkv"));
         check(gto.Series == "GTO - Great Teacher Onizuka" && gto.Episode == 1 && gto.Kind == "Anime", "versioned E01v2 release groups into its anime show");
         var outlaw = FileNames.Parse(Path.Combine(directory, "Outlaw Star - 01 (BDRip 1440x1080p x265 HEVC AC3, FLACx2 2.0x3)(Dual Audio)[sxales].mkv"));

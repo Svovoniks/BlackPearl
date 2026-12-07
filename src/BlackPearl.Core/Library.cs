@@ -796,7 +796,11 @@ public sealed partial class LibraryStore
     // The innermost folder holding a file decides whether it is listed, so a folder inside another can list other files.
     private static LibraryFolder? ListedBy(LibraryFolder[] roots, string path, bool mixedMusic) =>
         roots.Where(f => IsWithin(path, f.Path)).MaxBy(f => f.Path.Length) is { } root && Lists(root, path, mixedMusic) ? root : null;
-    public async Task<List<MediaItem>> ScanAsync(IEnumerable<LibraryFolder> folders, IProgress<string>? progress = null, CancellationToken cancellation = default, IEnumerable<string>? exclusions = null)
+    // keepOffline: files in a library folder that isn't there just now (an unplugged drive, a sleeping network share) keep
+    // their records as they are, instead of becoming unavailable. The phone host scans that way: while BlackPearl is
+    // closed nothing would scan again to make them available once the folder is back.
+    public async Task<List<MediaItem>> ScanAsync(IEnumerable<LibraryFolder> folders, IProgress<string>? progress = null, CancellationToken cancellation = default, IEnumerable<string>? exclusions = null,
+        bool keepOffline = false)
     {
         var roots = folders.ToArray(); var excluded = exclusions?.ToArray() ?? []; var mixedMusic = MixedFoldersListMusic;
         Interlocked.Increment(ref FileNames.ScanGeneration);
@@ -908,6 +912,7 @@ public sealed partial class LibraryStore
                     // A bonus clip from a show's extras folder is a catalog entry, so losing its file makes it unavailable rather than
                     // hidden; a clip the parser no longer counts as a show's becomes a hidden extra again.
                     var root = roots.Where(r => IsWithin(stored.Path, r.Path)).OrderByDescending(r => r.Path.Length).FirstOrDefault();
+                    if (keepOffline && root is not null && !Directory.Exists(root.Path)) continue;
                     var extra = stored.IsExtra || FileNames.IsExtra(stored.Path, root?.Path) && (!stored.IsBonus || FileNames.Parse(stored.Path, root?.Kind ?? "Mixed", root?.Path).IsExtra);
                     // One in a folder marked ".nomedia" leaves the library, as one in an excluded folder does. Only marks in its own
                     // library folder count: a library folder chosen inside a marked one keeps a missing file's record and progress.

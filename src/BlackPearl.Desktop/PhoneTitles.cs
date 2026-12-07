@@ -12,7 +12,7 @@ namespace BlackPearl.Desktop;
 // asks the PC's acquisition plugins for a missing episode, season or film, step by step as the PC's own Acquire picker
 // does; Add titles looks a show or film up and adds it, as the PC's Add title does. Plugins and lookups run here: a phone
 // names a library entry, and never sees the library's folders, a plugin's settings or what the PC saved for a title.
-// Only the window serves this; the phone host has no plugins loaded. Requests run on the dispatcher thread.
+// The window and the phone host (PhoneHost.cs) both serve this. Requests run on the dispatcher thread.
 internal sealed class PhoneTitles(LibraryStore library, PhoneLibrary phoneLibrary, Func<PhoneRemoteHost?> current, Action<Action> post, CancellationToken lifetime)
 {
     public static readonly string[] Features = ["acquire", "add-title"];
