@@ -90,17 +90,18 @@ public static class SharedLibrary
             playableShows is not null && x.IsVirtual && (playableShows.Contains(LibraryIdentity.ShowKey(x)) || placeholders!.Contains(LibraryIdentity.ShowKey(x))))).ToArray();
         var parent = request.ParentId is null ? null : items.FirstOrDefault(x => x.Id == request.ParentId);
         if (request.ParentId is not null && parent is null) throw new InvalidDataException("This title is no longer available. Return to all titles.");
-        // The cards' files have no paths, from which release names are read: they come from the library's files.
+        // The cards' files have no paths, from which release names are read: they come from the library's files, all of
+        // the show's whether available or not, as the PC's Version pills name them.
         string? preferVersion = null;
         IReadOnlyDictionary<string, string>? versionLabels = null;
         if (owner && parent?.Series is not null && request.Season is not null)
         {
             var show = LibraryIdentity.ShowKey(parent);
-            versionLabels = LibraryCatalog.EpisodeVersionLabels(items.Where(x => x.Series is not null && LibraryIdentity.ShowKey(x) == show));
+            versionLabels = LibraryCatalog.EpisodeVersionLabels(LibraryCatalog.ShowFiles(all, show));
             preferVersion = playback?.GetValueOrDefault("version:" + show);
-            // With none chosen, the first by path leads, as on the PC: the cards' empty paths would leave it to the
-            // library's order.
-            items = items.OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+            // Only the show's files list. With no version chosen, the first by path leads, as on the PC: the cards'
+            // empty paths would leave it to the library's order.
+            items = items.Where(x => x.Series is not null && LibraryIdentity.ShowKey(x) == show).OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         }
         var location = request.Home ? "Home" : request.Unwatched ? "Unwatched" : parent is null ? "All titles" : parent.DisplayTitle + (request.Season is null ? "" : $" · Season {request.Season}");
         var publicItems = items.Select(x => new MediaItem(x.Id, "", x.Title, x.Kind, x.Year, x.Series, x.Season, x.Episode,

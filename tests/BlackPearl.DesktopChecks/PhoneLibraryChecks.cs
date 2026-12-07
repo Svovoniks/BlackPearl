@@ -196,6 +196,17 @@ static class PhoneLibraryChecks
             Check(await phone.Next("error", 10000) is { } refused && refused.GetProperty("code").GetString() == "gone" && store.Setting("version:" + LibraryIdentity.ShowKey(items.First(x => x.Id == "tide-bw-1"))) == "Color",
                 "a version the show doesn't have is refused");
             phone.Send(new { type = "stream-stop" });
+            // A third copy of an episode, on a drive that is offline: the phone names the releases as the PC does, against
+            // every copy, so a season lists what the PC's own list does.
+            var backup = Path.Combine(data, "Backup", "Tide Line Color", "Tide Line S01E01.mkv");
+            items = [.. store.All(), new MediaItem("tide-backup-1", backup, "Tide Line", "Show", 2022, "Tide Line", 1, 1, Available: false)];
+            var pc = LibraryCatalog.Browse(items.Where(x => x.Series == "Tide Line"), LibraryIdentity.ShowKey(items.First(x => x.Id == "tide-bw-1")), "Show", 1, preferVersion: "Color")
+                .Select(card => card.Media.Id).ToArray();
+            var offline = await Season(70);
+            var names = (await Versions(71)).Names;
+            Check(offline.Select(e => e!.Split(' ')[0]).SequenceEqual(pc) && pc.SequenceEqual(["tide-bw-1", "tide-color-2"]),
+                $"with a copy offline, the phone's season lists what the PC's does ({string.Join(", ", pc)}; offered {string.Join(", ", names)})");
+            items = store.All();
 
             // Continue on PC: the PC plays it, and the phone's stream has ended by the time the phone hears so.
             phone.Send(new { type = "play", request = 2, id = "night-signal", positionMs = 60000 });

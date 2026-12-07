@@ -867,13 +867,13 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
 
     // The release names of a show's (or a season's) available files where an episode has several, those of the most
     // episodes first; and the one its lists lead with now: that of most of the episodes PreferredFiles picks. None when
-    // there is no choice to make.
+    // there is no choice to make. Each is named against all copies of its episode, on a drive that is offline too, as
+    // the PC's Version pills name it, so the name chosen is one the PC's own lists find.
     internal static (string[] Names, string? Chosen) ShowVersions(IEnumerable<MediaItem> source, MediaItem show, int? season, string? preferred, int limit = MaxVersions)
     {
-        var key = LibraryIdentity.ShowKey(show);
-        var files = source.Where(x => x.Available && !x.IsVirtual && !x.IsExtra && x.Series is not null && LibraryIdentity.ShowKey(x) == key &&
-            (season is null || (x.Season ?? -1) == season)).OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-        var labels = LibraryCatalog.EpisodeVersionLabels(files);
+        var all = LibraryCatalog.ShowFiles(source, LibraryIdentity.ShowKey(show)).Where(x => season is null || (x.Season ?? -1) == season).ToArray();
+        var files = all.Where(x => x.Available).OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var labels = LibraryCatalog.EpisodeVersionLabels(all);
         string? Most(IEnumerable<MediaItem> items) => items.Where(x => labels.ContainsKey(x.Id)).GroupBy(x => labels[x.Id], StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(g => g.Count()).FirstOrDefault()?.Key;
         var names = files.Where(x => labels.ContainsKey(x.Id)).GroupBy(x => labels[x.Id], StringComparer.OrdinalIgnoreCase)

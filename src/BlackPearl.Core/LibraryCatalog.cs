@@ -274,6 +274,9 @@ public static class LibraryCatalog
     // The release name of each file of a show whose episode the files hold more than once, by file id: what the Version
     // pills of that episode's page call it, and what the show's version: setting holds once it is chosen. For a listing
     // whose files carry no paths (SharedLibrary), worked out from the library's own files.
+    // The files a show's release names are read from: all of its episodes' files, available or not.
+    public static IEnumerable<MediaItem> ShowFiles(IEnumerable<MediaItem> source, string showKey) =>
+        source.Where(x => !x.IsVirtual && !x.IsExtra && x.Series is not null && LibraryIdentity.ShowKey(x) == showKey);
     public static Dictionary<string, string> EpisodeVersionLabels(IEnumerable<MediaItem> files)
     {
         var labels = new Dictionary<string, string>();
