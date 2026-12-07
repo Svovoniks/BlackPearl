@@ -100,6 +100,8 @@ static class WantedLibraryChecks
         var detail = (ContentControl)window.FindName("WantedDetailPanel");
         check(detail.Visibility == Visibility.Visible && ((Button)window.FindName("DetailPlay")).Visibility == Visibility.Collapsed && Logical<TextBlock>(detail.Content!).Any(x => x.Text.StartsWith("Comes out ")),
             "a wanted film's page explains when it comes out and offers its actions");
+        check(Logical<TextBlock>(detail.Content!).All(x => x.TextWrapping == TextWrapping.Wrap && x.TextTrimming == TextTrimming.None),
+            "a wanted film's details wrap their lines rather than cutting them short");
 
         // A search that finds nothing offers to add the title.
         Call("OpenSearch", false); Call("ResetSearch");
@@ -130,6 +132,10 @@ static class WantedLibraryChecks
 
         foreach (var title in new[] { show, film }) WantedTitles.Remove(store, directory, store.Wanted(title.Id)!);
         Await(Call("RefreshLibrary"));
+        // The show action row takes no room on a page with no show actions, so the posters start where they always did.
+        Call("NavigateLibrary", 1, null, null, null);
+        Until(() => ((FrameworkElement)window.FindName("ShowActions")).Visibility == Visibility.Collapsed);
+        check(((FrameworkElement)window.FindName("ShowActions")).Visibility == Visibility.Collapsed, "the show action row takes no room on a page without show actions");
         check(missingNav.Visibility == Visibility.Collapsed || int.Parse(((System.Windows.Documents.Run)window.FindName("MissingLibraryCount")).Text) < 2, "removing wanted titles takes them out of Missing");
         Call("ShowPage", "Library");
     }

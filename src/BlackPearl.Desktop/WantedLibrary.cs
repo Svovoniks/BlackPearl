@@ -102,6 +102,14 @@ public partial class MainWindow
         var showKey = GuestLibrary || browseSeries is null || browseSeason is not null ? null : items.FirstOrDefault(x => LibraryIdentity.InShow(x, browseSeries, browseKind)) is { } member ? LibraryIdentity.ShowKey(member) : null;
         Present(WantedLibraryPanel, showKey is null ? null : wanted.GetValueOrDefault(showKey), ShowActions);
         Present(WantedDetailPanel, !GuestLibrary && selected is { Series: null } item ? wanted.GetValueOrDefault(item.Id) : null);
+        SyncShowActions();
+    }
+    // The show's action row (Acquire season, Auto-download, a wanted show's chips) takes no room while none of them shows, so
+    // other pages' posters start where they did before the row existed.
+    private void SyncShowActions()
+    {
+        if (ShowActions is null) return;
+        ShowActions.Visibility = ShowActions.Children.OfType<UIElement>().Any(x => x.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
     }
     // Library updates arrive often during scans; the panel is rebuilt only when what it shows changed, so focus stays put.
     // On a show's page its actions join the row that holds Acquire and Auto-download (ShowActions); a film's page keeps them
@@ -137,10 +145,13 @@ public partial class MainWindow
         var panel = new StackPanel();
         AutomationProperties.SetName(panel, "Wanted title");
         TextBlock Line(string text, bool muted = true, double size = 13) { var line = new TextBlock { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap }; if (muted) line.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); return line; }
+        // A show's page has one line for it, over the episodes; a film's details have room, so its lines wrap.
         var summary = new DockPanel();
         void Heading(string text)
         {
-            var heading = Line(text, muted: false, size: 14); heading.TextWrapping = TextWrapping.NoWrap; heading.FontWeight = FontWeights.SemiBold; heading.VerticalAlignment = VerticalAlignment.Center;
+            var heading = Line(text, muted: false, size: 14); heading.FontWeight = FontWeights.SemiBold;
+            if (title.IsMovie) { panel.Children.Add(heading); return; }
+            heading.TextWrapping = TextWrapping.NoWrap; heading.VerticalAlignment = VerticalAlignment.Center;
             DockPanel.SetDock(heading, Dock.Left); summary.Children.Add(heading);
         }
         string? details = null;
@@ -161,11 +172,19 @@ public partial class MainWindow
         }
         var location = items.FirstOrDefault(x => !x.IsVirtual && (title.IsMovie ? x.Id == title.Id : LibraryIdentity.ShowKey(x) == title.Id && x.Series is not null));
         var where = location is null ? "No files yet. They're picked up automatically when a scan finds them in your library folders." : "Files: " + WantedTitles.Location([location]);
-        var info = Line(details is null ? where : details + "   ·   " + where);
-        info.TextWrapping = TextWrapping.NoWrap; info.TextTrimming = TextTrimming.CharacterEllipsis; info.VerticalAlignment = VerticalAlignment.Center; info.Margin = new Thickness(16, 0, 0, 0);
-        info.ToolTip = details is null ? where : details + Environment.NewLine + where;
-        summary.Children.Add(info);
-        panel.Children.Add(summary);
+        if (title.IsMovie)
+        {
+            if (details is not null) { var explain = Line(details); explain.Margin = new Thickness(0, 4, 0, 0); panel.Children.Add(explain); }
+            var files = Line(where); files.Margin = new Thickness(0, 4, 0, 0); panel.Children.Add(files);
+        }
+        else
+        {
+            var info = Line(details is null ? where : details + "   ·   " + where);
+            info.TextWrapping = TextWrapping.NoWrap; info.TextTrimming = TextTrimming.CharacterEllipsis; info.VerticalAlignment = VerticalAlignment.Center; info.Margin = new Thickness(16, 0, 0, 0);
+            info.ToolTip = details is null ? where : details + Environment.NewLine + where;
+            summary.Children.Add(info);
+            panel.Children.Add(summary);
+        }
         var actions = new List<FrameworkElement>();
         Button Action(string text, Func<Task> run, bool primary = false)
         {

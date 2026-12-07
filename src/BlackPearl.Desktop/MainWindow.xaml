@@ -524,8 +524,8 @@
      <!-- What a wanted show has and still needs, while browsing it: one line, over the show's actions. -->
      <ContentControl x:Name="WantedLibraryPanel" Visibility="Collapsed" Focusable="False" Margin="0,0,0,10"/>
      <!-- The show's actions, as one row of chips so its episodes start close under them. A wanted show adds its own
-          (WantedLibrary.cs). -->
-     <WrapPanel x:Name="ShowActions" Margin="0,0,0,8">
+          (WantedLibrary.cs). The row shows only while one of them does (SyncShowActions). -->
+     <WrapPanel x:Name="ShowActions" Margin="0,0,0,8" Visibility="Collapsed">
       <!-- Asks an acquisition plugin for the missing and upcoming episodes of the season being browsed. -->
       <Button x:Name="AcquireSeasonButton" Content="Acquire season" ContentTemplate="{StaticResource DownloadContent}" Click="AcquireSeasonClick" Visibility="Collapsed" Style="{StaticResource Chip}" ToolTip="Ask an acquisition plugin to get this season's missing episodes" AutomationProperties.Name="Acquire season"/>
       <!-- Auto-download: finds the new episodes of the show being browsed as they air, and downloads them after the user's OK. -->
