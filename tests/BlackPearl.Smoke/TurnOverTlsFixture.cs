@@ -27,21 +27,22 @@ static class TurnOverTlsFixture
     public static async Task Run(Action<bool, string> check)
     {
         string? bridged = null;
-        int? Port(string host, int port) { bridged = $"{host}:{port}"; return 50000; }
+        int? Port(string host, int port, bool tls) { bridged = $"{host}:{port}{(tls ? " tls" : "")}"; return 50000; }
         var routed = TurnOverTls.Route(Served, "", Port);
-        check(bridged == "turn.example.net:443", $"the bridge carries TURN over TLS on port 443 ({bridged})");
-        check(routed.SequenceEqual([Served[0], Served[1], Served[2], $"turn://{User}:{Pass}@127.0.0.1:50000?transport=udp"]),
-            "libjuice gets the STUN servers, the first UDP TURN server and the bridge: two TURN servers, its limit, so both are used");
+        check(bridged == "turn.example.net:443 tls", $"the bridge carries TURN over TLS on port 443 ({bridged})");
+        check(routed.SequenceEqual([Served[0], Served[1], Served[5], $"turn://{User}:{Pass}@127.0.0.1:50000?transport=udp"]),
+            "libjuice gets the STUN servers, the UDP TURN server on 443 and the bridge: two TURN servers, its limit, so both are used");
+        check(TurnOverTls.Route([Served[0], Served[2], Served[7]], "", Port)[1] == Served[2], "without one on 443, the first UDP TURN server is kept");
         check(TurnOverTls.Route(Served, "only", Port).SequenceEqual([Served[0], Served[1], $"turn://{User}:{Pass}@127.0.0.1:50000?transport=udp"]),
             "BLACKPEARL_TURN_TLS=only leaves the bridge as the only relay");
         check(TurnOverTls.Route(Served, "off", Port) == Served, "BLACKPEARL_TURN_TLS=off leaves the list as the server gave it");
-        check(TurnOverTls.Route(Served, "", (_, _) => null) == Served, "a bridge that can't start leaves the list as it was");
+        check(TurnOverTls.Route(Served, "", (_, _, _) => null) == Served, "a bridge that can't start leaves the list as it was");
         string[] stunOnly = ["stun:stun.example.net:3478"];
         check(TurnOverTls.Route(stunOnly, "", Port) == stunOnly, "a list without TURN over TCP or TLS is left as it was");
         check(TurnOverTls.Route(routed, "", Port).SequenceEqual(routed), "a list already routed isn't routed again");
         bridged = null;
         TurnOverTls.Route([Served[0], Served[2], Served[3]], "", Port);
-        check(bridged == "turn.example.net:3478", "without TLS, TURN over TCP is bridged");
+        check(bridged == "turn.example.net:3478", "without TLS, TURN over TCP is bridged, over plain TCP");
         bridged = null;
         TurnOverTls.Route([Served[0], "turns:turn.example.net:443?transport=tcp"], "", Port);
         check(bridged is null, "a TURN server without credentials isn't bridged");
@@ -114,7 +115,7 @@ static class TurnOverTlsFixture
     {
         using var standIn = new StandIn();
         var connects = 0;
-        var bridge = TurnBridge.Start("turn.example.net", 443, async (_, _, token) =>
+        var bridge = TurnBridge.Start("turn.example.net", 443, true, async (_, _, token) =>
         {
             Interlocked.Increment(ref connects);
             var client = new TcpClient(); await client.ConnectAsync(IPAddress.Loopback, standIn.Port, token);
@@ -161,15 +162,48 @@ static class TurnOverTlsFixture
         var r1 = await first.ReceiveAsync(timeout.Token); var r2 = await first.ReceiveAsync(timeout.Token);
         check(r1.Buffer.SequenceEqual(reply) && r2.Buffer.SequenceEqual(success),
             "what the server sends reaches the libjuice socket that made the connection, one datagram each, without padding");
+        // libjuice repeats a request whose answer it lost: the answer goes to it again, and the server isn't asked twice.
+        await first.SendAsync(authenticated, to);
+        var resent = await first.ReceiveAsync(timeout.Token);
+        await first.SendAsync(allocate, to);
+        await first.SendAsync(indication, to);
+        check(resent.Buffer.SequenceEqual(success) && (await Next()).Frame.SequenceEqual(indication),
+            "a request answered already gets its answer again, and an earlier one under its id that the server answered for the later one gets nothing");
 
         server.Dispose();
         await Task.Delay(300, timeout.Token);
-        await first.SendAsync(Stun(0x0003, 6), to);
+        await first.SendAsync(Stun(0x0004, 6), to);
         var again = await Next();
         check(again.Connection == 3 && Volatile.Read(ref connects) == 3, "when the server closes the connection, the next message opens a new one");
 
+        // A new libjuice socket on the port of one that closed starts with an Allocate under a new id.
+        NetworkStream third; lock (standIn.Connections) third = standIn.Connections[2];
+        await first.SendAsync(Stun(0x0003, 7), to);
+        var replaced = await Next();
+        var gone = await third.ReadAsync(new byte[1], timeout.Token);
+        check(replaced.Connection == 4 && gone == 0, "an Allocate under a new id gets a new connection, and the old one is closed");
+
+        // A plain TCP bridge, for a server without TURN over TLS, makes no TLS handshake.
+        var plain = TurnBridge.Start("127.0.0.1", standIn.Port, false);
+        await first.SendAsync(Stun(0x0003, 8), new IPEndPoint(IPAddress.Loopback, plain.LocalPort));
+        var direct = await Next();
+        check(direct.Connection == 5 && direct.Frame.SequenceEqual(Stun(0x0003, 8)), "TURN over TCP is bridged over plain TCP");
+
+        var (idle, check_) = (TurnBridge.Idle, TurnBridge.IdleCheck);
+        TurnBridge.Idle = TimeSpan.FromMilliseconds(400); TurnBridge.IdleCheck = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            await second.SendAsync(Stun(0x0004, 9), new IPEndPoint(IPAddress.Loopback, plain.LocalPort));
+            var quiet = await Next();
+            NetworkStream idler; lock (standIn.Connections) idler = standIn.Connections[quiet.Connection - 1];
+            var clock = Stopwatch.StartNew();
+            var closed = await idler.ReadAsync(new byte[1], timeout.Token);
+            check(closed == 0 && clock.ElapsedMilliseconds < 3000, $"a connection with nothing on it closes once idle ({clock.ElapsedMilliseconds} ms)");
+        }
+        finally { (TurnBridge.Idle, TurnBridge.IdleCheck) = (idle, check_); }
+
         var tries = 0;
-        var counting = TurnBridge.Start("turn.example.net", 443, (_, _, _) => { Interlocked.Increment(ref tries); return Task.FromException<Stream>(new SocketException((int)SocketError.ConnectionRefused)); });
+        var counting = TurnBridge.Start("turn.example.net", 443, true, (_, _, _) => { Interlocked.Increment(ref tries); return Task.FromException<Stream>(new SocketException((int)SocketError.ConnectionRefused)); });
         var counted = new IPEndPoint(IPAddress.Loopback, counting.LocalPort);
         for (var i = 0; i < 5; i++) { await first.SendAsync(Stun(0x0003, (byte)(10 + i)), counted); await second.SendAsync(Stun(0x0003, (byte)(20 + i)), counted); await Task.Delay(100, timeout.Token); }
         check(tries <= 2, $"after a failed connection the bridge waits before dialling again: {tries} tries for 10 requests from two sockets");
@@ -185,8 +219,8 @@ static class TurnOverTlsFixture
         await SocketMessages.SendAsync(socket, new("enter", Text: "TURN over TLS", Data: Wire.Serialize(new EnterRequest(RoomProtocol.Version, Temporary: true))), timeout.Token);
         var ice = Wire.Read<Welcome>((await SocketMessages.ReadAsync(socket, timeout.Token))!.Data!).IceServers;
         check(ice.Any(s => s.StartsWith("turns:")), "the room server hands out TURN over TLS");
-        var tlsOnly = TurnOverTls.Route(ice, "only", (host, port) => TurnBridge.Start(host, port).LocalPort);
-        var udpOnly = TurnOverTls.Route(ice, "off", (_, _) => null).Where(s => !s.StartsWith("turn") || s.Contains("transport=udp")).ToArray();
+        var tlsOnly = TurnOverTls.Route(ice, "only", (host, port, tls) => TurnBridge.Start(host, port, tls).LocalPort);
+        var udpOnly = TurnOverTls.Route(ice, "off", (_, _, _) => null).Where(s => !s.StartsWith("turn") || s.Contains("transport=udp")).ToArray();
         foreach (var (name, pc, phone) in new[] { ("PC over TLS, phone over UDP", tlsOnly, udpOnly), ("both over TLS", tlsOnly, tlsOnly) })
         {
             var clock = Stopwatch.StartNew();
