@@ -129,6 +129,22 @@ static class TurnOverTlsFixture
 
         var allocate = Stun(0x0003, 1);
         await first.SendAsync(allocate, to); await first.SendAsync(allocate, to);
+        // The server asks for credentials; a copy of the first Allocate that crosses the 401 gets nothing more, since
+        // libjuice would take a second 401 for a failed sign-in.
+        var first401 = await Next();
+        NetworkStream asked; lock (standIn.Connections) asked = standIn.Connections[0];
+        var unauthorized = Stun(0x0113, 1, 4);
+        await asked.WriteAsync(unauthorized, timeout.Token);
+        var got401 = await first.ReceiveAsync(timeout.Token);
+        await first.SendAsync(allocate, to);
+        using (var none = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
+        {
+            none.CancelAfter(300);
+            var again401 = false;
+            try { await first.ReceiveAsync(none.Token); again401 = true; } catch (OperationCanceledException) { }
+            check(first401.Frame.SequenceEqual(allocate) && got401.Buffer.SequenceEqual(unauthorized) && !again401,
+                "a repeat of a request the server refused gets nothing, not the refusal again");
+        }
         // The same Allocate again with credentials, as libjuice sends it after the server's 401, under the same id.
         var authenticated = Stun(0x0003, 1, 8);
         await first.SendAsync(authenticated, to);
@@ -136,8 +152,8 @@ static class TurnOverTlsFixture
         await first.SendAsync(refresh, to);
         var data = ChannelData(5);
         await first.SendAsync(data, to);
-        var a = await Next(); var a2 = await Next(); var b = await Next(); var c = await Next();
-        check(a.Frame.SequenceEqual(allocate) && b.Frame.SequenceEqual(refresh),
+        var a2 = await Next(); var b = await Next(); var c = await Next();
+        check(b.Frame.SequenceEqual(refresh),
             "a STUN request goes on the stream once, though libjuice sent it again while the connection was being made");
         check(a2.Frame.SequenceEqual(authenticated), "a request with new content under an id already sent goes on the stream");
         check(c.Frame.Length == 12 && c.Frame.AsSpan(0, 9).SequenceEqual(data) && c.Frame[9..].All(x => x == 0),

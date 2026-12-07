@@ -58,13 +58,14 @@ public static class TurnOverTls
     private static int? BridgePort(string host, int port, bool tls)
     {
         (string Host, int Port, bool Tls) key = (host.ToLowerInvariant(), port, tls);
-        var bridge = bridges.GetOrAdd(key, k => new(() =>
+        var starting = bridges.GetOrAdd(key, k => new(() =>
         {
             try { return TurnBridge.Start(k.Host, k.Port, k.Tls); }
             catch (Exception ex) { PlaybackDiagnostics.Failed("turn-bridge-failed", ex, new { stage = "start" }); return null; }
-        })).Value;
+        }));
+        var bridge = starting.Value;
         // A bridge that couldn't start is tried again for the next connection.
-        if (bridge is null) bridges.TryRemove(key, out _);
+        if (bridge is null) bridges.TryRemove(new KeyValuePair<(string, int, bool), Lazy<TurnBridge?>>(key, starting));
         return bridge?.LocalPort;
     }
 
@@ -236,9 +237,10 @@ internal sealed class TurnBridge
         return (BinaryPrimitives.ReadUInt128BigEndian(frame[4..20]), content.ToHashCode());
     }
 
-    // A STUN response's transaction id (success or error), or null for anything else.
-    internal static UInt128? Response(ReadOnlySpan<byte> message) =>
-        message.Length >= 20 && message[0] >> 6 == 0 && (BinaryPrimitives.ReadUInt16BigEndian(message) & 0x0100) != 0
+    // A STUN success response's transaction id, or null for anything else. Only successes are given again: libjuice
+    // takes a second 401 for the Allocate it already sent again with credentials as a failed sign-in, and drops the relay.
+    internal static UInt128? Success(ReadOnlySpan<byte> message) =>
+        message.Length >= 20 && message[0] >> 6 == 0 && (BinaryPrimitives.ReadUInt16BigEndian(message) & 0x0110) == 0x0100
             ? BinaryPrimitives.ReadUInt128BigEndian(message[4..20]) : null;
 
     private sealed class Upstream(TurnBridge bridge, IPEndPoint client, UInt128? allocate)
@@ -248,7 +250,7 @@ internal sealed class TurnBridge
         private readonly CancellationTokenSource lifetime = new();
         private string? closedFor;
         // libjuice retransmits requests that go unanswered, as over UDP; on a stream they must be sent once, and a second
-        // Allocate would only be refused. When the answer to one has come, a repeat of it means the answer didn't reach
+        // Allocate would only be refused. When the server has accepted one, a repeat of it means the answer didn't reach
         // libjuice, so it is sent to libjuice again.
         private readonly HashSet<(UInt128, int)> requests = [];
         private readonly Queue<(UInt128, int)> requestOrder = new();
@@ -395,7 +397,7 @@ internal sealed class TurnBridge
                     if (!await Fill(stream, buffer.AsMemory(4, padded - 4), token)) return "server";
                     counted(padded);
                     Volatile.Write(ref active, Environment.TickCount64);
-                    if (Response(buffer.AsSpan(0, size)) is { } id)
+                    if (Success(buffer.AsSpan(0, size)) is { } id)
                         lock (requests)
                             if (lastRequest.TryGetValue(id, out var request)) responses[request] = buffer[..size];
                     try { await bridge.socket.SendToAsync(buffer.AsMemory(0, size), SocketFlags.None, client, token); }
