@@ -174,6 +174,7 @@ internal sealed class PhoneHostProcess(LibraryStore library)
     private IReadOnlyList<LibraryFolder> folders = [];
     private string[] exclusions = [];
     private readonly HashSet<string> acquiring = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Task> pluginRuns = [];
     private readonly List<FileSystemWatcher> watchers = [];
     private DispatcherTimer? scanDelay;
     private Task? scan;
@@ -282,8 +283,10 @@ internal sealed class PhoneHostProcess(LibraryStore library)
         reload.Start();
         Dispatcher.Run();
         watch.Stop(); reload.Stop();
-        // A scan stops at its next file once the host ends; it finishes writing before the process exits.
+        // A scan stops at its next file once the host ends, and a plugin is stopped; both finish before the process exits,
+        // so neither is left half done or running on its own.
         try { scan?.Wait(TimeSpan.FromSeconds(10)); } catch (AggregateException) { }
+        try { Task.WaitAll([.. pluginRuns], TimeSpan.FromSeconds(10)); } catch (AggregateException) { }
     }
 
     // Downloads what a phone asked for, as the window's Acquire does, and scans once the plugin is done: the watchers
@@ -292,16 +295,18 @@ internal sealed class PhoneHostProcess(LibraryStore library)
     {
         var key = plugin.Id + "\n" + request.Scope + "\n" + request.Name;
         if (!acquiring.Add(key)) return new(false, $"{plugin.Name} is already working on {request.Name}.");
+        var run = Task.Run(() => ContentAcquisition.RunAsync(plugin, request, lifetime.Token));
+        pluginRuns.Add(run);
         try
         {
-            var result = await Task.Run(() => ContentAcquisition.RunAsync(plugin, request, lifetime.Token));
+            var result = await run;
             PlaybackDiagnostics.Record("phone-host-acquire", new { success = result.Success });
             if (result.Success) ScanSoon();
             return result with { Message = SavedAcquisition.Text(request, result) };
         }
         // BlackPearl opened and takes the phones over; the plugin was stopped, as when BlackPearl closes during one.
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return new(false, "BlackPearl opened on the PC. Try again."); }
-        finally { acquiring.Remove(key); }
+        finally { acquiring.Remove(key); pluginRuns.Remove(run); }
     }
 
     // Adds a title a phone looked up, as the window's Add title does, and gives the item the phone opens.
@@ -348,7 +353,8 @@ internal sealed class PhoneHostProcess(LibraryStore library)
         if (ending) return;
         if (scan is not null) { scanAgain = true; return; }
         // Off the dispatcher, so the scan completes even once the dispatcher has shut down and Run waits for it.
-        var running = Task.Run(() => library.ScanAsync(folders, null, lifetime.Token, exclusions));
+        // A folder that's offline keeps its files as they were: nothing here would make them available again once it's back.
+        var running = Task.Run(() => library.ScanAsync(folders, null, lifetime.Token, exclusions, keepOffline: true));
         scan = running;
         try
         {
