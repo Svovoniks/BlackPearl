@@ -84,10 +84,11 @@ static class WantedLibraryChecks
         var panel = (ContentControl)window.FindName("WantedLibraryPanel");
         Until(() => panel.Visibility == Visibility.Visible);
         var texts = Logical<TextBlock>(panel.Content!).Select(x => x.Text).ToArray();
-        var buttons = Logical<Button>(panel.Content!).Select(x => x.Content as string).OfType<string>().ToArray();
+        // The show's actions sit in the row with Acquire and Auto-download.
+        var buttons = Logical<Button>((DependencyObject)window.FindName("ShowActions")).Where(x => x.Visibility == Visibility.Visible).Select(x => x.Content as string).OfType<string>().ToArray();
         check(panel.Visibility == Visibility.Visible && texts.Any(x => x.StartsWith("0 of 4 tracked episodes on disk · 1 upcoming")) && texts.Any(x => x.StartsWith("Next up · S1E1")),
             "a wanted show's page shows what is on disk and what is next");
-        check(buttons.Contains("Link a folder…") && buttons.Contains("Rescan now") && buttons.Contains("Edit seasons") && buttons.Contains("Remove from library") && buttons.Any(x => x.StartsWith("Track Specials")),
+        check(buttons.Contains("Link a folder…") && ((Button)window.FindName("RescanButton")).Visibility == Visibility.Visible && buttons.Contains("Edit seasons") && buttons.Contains("Remove from library") && buttons.Any(x => x.StartsWith("Track Specials")),
             "a wanted show can link a folder, rescan, edit or track seasons and be removed");
         store.SaveWanted(store.Wanted(show.Id)! with { Candidate = new("elsewhere", Path.Combine(directory, "Wanted Check Show"), "The files have no year to confirm it") });
         Await(Call("RefreshLibrary"));

@@ -112,76 +112,100 @@ public partial class MainWindow
     {
         if (WantedLibraryPanel is null || WantedDetailPanel is null) return;
         var showKey = GuestLibrary || browseSeries is null || browseSeason is not null ? null : items.FirstOrDefault(x => LibraryIdentity.InShow(x, browseSeries, browseKind)) is { } member ? LibraryIdentity.ShowKey(member) : null;
-        Present(WantedLibraryPanel, showKey is null ? null : wanted.GetValueOrDefault(showKey));
+        Present(WantedLibraryPanel, showKey is null ? null : wanted.GetValueOrDefault(showKey), ShowActions);
         Present(WantedDetailPanel, !GuestLibrary && selected is { Series: null } item ? wanted.GetValueOrDefault(item.Id) : null);
     }
     // Library updates arrive often during scans; the panel is rebuilt only when what it shows changed, so focus stays put.
-    private void Present(ContentControl host, WantedTitle? title)
+    // On a show's page its actions join the row that holds Acquire and Auto-download (ShowActions); a film's page keeps them
+    // under its line.
+    private static readonly object WantedAction = new();
+    private void Present(ContentControl host, WantedTitle? title, Panel? actionRow = null)
     {
         var progress = title is null ? null : WantedProgress(title);
         var key = title is null ? null : Wire.Serialize(title) + Wire.Serialize(progress! with { NextUp = null }) + progress!.NextUp?.Id +
             items.FirstOrDefault(x => !x.IsVirtual && (title.IsMovie ? x.Id == title.Id : x.Series is not null && LibraryIdentity.ShowKey(x) == title.Id))?.Path;
         if (host.Tag as string == key && (key is null) == (host.Content is null)) return;
-        host.Tag = key; host.Content = title is null ? null : WantedPanel(title);
+        host.Tag = key;
+        if (actionRow is not null)
+            foreach (var old in actionRow.Children.OfType<FrameworkElement>().Where(x => x.Tag == WantedAction).ToArray()) actionRow.Children.Remove(old);
+        if (title is null) host.Content = null;
+        else
+        {
+            var (summary, actions) = WantedPanel(title);
+            if (actionRow is not null) { foreach (var action in actions) { action.Tag = WantedAction; actionRow.Children.Add(action); } host.Content = summary; }
+            else
+            {
+                var row = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) }; foreach (var action in actions) row.Children.Add(action);
+                var stack = new StackPanel(); stack.Children.Add(summary); stack.Children.Add(row); host.Content = stack;
+            }
+        }
         host.Visibility = title is null ? Visibility.Collapsed : Visibility.Visible;
     }
-    private FrameworkElement WantedPanel(WantedTitle title)
+    // One line, so the page's episodes start close under it: what is on disk, what comes next and where the files are. Text
+    // that does not fit is cut short, with all of it in its tooltip. The actions come back as chips for the caller's row.
+    private (FrameworkElement Summary, List<FrameworkElement> Actions) WantedPanel(WantedTitle title)
     {
         var progress = WantedProgress(title);
         var panel = new StackPanel();
-        var border = new Stone { Child = panel, Style = (Style)FindResource("Card"), Margin = new Thickness(0) };
-        AutomationProperties.SetName(border, "Wanted title");
+        AutomationProperties.SetName(panel, "Wanted title");
         TextBlock Line(string text, bool muted = true, double size = 13) { var line = new TextBlock { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap }; if (muted) line.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); return line; }
+        var summary = new DockPanel();
+        void Heading(string text)
+        {
+            var heading = Line(text, muted: false, size: 14); heading.TextWrapping = TextWrapping.NoWrap; heading.FontWeight = FontWeights.SemiBold; heading.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(heading, Dock.Left); summary.Children.Add(heading);
+        }
+        string? details = null;
         if (!title.IsMovie)
         {
             var total = progress.OnDisk + progress.Missing + progress.Upcoming;
-            var heading = Line($"{progress.OnDisk} of {total} tracked {(total == 1 ? "episode" : "episodes")} on disk" + (progress.Upcoming > 0 ? $" · {progress.Upcoming} upcoming" : ""), muted: false, size: 14);
-            heading.FontWeight = FontWeights.SemiBold; panel.Children.Add(heading);
-            var bar = new ProgressBar { Maximum = Math.Max(1, total), Value = progress.OnDisk, Height = 4, MaxWidth = 420, HorizontalAlignment = HorizontalAlignment.Left, Width = 420, Margin = new Thickness(0, 8, 0, 8), Style = (Style)FindResource("CardProgress") };
-            AutomationProperties.SetName(bar, "Episodes on disk"); panel.Children.Add(bar);
+            Heading($"{progress.OnDisk} of {total} tracked {(total == 1 ? "episode" : "episodes")} on disk" + (progress.Upcoming > 0 ? $" · {progress.Upcoming} upcoming" : ""));
+            var bar = new ProgressBar { Maximum = Math.Max(1, total), Value = progress.OnDisk, Height = 4, Width = 120, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0), Style = (Style)FindResource("CardProgress") };
+            AutomationProperties.SetName(bar, "Episodes on disk"); DockPanel.SetDock(bar, Dock.Left); summary.Children.Add(bar);
             if (progress.NextUp is { } next)
-                panel.Children.Add(Line($"Next up · S{next.Season}E{next.Episode}" + (string.IsNullOrWhiteSpace(next.EpisodeTitle) ? "" : $" “{next.EpisodeTitle}”") + (progress.NextUpStatus is { } status ? " · " + status : "")));
+                details = $"Next up · S{next.Season}E{next.Episode}" + (string.IsNullOrWhiteSpace(next.EpisodeTitle) ? "" : $" “{next.EpisodeTitle}”") + (progress.NextUpStatus is { } status ? " · " + status : "");
         }
         else
         {
             var release = DateOnly.TryParse(title.ReleaseDate, out var day) ? day.ToString("MMM d, yyyy", System.Globalization.CultureInfo.CurrentCulture) : null;
-            var heading = Line(progress.Upcoming > 0 ? release is null ? "Upcoming · no file yet" : $"Comes out {release} · no file yet" : "Missing · no file yet", muted: false, size: 14);
-            heading.FontWeight = FontWeights.SemiBold; panel.Children.Add(heading);
-            if (progress.Upcoming > 0) panel.Children.Add(Line("It shows as Missing after release until a scan finds its file."));
+            Heading(progress.Upcoming > 0 ? release is null ? "Upcoming · no file yet" : $"Comes out {release} · no file yet" : "Missing · no file yet");
+            if (progress.Upcoming > 0) details = "It shows as Missing after release until a scan finds its file.";
         }
-        var actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var location = items.FirstOrDefault(x => !x.IsVirtual && (title.IsMovie ? x.Id == title.Id : LibraryIdentity.ShowKey(x) == title.Id && x.Series is not null));
+        var where = location is null ? "No files yet. They're picked up automatically when a scan finds them in your library folders." : "Files: " + WantedTitles.Location([location]);
+        var info = Line(details is null ? where : details + "   ·   " + where);
+        info.TextWrapping = TextWrapping.NoWrap; info.TextTrimming = TextTrimming.CharacterEllipsis; info.VerticalAlignment = VerticalAlignment.Center; info.Margin = new Thickness(16, 0, 0, 0);
+        info.ToolTip = details is null ? where : details + Environment.NewLine + where;
+        summary.Children.Add(info);
+        panel.Children.Add(summary);
+        var actions = new List<FrameworkElement>();
         Button Action(string text, Func<Task> run, bool primary = false)
         {
-            var button = new Button { Content = text, Margin = new Thickness(0, 0, 8, 8) };
-            if (primary) button.SetResourceReference(StyleProperty, "Primary");
+            var button = new Button { Content = text };
+            button.SetResourceReference(StyleProperty, "Chip");
+            if (primary) { Pebble.SetLit(button, true); button.FontWeight = FontWeights.SemiBold; }
             button.Click += async (_, _) => await Guard(run);
-            actions.Children.Add(button); return button;
+            actions.Add(button); return button;
         }
         Action(title.IsMovie ? "Link a file or folder…" : "Link a folder…", () => LinkFolder(title), primary: progress.OnDisk == 0).ToolTip = "Choose where this title's files are";
-        Action("Rescan now", Scan).ToolTip = "Check your folders for new videos";
+        // A show's page has Rescan in the library's header right above; a film's details have none.
+        if (title.IsMovie) Action("Rescan now", Scan).ToolTip = "Check your folders for new videos";
         if (!title.IsMovie) Action("Edit seasons", () => EditWantedSeasons(title));
         Action(progress.OnDisk == 0 ? "Remove from library" : "Stop tracking", () => RemoveWanted(title)).ToolTip = progress.OnDisk == 0
             ? "Remove this title and its placeholders" : "Keep the files here and stop showing missing episodes";
-        panel.Children.Add(actions);
-        var location = items.FirstOrDefault(x => !x.IsVirtual && (title.IsMovie ? x.Id == title.Id : LibraryIdentity.ShowKey(x) == title.Id && x.Series is not null));
-        panel.Children.Add(Line(location is null ? "No files yet. They're picked up automatically when a scan finds them in your library folders." : "Files: " + WantedTitles.Location([location])));
+        // Seasons left out of tracking can be added back from the same row.
         var untracked = (title.KnownSeasons ?? []).Where(s => !title.Seasons.Contains(s.Number)).OrderBy(s => s.Number == 0 ? int.MaxValue : s.Number).ToArray();
-        if (untracked.Length > 0)
+        foreach (var season in untracked)
         {
-            var seasons = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
-            AutomationProperties.SetName(seasons, "Seasons not tracked");
-            foreach (var season in untracked)
-            {
-                var button = AddTitleDialog.Dashed($"Track {AddTitleDialog.SeasonName(season.Number)} · {season.Episodes} {(season.Episodes == 1 ? "episode" : "episodes")}");
-                button.ToolTip = "Its episodes aren't counted as missing";
-                button.Click += async (_, _) => await Guard(() => SetWantedSeasons(title, title.Seasons.Append(season.Number).ToArray(), title.AddNewSeasons));
-                seasons.Children.Add(button);
-            }
-            panel.Children.Add(seasons);
+            var button = AddTitleDialog.Dashed($"Track {AddTitleDialog.SeasonName(season.Number)} · {season.Episodes} {(season.Episodes == 1 ? "episode" : "episodes")}");
+            button.Height = 32; button.MinHeight = 0; button.FontSize = 13; button.Margin = new Thickness(0, 0, 6, 6);
+            button.ToolTip = "Its episodes aren't counted as missing";
+            button.Click += async (_, _) => await Guard(() => SetWantedSeasons(title, title.Seasons.Append(season.Number).ToArray(), title.AddNewSeasons));
+            actions.Add(button);
         }
         if (title.Candidate is { } candidate)
         {
-            var banner = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 10, 14, 10), Margin = new Thickness(0, 14, 0, 0) };
+            var banner = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 10, 14, 10), Margin = new Thickness(0, 10, 0, 0) };
             banner.SetResourceReference(Border.BackgroundProperty, "AccentSoft");
             var row = new DockPanel();
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -198,7 +222,7 @@ public partial class MainWindow
             AutomationProperties.SetName(banner, "Possible files"); AutomationProperties.SetLiveSetting(banner, AutomationLiveSetting.Polite);
             panel.Children.Add(banner);
         }
-        return border;
+        return (panel, actions);
     }
 
     // The folder joins the title. One outside the library folders becomes a library folder first, since only those are scanned.
