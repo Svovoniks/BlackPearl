@@ -40,8 +40,9 @@ public static class LibraryCatalog
         .Where(x => !x.IsVirtual).OrderBy(x => displaySpecials && x.Season == 0 ? x.AirsBeforeSeason ?? x.AirsAfterSeason ?? 0 : x.Season ?? int.MaxValue)
         .ThenBy(x => displaySpecials && x.Season == 0 && (x.AirsBeforeSeason is not null || x.AirsAfterSeason is not null)
             ? x.AirsBeforeSeason is not null ? (x.AirsBeforeEpisode ?? 1) - 0.5 : double.MaxValue : x.Episode ?? int.MaxValue).ThenBy(x => x.Path);
-    public static List<LibraryCard> Search(IEnumerable<MediaItem> source, string query, string? series = null, string? kind = null, int? season = null, CancellationToken cancellation = default, bool displaySpecials = false, string? preferVersion = null) =>
-        Browse(source, series, kind, season, cancellation, displaySpecials, preferVersion).Where(card =>
+    public static List<LibraryCard> Search(IEnumerable<MediaItem> source, string query, string? series = null, string? kind = null, int? season = null, CancellationToken cancellation = default, bool displaySpecials = false, string? preferVersion = null,
+        IReadOnlyDictionary<string, string>? versionLabels = null) =>
+        Browse(source, series, kind, season, cancellation, displaySpecials, preferVersion, versionLabels).Where(card =>
         {
             cancellation.ThrowIfCancellationRequested();
             return string.IsNullOrWhiteSpace(query) || new[] { card.DisplayTitle, card.Caption, card.Media.Title, card.Media.Path }
@@ -58,7 +59,8 @@ public static class LibraryCatalog
         ? [item.Poster, item.EpisodePoster, item.GeneratedEpisodePoster, item.SeasonPoster, item.SeriesPoster]
         : [item.EpisodePoster, item.GeneratedEpisodePoster, item.SeasonPoster, item.SeriesPoster, item.Poster], cancellation);
     // One file per episode. A preferred version name, such as "Color", picks that release wherever an episode has several.
-    public static IEnumerable<MediaItem> PreferredFiles(IEnumerable<MediaItem> source, string? preferVersion = null)
+    // versionLabels names the releases of files that have no paths to read them from (EpisodeVersionLabels).
+    public static IEnumerable<MediaItem> PreferredFiles(IEnumerable<MediaItem> source, string? preferVersion = null, IReadOnlyDictionary<string, string>? versionLabels = null)
     {
         var all = source as IReadOnlyCollection<MediaItem> ?? source.ToArray();
         var preferred = new HashSet<string>();
@@ -67,7 +69,7 @@ public static class LibraryCatalog
                 .GroupBy(x => (Show: LibraryIdentity.ShowKey(x), x.Season, x.Episode, x.EpisodeEnd)).Where(g => g.Count() > 1))
             {
                 var versions = group.ToArray();
-                foreach (var version in versions.Where(v => VersionLabel(v, versions).Equals(preferVersion, StringComparison.OrdinalIgnoreCase))) preferred.Add(version.Id);
+                foreach (var version in versions.Where(v => Label(v, versions, versionLabels).Equals(preferVersion, StringComparison.OrdinalIgnoreCase))) preferred.Add(version.Id);
             }
         var covered = new HashSet<string>();
         foreach (var item in all.OrderBy(x => x.IsVirtual).ThenByDescending(x => x.Available).ThenByDescending(x => preferred.Contains(x.Id))
@@ -81,7 +83,8 @@ public static class LibraryCatalog
             yield return item;
         }
     }
-    public static List<LibraryCard> Browse(IEnumerable<MediaItem> source, string? series = null, string? kind = null, int? season = null, CancellationToken cancellation = default, bool displaySpecials = false, string? preferVersion = null)
+    public static List<LibraryCard> Browse(IEnumerable<MediaItem> source, string? series = null, string? kind = null, int? season = null, CancellationToken cancellation = default, bool displaySpecials = false, string? preferVersion = null,
+        IReadOnlyDictionary<string, string>? versionLabels = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var items = source.Where(item => !item.IsExtra).Select(item => { cancellation.ThrowIfCancellationRequested(); return item; }).ToArray();
@@ -129,11 +132,11 @@ public static class LibraryCatalog
                     Existing(g.Select(x => x.SeasonPoster).Concat(g.Select(x => x.SeriesPoster)).Concat(g.Select(x => x.Poster)), cancellation), g.First(), "season", g.Key, Status: status);
             }).ToList();
         var seasonItems = episodes.Where(x => (x.Season ?? -1) == season || SeasonExtra(x, season) || displaySpecials && season > 0 && x.Season == 0 && (x.AirsBeforeSeason == season || x.AirsAfterSeason == season)).ToArray();
-        return PreferredFiles(seasonItems, preferVersion).OrderBy(x => x.Season == 0 && season > 0 ? x.AirsBeforeSeason == season ? (x.AirsBeforeEpisode ?? 1) - 0.5 : double.MaxValue : x.Episode ?? int.MaxValue)
+        return PreferredFiles(seasonItems, preferVersion, versionLabels).OrderBy(x => x.Season == 0 && season > 0 ? x.AirsBeforeSeason == season ? (x.AirsBeforeEpisode ?? 1) - 0.5 : double.MaxValue : x.Episode ?? int.MaxValue)
             .ThenBy(x => x.IsBonus ? x.BonusOrder : -1).ThenBy(x => x.Path).Select(x =>
             {
                 var versions = Versions(seasonItems, x);
-                var version = versions.Length > 1 ? VersionLabel(x, versions) : null;
+                var version = versions.Length > 1 ? Label(x, versions, versionLabels) : null;
                 return new LibraryCard(x.Episode is not null ? x.EpisodeDisplayTitle : x.IsBonus && !string.IsNullOrWhiteSpace(x.EpisodeTitle) ? x.EpisodeTitle : Path.GetFileNameWithoutExtension(x.Path),
                     x.Caption + (x.IsVirtual ? DateOnly.TryParse(x.AirDate, out var date) && date > DateOnly.FromDateTime(DateTime.UtcNow) ? " · Upcoming" : " · Missing" : x.Available ? "" : " · Unavailable") +
                     (version is null ? "" : $" · {version} · {versions.Length} versions"),
@@ -264,6 +267,26 @@ public static class LibraryCatalog
         var tokens = paths.ToDictionary(p => p.Key, p => Tokens(p.Value));
         var unique = tokens[item.Id].Where(token => tokens.All(other => other.Key == item.Id || !other.Value.Contains(token, StringComparer.OrdinalIgnoreCase))).Take(3).ToArray();
         return unique.Length > 0 ? string.Join(" ", unique) : Path.GetFileNameWithoutExtension(item.Path);
+    }
+    // A release's name from labels worked out where the files' paths are known, otherwise from its own path.
+    private static string Label(MediaItem item, IReadOnlyCollection<MediaItem> versions, IReadOnlyDictionary<string, string>? labels) =>
+        labels?.GetValueOrDefault(item.Id) ?? VersionLabel(item, versions);
+    // The release name of each file of a show whose episode the files hold more than once, by file id: what the Version
+    // pills of that episode's page call it, and what the show's version: setting holds once it is chosen. For a listing
+    // whose files carry no paths (SharedLibrary), worked out from the library's own files.
+    // The files a show's release names are read from: all of its episodes' files, available or not.
+    public static IEnumerable<MediaItem> ShowFiles(IEnumerable<MediaItem> source, string showKey) =>
+        source.Where(x => !x.IsVirtual && !x.IsExtra && x.Series is not null && LibraryIdentity.ShowKey(x) == showKey);
+    public static Dictionary<string, string> EpisodeVersionLabels(IEnumerable<MediaItem> files)
+    {
+        var labels = new Dictionary<string, string>();
+        foreach (var group in files.Where(x => !x.IsVirtual && x.Series is not null && x.Season is not null && x.Episode is not null && x.NumberingConflict is null)
+            .GroupBy(x => (Show: LibraryIdentity.ShowKey(x), x.Season, x.Episode, x.EpisodeEnd)).Where(g => g.Count() > 1))
+        {
+            var versions = group.ToArray();
+            foreach (var version in versions) labels[version.Id] = VersionLabel(version, versions);
+        }
+        return labels;
     }
     private static string? FilmLabel(MediaItem item, IReadOnlyCollection<MediaItem> versions)
     {

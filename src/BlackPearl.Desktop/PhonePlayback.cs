@@ -20,6 +20,7 @@ public partial class MainWindow
         PlaysHere = id => room is null && playingItem?.Id == id && HasMediaPlayback && WantsMediaPlayback,
         ProgressSaved = PhoneProgressSaved,
         ContinueChanged = RefreshHome,
+        VersionChosen = () => { FilterLibrary(); RefreshHome(); },
         // The phone remote starts before the library has loaded; until then the library would look empty to phones.
         Ready = libraryReady.Task,
     };
