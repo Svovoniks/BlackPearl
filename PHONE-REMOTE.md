@@ -414,7 +414,7 @@ without `hidden` it is taken out. The PC answers `{"type":"done","request":<n>}`
 When the library holds several files of one episode, such as a 1080p and a 720p release in two folders, or a colour and
 a black-and-white one, they are versions of it. The PC names each by the words that tell it apart from the others (its
 Version pills on an episode's page), and remembers one per show: its seasons list that release of each episode, and
-Next and a show's episode order follow it. A PC whose welcome lists `versions` (from 0.3.188) lets the phone choose it.
+Next and a show's episode order follow it. A PC whose welcome lists `versions` (from 0.3.189) lets the phone choose it.
 
 Phone → PC: `{"type":"versions","request":<n>,"id":"…","season":1}`, with the `id` of an entry of the show (a show's,
 season's or episode's) and, for one season's, its number. The PC answers
