@@ -9,8 +9,7 @@ namespace BlackPearl.Desktop;
 public partial class MainWindow
 {
     // The window also has a player, whose Shuffle a phone can turn on, whose tracks it can change and whose sound it can
-    // play (PhoneSound.cs); the phone host (PhoneHost.cs) has none.
-    // It also has the acquisition plugins and the metadata token that Acquire and Add titles need (PhoneTitles.cs).
+    // play (PhoneSound.cs); the phone host (PhoneHost.cs) has none. Both offer Acquire and Add titles (PhoneTitles.cs).
     private static readonly string[] PhoneFeatures = [.. PhoneLibrary.Features, "shuffle", "tracks", "sound", .. PhoneTitles.Features];
     private PhoneLibrary? phoneLibrary;
     // The title of the video a phone took over, which the empty player names; see RefreshPlayerEmpty.

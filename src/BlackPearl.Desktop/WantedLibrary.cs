@@ -55,15 +55,7 @@ public partial class MainWindow
     // Adds a title the Add title dialog, or a phone's Add titles, settled on; and what to say about it.
     private async Task<(WantedTitle Title, string Text)> AddWanted(AddTitleChoice choice)
     {
-        var match = choice.Match!;
-        var title = WantedTitles.FromMatch(match, choice.Kind, choice.Tracked ?? [], choice.AddNewSeasons, choice.Poster, choice.Seasons);
-        title = await Task.Run(() =>
-        {
-            var added = WantedTitles.Add(library, App.DataDirectory, title, choice.Seasons ?? [], choice.WatchedThrough, choice.Seen);
-            // Files already in the library may be this title, filed under another name.
-            WantedTitles.Attach(library, App.DataDirectory);
-            return added;
-        });
+        var title = await AddedTitles.AddAsync(library, App.DataDirectory, choice);
         watchedState.Clear();
         await RefreshLibrary();
         var progress = WantedProgress(title);
@@ -78,11 +70,7 @@ public partial class MainWindow
         if (GuestLibrary) return null;
         var (title, text) = await AddWanted(choice);
         SetStatus(text + " from your phone"); InAppDialog.Toast(this, text + " from your phone", TimeSpan.FromSeconds(6));
-        // A film whose file was already here is done, and the file stands for it.
-        if (title.IsMovie && !wanted.ContainsKey(title.Id))
-            return items.FirstOrDefault(x => x.Series is null && !x.IsVirtual && LibraryIdentity.ProviderId(x, title.Provider) == title.ProviderId.ToString());
-        return items.Where(x => !x.IsExtra && (title.IsMovie ? x.Id == title.Id : x.Series is not null && LibraryIdentity.ShowKey(x) == title.Id))
-            .OrderBy(x => x.IsVirtual).FirstOrDefault();
+        return AddedTitles.Entry(title, items, wanted.ContainsKey(title.Id));
     }
     private void OpenWanted(WantedTitle title)
     {
@@ -276,5 +264,31 @@ public partial class MainWindow
         if (lines.Count == 0) return;
         if (lines.Count > 0) watchedState.Clear();
         InAppDialog.Toast(this, string.Join("\n", lines.Take(4)) + (lines.Count > 4 ? $"\n{lines.Count - 4} more" : ""), TimeSpan.FromSeconds(8));
+    }
+}
+
+// Adding a title, as the window's Add title and a phone's Add titles do; the phone host (PhoneHost.cs) adds them too.
+internal static class AddedTitles
+{
+    public static Task<WantedTitle> AddAsync(LibraryStore library, string dataDirectory, AddTitleChoice choice)
+    {
+        var title = WantedTitles.FromMatch(choice.Match!, choice.Kind, choice.Tracked ?? [], choice.AddNewSeasons, choice.Poster, choice.Seasons);
+        return Task.Run(() =>
+        {
+            var added = WantedTitles.Add(library, dataDirectory, title, choice.Seasons ?? [], choice.WatchedThrough, choice.Seen);
+            // Files already in the library may be this title, filed under another name.
+            WantedTitles.Attach(library, dataDirectory);
+            return added;
+        });
+    }
+
+    // The library item that stands for a title just added, for a phone to open: the wanted show's or film's, or, for a
+    // film whose file was already here (so it is no longer wanted), that file.
+    public static MediaItem? Entry(WantedTitle title, IReadOnlyList<MediaItem> items, bool stillWanted)
+    {
+        if (title.IsMovie && !stillWanted)
+            return items.FirstOrDefault(x => x.Series is null && !x.IsVirtual && LibraryIdentity.ProviderId(x, title.Provider) == title.ProviderId.ToString());
+        return items.Where(x => !x.IsExtra && (title.IsMovie ? x.Id == title.Id : x.Series is not null && LibraryIdentity.ShowKey(x) == title.Id))
+            .OrderBy(x => x.IsVirtual).FirstOrDefault();
     }
 }

@@ -159,7 +159,9 @@ internal static class PhoneHost
     }
 }
 
-// The phone host's link, library and icon, on one dispatcher thread.
+// The phone host's link, library and icon, on one dispatcher thread. Phones get what's missing here as from the window:
+// Acquire runs the PC's acquisition plugins and Add titles looks titles up (PhoneTitles.cs), and the host scans the
+// library folders when files arrive in them, as the window does, so what a phone asked for shows up on it.
 internal sealed class PhoneHostProcess(LibraryStore library)
 {
     private readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
@@ -169,15 +171,36 @@ internal sealed class PhoneHostProcess(LibraryStore library)
     private PhoneLibrary? phoneLibrary;
     private TrayIcon? tray;
     private bool ending;
+    private IReadOnlyList<LibraryFolder> folders = [];
+    private string[] exclusions = [];
+    private readonly HashSet<string> acquiring = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<FileSystemWatcher> watchers = [];
+    private DispatcherTimer? scanDelay;
+    private Task? scan;
+    private bool scanAgain;
+
+    private T Saved<T>(string key, T fallback)
+    {
+        try { return library.Setting(key) is { } json ? Wire.Read<T>(json) ?? fallback : fallback; }
+        catch (JsonException) { return fallback; }
+    }
 
     public void Run()
     {
         PlaybackDiagnostics.Record("phone-host-start", new { version = PhoneRemoteSettings.AppVersion });
         items = library.All();
+        folders = Saved<List<LibraryFolder>>("folders", []);
+        exclusions = Saved<string[]>("exclusions", []);
+        // What Acquire and Add titles need, read as the hourly auto-download check reads them (BackgroundFollow).
+        var plugins = ContentAcquisition.Discover(Program.PluginsDirectory).Plugins;
+        string token;
+        try { token = MetadataCredential.Load(Program.DataDirectory); }
+        catch (Exception ex) when (ex is Win32Exception or ArgumentException) { token = ""; }
+        ServerSettings.ConfigureTmdbRelay(library);
         var link = remote = new PhoneRemoteHost(new PhoneRemoteOptions
         {
             Server = PhoneRemoteSettings.Server(library), HostKey = PhoneRemoteSettings.HostKey(library)!, PcName = PhoneRemoteSettings.PcName,
-            Store = new LibraryPhoneStore(library), CanStart = PhoneRemoteSettings.PhonesCanStart(library), Features = PhoneLibrary.Features,
+            Store = new LibraryPhoneStore(library), CanStart = PhoneRemoteSettings.PhonesCanStart(library), Features = [.. PhoneLibrary.Features, .. PhoneTitles.Features],
             AppVersion = PhoneRemoteSettings.AppVersion,
             // The app hands the port over as it closes, before it starts this host.
             Lan = PhoneRemoteSettings.Lan(library, () => PhoneHost.AppOpen),
@@ -204,6 +227,14 @@ internal sealed class PhoneHostProcess(LibraryStore library)
             Play = PlayOnPc,
         };
         phoneLibrary.Attach(link);
+        new PhoneTitles(library, phoneLibrary, () => remote, action => dispatcher.BeginInvoke(action), lifetime.Token)
+        {
+            Items = () => items, Folders = () => folders, Plugins = () => plugins, Saved = (plugin, request) => SavedAcquisition.Options(library, plugin, request),
+            Acquire = RunAcquisition, Add = AddTitle,
+            Search = (query, ct) => MetadataIdentification.SearchAsync(library, new MediaItem("add-title", "", query, "Mixed"), query, token, ct),
+            Details = (match, ct) => WantedTitles.DetailsAsync(library, match, token, ct),
+            Poster = (match, ct) => MetadataIdentification.PosterAsync(match, Program.DataDirectory, token, ct),
+        }.Attach(link);
         // Nothing plays here: the remote's buttons have nothing to control until BlackPearl opens.
         var volume = int.TryParse(library.Setting("volume"), out var saved) ? Math.Clamp(saved, 0, 100) : 100;
         link.CurrentState = () => new RemoteState(false, Volume: volume);
@@ -227,6 +258,9 @@ internal sealed class PhoneHostProcess(LibraryStore library)
             tray.Notify("Your phone can still reach BlackPearl",
                 "Your phone can browse and watch this PC's library while BlackPearl is closed. Right-click this icon to turn that off.");
         }
+        scanDelay = new DispatcherTimer(TimeSpan.FromSeconds(3), DispatcherPriority.Background, (_, _) => ScanNow(), dispatcher);
+        scanDelay.Stop();
+        WatchFolders();
         link.Start();
         // BlackPearl opening the library takes the phones over, so the host ends: once the room server has handed this
         // PC's id to the app, or after ten seconds. Until then the phones keep their link, so an answer just sent, such
@@ -248,6 +282,87 @@ internal sealed class PhoneHostProcess(LibraryStore library)
         reload.Start();
         Dispatcher.Run();
         watch.Stop(); reload.Stop();
+        // A scan stops at its next file once the host ends; it finishes writing before the process exits.
+        try { scan?.Wait(TimeSpan.FromSeconds(10)); } catch (AggregateException) { }
+    }
+
+    // Downloads what a phone asked for, as the window's Acquire does, and scans once the plugin is done: the watchers
+    // may not see a folder the plugin has just made.
+    private async Task<AcquisitionResult> RunAcquisition(AcquisitionPlugin plugin, AcquisitionRequest request)
+    {
+        var key = plugin.Id + "\n" + request.Scope + "\n" + request.Name;
+        if (!acquiring.Add(key)) return new(false, $"{plugin.Name} is already working on {request.Name}.");
+        try
+        {
+            var result = await Task.Run(() => ContentAcquisition.RunAsync(plugin, request, lifetime.Token));
+            PlaybackDiagnostics.Record("phone-host-acquire", new { success = result.Success });
+            if (result.Success) ScanSoon();
+            return result with { Message = SavedAcquisition.Text(request, result) };
+        }
+        // BlackPearl opened and takes the phones over; the plugin was stopped, as when BlackPearl closes during one.
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return new(false, "BlackPearl opened on the PC. Try again."); }
+        finally { acquiring.Remove(key); }
+    }
+
+    // Adds a title a phone looked up, as the window's Add title does, and gives the item the phone opens.
+    private async Task<MediaItem?> AddTitle(AddTitleChoice choice)
+    {
+        var title = await AddedTitles.AddAsync(library, Program.DataDirectory, choice);
+        var fresh = await Task.Run(library.All);
+        if (!ending) items = fresh;
+        return AddedTitles.Entry(title, fresh, library.Wanted().Any(x => x.Id == title.Id));
+    }
+
+    // The library folders' watchers, as the window has (MainWindow.WatchFolders): a change scans a few seconds later.
+    private void WatchFolders()
+    {
+        var mixedMusic = library.MixedFoldersListMusic;
+        foreach (var folder in folders.Where(x => Directory.Exists(x.Path)))
+        {
+            try
+            {
+                var watcher = new FileSystemWatcher(folder.Path) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
+                var music = folder.Kind == MusicFiles.Kind || folder.Kind == "Mixed" && mixedMusic;
+                var root = folder.Path;
+                void Changed() => dispatcher.BeginInvoke(ScanSoon);
+                watcher.Created += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, false, music, root)) Changed(); };
+                watcher.Deleted += (_, e) => { if (FileNames.AffectsLibrary(e.FullPath, true, music, root)) Changed(); };
+                watcher.Renamed += (_, e) => { if (FileNames.AffectsLibrary(e.OldFullPath, true, music, root) || FileNames.AffectsLibrary(e.FullPath, false, music, root)) Changed(); };
+                watcher.EnableRaisingEvents = true;
+                watchers.Add(watcher);
+            }
+            catch (Exception ex) when (ex is IOException or ArgumentException) { PlaybackDiagnostics.Record("phone-host-watch-failed", new { error = ex.GetType().Name }); }
+        }
+    }
+
+    private void ScanSoon()
+    {
+        if (ending || scanDelay is null) return;
+        scanDelay.Stop(); scanDelay.Start();
+    }
+
+    // One scan at a time; changes during one scan again after it.
+    private async void ScanNow()
+    {
+        scanDelay?.Stop();
+        if (ending) return;
+        if (scan is not null) { scanAgain = true; return; }
+        // Off the dispatcher, so the scan completes even once the dispatcher has shut down and Run waits for it.
+        var running = Task.Run(() => library.ScanAsync(folders, null, lifetime.Token, exclusions));
+        scan = running;
+        try
+        {
+            var scanned = await running;
+            if (!ending) items = scanned;
+            PlaybackDiagnostics.Record("phone-host-scan", new { items = scanned.Count, changes = library.LastScanChanges });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { PlaybackDiagnostics.Record("phone-host-scan-failed", new { error = ex.GetType().Name }); }
+        finally
+        {
+            scan = null;
+            if (scanAgain) { scanAgain = false; ScanSoon(); }
+        }
     }
 
     private void ShowStatus()
@@ -285,6 +400,9 @@ internal sealed class PhoneHostProcess(LibraryStore library)
         ending = true;
         PlaybackDiagnostics.Record("phone-host-end", new { reason });
         lifetime.Cancel();
+        scanDelay?.Stop();
+        foreach (var watcher in watchers) watcher.Dispose();
+        watchers.Clear();
         remote?.Dispose(); remote = null;
         phoneLibrary?.CloseStreams();
         tray?.Dispose();

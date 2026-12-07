@@ -564,9 +564,12 @@ again. A phone that comes back asks with `listen` again. Joining or hosting a ro
 With **Phones can browse and watch while BlackPearl is closed** on (Settings › Profile › Phone remote, on by default),
 BlackPearl starts a small process of itself with no window, `BlackPearl.exe --phone-host`, once it has closed, and
 optionally at Windows sign-in (`--phone-host --signed-in`, from a `Run` entry named `BlackPearl phone access`). It
-connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched`, `hide-continue` and `missing`; not `acquire` or `add-title`, which need the app open,
-its state says nothing is playing, and the remote's commands get `error` `nothing-playing`. Browsing, watching, watched marks, removing from Continue watching and
-progress work as with the app. Continuing on the PC opens BlackPearl with the video (`--play-id <id>`), which plays it
+connects for phones with the same key, so to a phone it is the same PC: its `welcome` offers `library`, `watch`, `queues`, `unwatched`, `mark-watched`, `hide-continue`,
+`missing`, `acquire` and `add-title`, its state says nothing is playing, and the remote's commands get `error` `nothing-playing`. Browsing, watching, watched marks,
+removing from Continue watching, progress, Acquire and Add titles work as with the app: the host loads the acquisition plugins and the TMDB key as the
+hourly auto-download check does. Like the app, it watches the library folders and scans them a few seconds after files arrive or leave, and after a
+plugin succeeds, so what a phone acquired plays on the phone once its files are there. A plugin still running when BlackPearl opens is stopped, as when
+BlackPearl closes during one. Continuing on the PC opens BlackPearl with the video (`--play-id <id>`), which plays it
 from the position the host saved once its library has loaded.
 
 The host shows an icon in the notification area whose menu opens BlackPearl or turns the host off. It ends once

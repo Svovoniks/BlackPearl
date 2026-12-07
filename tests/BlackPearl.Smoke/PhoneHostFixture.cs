@@ -33,7 +33,18 @@ static class PhoneHostFixture
                 // Not the first run's notice beside the icon: the checks shouldn't pop one up on the desktop.
                 new("phoneHostIntroduced", "1"), new("phoneRemoteCanStart", "off"),
             ]);
+            // A film added before its file, which Acquire gets with a stand-in plugin that saves the file where it's sent.
+            WantedTitles.Add(store, data, new WantedTitle(WantedTitles.Key("tmdb", "movie", 4242), "tmdb", 4242, "movie", "Movie", "Quiet Harbor", 2024, [], false, Wire.Now), [], 0, false);
         }
+        var plugin = Path.Combine(data, "plugins", "smoke-saver");
+        Directory.CreateDirectory(plugin);
+        File.WriteAllText(Path.Combine(plugin, "plugin.json"), """{ "id": "smoke-saver", "name": "Smoke saver", "contentTypes": ["movie"], "command": "acquire.ps1", "timeoutSeconds": 60 }""");
+        File.WriteAllText(Path.Combine(plugin, "acquire.ps1"), """
+            $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+            New-Item -ItemType Directory -Force -Path $request.targetDirectory | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $request.targetDirectory 'Quiet Harbor (2024).mkv'), [byte[]](1..250))
+            @{ success = $true; message = 'Saved' } | ConvertTo-Json -Compress
+            """);
         // The app's instance mutex for this library, which BlackPearl holds while it has the library open.
         var appMutex = @"Local\Watchroom-" + LibraryIdentity.Hash(Path.GetFullPath(data).ToUpperInvariant());
 
@@ -42,7 +53,7 @@ static class PhoneHostFixture
             var start = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
             foreach (var argument in new[] { "--phone-host", "--data-dir", data }) start.ArgumentList.Add(argument);
             // A dev launch's switch must not leak into the check.
-            start.Environment.Remove("BLACKPEARL_PHONE_HOST"); start.Environment.Remove("BLACKPEARL_DATA");
+            start.Environment.Remove("BLACKPEARL_PHONE_HOST"); start.Environment.Remove("BLACKPEARL_DATA"); start.Environment.Remove("BLACKPEARL_PLUGINS");
             // The home-network listener on this PC only: listening on the network would raise Windows Firewall's prompt.
             start.Environment["BLACKPEARL_PHONE_LAN"] = "loopback";
             return Process.Start(start)!;
@@ -67,8 +78,8 @@ static class PhoneHostFixture
             check(lanPort is >= PhoneRemoteProtocol.LanPort and < PhoneRemoteProtocol.LanPort + PhoneRemoteProtocol.LanPorts &&
                 welcome!.Value.GetProperty("lan").GetProperty("addresses").EnumerateArray().Select(a => a.GetString()).SequenceEqual(["127.0.0.1"]),
                 "the phone host tells the phone where it listens on the home network");
-            check(welcome is { } w && w.GetProperty("features").EnumerateArray().Select(x => x.GetString()).SequenceEqual(["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing", "ping", "media-links"]) && !w.GetProperty("canStart").GetBoolean(),
-                "the phone host welcomes the phone with the library, watching, queues, the unwatched list, watched marks, removing from Continue watching and missing episodes, and the PC's settings");
+            check(welcome is { } w && w.GetProperty("features").EnumerateArray().Select(x => x.GetString()).SequenceEqual(["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing", "acquire", "add-title", "ping", "media-links"]) && !w.GetProperty("canStart").GetBoolean(),
+                "the phone host welcomes the phone with the library, watching, queues, the unwatched list, watched marks, removing from Continue watching, missing episodes, Acquire and Add titles, and the PC's settings");
             check(await link.Next("state", 5000) is { } state && !state.GetProperty("media").GetBoolean(), "the phone host says nothing is playing");
             link.Send(new { type = "command", action = "toggle" });
             check(await link.Next("error", 5000) is { } nothing && nothing.GetProperty("code").GetString() == "nothing-playing" &&
@@ -161,6 +172,29 @@ static class PhoneHostFixture
             link.Send(new { type = "play", request = 3, id, positionMs = 1000 });
             check(await link.Next("error", 5000) is { } refusedPlay && refusedPlay.GetProperty("code").GetString() == "not-allowed",
                 "Continue on PC from the phone host follows the PC's setting for phones starting videos");
+
+            // Acquire while BlackPearl is closed: the host runs the PC's plugin, then scans, and the film plays on the phone.
+            var filmKey = WantedTitles.Key("tmdb", "movie", 4242);
+            async Task<JsonElement?> Film(long request)
+            {
+                link.Send(new { type = "browse", request, category = 0, page = 0, missing = true });
+                return await link.Next("page", 15000) is { } listed ? listed.GetProperty("entries").EnumerateArray().FirstOrDefault(e => e.GetProperty("title").GetString() == "Quiet Harbor") : null;
+            }
+            check(await Film(30) is { ValueKind: JsonValueKind.Object } missing && !missing.GetProperty("playable").GetBoolean(), "a phone sees the film the PC is missing while BlackPearl is closed");
+            link.Send(new { type = "acquire-options", request = 31, id = filmKey, level = "movie" });
+            check(await link.Next("acquire-options", 10000) is { } offered && offered.GetProperty("plugin").GetString() == "smoke-saver" &&
+                offered.GetProperty("plugins").EnumerateArray().Select(p => p.GetProperty("id").GetString()).SequenceEqual(["smoke-saver"]),
+                "the phone host offers the PC's acquisition plugins for a missing film");
+            link.Send(new { type = "acquire-start", request = 32, id = filmKey, level = "movie", plugin = "smoke-saver", remember = false });
+            check(await link.Next("acquire-done", 60000) is { } acquired && acquired.GetProperty("success").GetBoolean() && acquired.GetProperty("request").GetInt64() == 32,
+                "the phone host runs the plugin a phone chose and says it succeeded");
+            var arrived = false;
+            for (var attempt = 0; attempt < 30 && !arrived; attempt++)
+            {
+                arrived = await Film(33 + attempt) is { ValueKind: JsonValueKind.Object } film && film.GetProperty("playable").GetBoolean();
+                if (!arrived) await Task.Delay(500);
+            }
+            check(arrived, "the film a phone acquired while BlackPearl is closed is found by the phone host's scan and plays on the phone");
 
             // BlackPearl opens the library, then connects for phones itself. The host keeps the phone's link until the room
             // server has handed the PC's id to the app, so the phone isn't left with neither, and then ends.
