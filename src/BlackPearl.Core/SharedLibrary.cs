@@ -74,8 +74,10 @@ public static class SharedLibrary
     // placeholders: the keys of wanted titles (WantedTitles), whose missing and upcoming episodes list as the PC's own
     // library lists them: in shows that have a playable file, and in wanted titles, which have them before any file.
     // Null lists files only, as rooms and older phones see the library.
+    // owner: the library's owner browses it (BlackPearl Mobile). A season then lists the release of each episode that the
+    // show's version: setting in playback picks, as the PC's own list does, and its episode cards name their release.
     public static LibraryBrowsePage Browse(IEnumerable<MediaItem> source, LibraryBrowseRequest request, Func<string?, string?>? thumbnail = null,
-        IReadOnlyDictionary<string, string>? playback = null, int pageSize = PageSize, IReadOnlySet<string>? placeholders = null)
+        IReadOnlyDictionary<string, string>? playback = null, int pageSize = PageSize, IReadOnlySet<string>? placeholders = null, bool owner = false)
     {
         if (pageSize is < 1 or > 60) throw new ArgumentOutOfRangeException(nameof(pageSize));
         if (request.Query is null || request.Query.Length > 100 || request.Category is < 0 or > 3 and not LibraryCatalog.Music || request.Page is < 0 or > 100000 || request.ParentId?.Length > 128)
@@ -88,6 +90,19 @@ public static class SharedLibrary
             playableShows is not null && x.IsVirtual && (playableShows.Contains(LibraryIdentity.ShowKey(x)) || placeholders!.Contains(LibraryIdentity.ShowKey(x))))).ToArray();
         var parent = request.ParentId is null ? null : items.FirstOrDefault(x => x.Id == request.ParentId);
         if (request.ParentId is not null && parent is null) throw new InvalidDataException("This title is no longer available. Return to all titles.");
+        // The cards' files have no paths, from which release names are read: they come from the library's files, all of
+        // the show's whether available or not, as the PC's Version pills name them.
+        string? preferVersion = null;
+        IReadOnlyDictionary<string, string>? versionLabels = null;
+        if (owner && parent?.Series is not null && request.Season is not null)
+        {
+            var show = LibraryIdentity.ShowKey(parent);
+            versionLabels = LibraryCatalog.EpisodeVersionLabels(LibraryCatalog.ShowFiles(all, show));
+            preferVersion = playback?.GetValueOrDefault("version:" + show);
+            // Only the show's files list. With no version chosen, the first by path leads, as on the PC: the cards'
+            // empty paths would leave it to the library's order.
+            items = items.Where(x => x.Series is not null && LibraryIdentity.ShowKey(x) == show).OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
         var location = request.Home ? "Home" : request.Unwatched ? "Unwatched" : parent is null ? "All titles" : parent.DisplayTitle + (request.Season is null ? "" : $" · Season {request.Season}");
         var publicItems = items.Select(x => new MediaItem(x.Id, "", x.Title, x.Kind, x.Year, x.Series, x.Season, x.Episode,
             Overview: x.Overview, EpisodeTitle: x.EpisodeTitle, EpisodeOverview: x.EpisodeOverview,
@@ -104,7 +119,8 @@ public static class SharedLibrary
         var home = request.Unwatched ? overview!.Unseen.Select(title => new HomeLibraryCard(title.Card, "unwatched")).ToList() : overview?.Entries;
         // A series' episode count describes it on Home, as in the host's own.
         var episodes = overview?.Unseen.ToDictionary<HomeTitle, LibraryCard, int>(title => title.Card, title => title.Episodes, ReferenceEqualityComparer.Instance);
-        var cards = home?.Select(entry => entry.Card).ToList() ?? LibraryCatalog.Search(visible, request.Query, parent is null ? null : LibraryIdentity.ShowKey(publicItems.First(x => x.Id == parent.Id)), parent?.Kind, request.Season);
+        var cards = home?.Select(entry => entry.Card).ToList() ?? LibraryCatalog.Search(visible, request.Query, parent is null ? null : LibraryIdentity.ShowKey(publicItems.First(x => x.Id == parent.Id)), parent?.Kind, request.Season,
+            preferVersion: preferVersion, versionLabels: versionLabels);
         var page = Math.Min(request.Page, Math.Max(0, (cards.Count - 1) / pageSize));
         var result = new LibraryBrowsePage(cards.Skip(page * pageSize).Take(pageSize).Select((c, index) => Entry(c, thumbnail) with
             { HomeSection = home?[page * pageSize + index].Section, PositionMs = home?[page * pageSize + index].PositionMs ?? 0,
