@@ -73,6 +73,7 @@ public partial class MainWindow
         FollowShowButton.ToolTip = followed is null ? "Find this show's new episodes as they air and download them after you say so, even while BlackPearl is closed"
             : $"New episodes of {followed.Title} are downloaded after you say so. Click to change or stop.";
         AutomationProperties.SetName(FollowShowButton, FollowShowText.Text);
+        SyncShowActions();
     }
     private MediaItem? FollowMember()
     {
