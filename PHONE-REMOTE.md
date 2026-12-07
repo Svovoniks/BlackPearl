@@ -308,8 +308,8 @@ PC → phone, for the file itself:
 ```
 
 `width` and `height` (from 0.3.190; left out or null before, when the PC doesn't know them, and for a conversion) are
-the size of the file's picture in pixels, as the PC's library read it from the file's header. BlackPearl Mobile makes its
-video output at that size before it opens the file, instead of after the first picture. With the size the library read,
+the size of the file's picture in pixels (each at most 16384), as the PC's library read it from the file's header. BlackPearl Mobile makes a new
+player's video output at that size before it opens the file, instead of after the first picture. With the size the library read,
 `qualities` goes by it and the PC answers at once; for a file the library hasn't read yet, it waits up to 2 seconds for
 ffmpeg to read the file, as before, and sends the size ffmpeg found.
 

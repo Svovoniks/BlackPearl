@@ -90,9 +90,9 @@ static class PhoneLibraryChecks
             Check(stream is { } s && s.GetProperty("resource").GetString() == "file/night-signal", "the phone starts watching the video");
             Check(stream is { } sized && sized.GetProperty("width").GetInt32() == 1920 && sized.GetProperty("height").GetInt32() == 800,
                 "the answer says how large the file's picture is, as the library read it");
-            var offered = stream?.GetProperty("qualities").EnumerateArray().Select(q => q.GetString()).ToArray() ?? [];
-            Check(Ffmpeg.Find() is null ? offered.SequenceEqual([StreamQuality.OriginalId]) : offered.SequenceEqual([StreamQuality.OriginalId, "1080p", "720p", "480p"]),
-                $"the qualities a file allows go by the size the library read, without reading the file again ({string.Join(", ", offered)})");
+            var allowed = stream?.GetProperty("qualities").EnumerateArray().Select(q => q.GetString()).ToArray() ?? [];
+            Check(Ffmpeg.Find() is null ? allowed.SequenceEqual([StreamQuality.OriginalId]) : allowed.SequenceEqual([StreamQuality.OriginalId, "1080p", "720p", "480p"]),
+                $"the qualities a file allows go by the size the library read, without reading the file again ({string.Join(", ", allowed)})");
             var read = await phone.Read("file/night-signal", 1000, 50000);
             Check(read.Error is null && read.Bytes.AsSpan().SequenceEqual(bytes.AsSpan(1000, 50000)), "the phone reads the video");
 
