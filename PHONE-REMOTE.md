@@ -14,6 +14,16 @@ desktop app, the room server and the phone app. A copy lives in both repositorie
   PC's place or insert itself: the SDP carries the DTLS fingerprints, and a forged SDP fails the signature.
 - ICE finds the local network path by itself when both are at home. When no direct path exists, TURN carries the
   link.
+- Both apps reach TURN servers through libdatachannel over libjuice, which speaks TURN over UDP only and skips the
+  server's `?transport=tcp` and `turns:` URLs. Where UDP doesn't get out (a VPN or network that carries only TCP), a
+  side would have no relay. So each app bridges one of them, TURN over TLS on port 443 when the server gives one (without
+  any over TLS, TURN over TCP): libjuice speaks TURN over UDP to a socket on 127.0.0.1, and each of its sockets gets a
+  connection of its own to the TURN server, carrying the same messages as RFC 8656 frames them on a stream. libjuice
+  takes at most two UDP TURN servers, so it is given one UDP server from the server's list (the one on port 443 when
+  there is one, else the first) and the bridge. Either relay is used only when no direct path
+  works, and the UDP one normally wins over the bridge, whose relay is ready later. The PC does so from 0.3.191
+  (`BLACKPEARL_TURN_TLS=off` leaves the list as the server sent it, `only` keeps the bridge alone), BlackPearl Mobile
+  from 0.12.42 (debug builds' `--turn-tls-only` keeps the bridge alone). Nothing changes on the wire between them.
 
 ## Identities and keys
 
@@ -710,6 +720,7 @@ session and a phone by the first 8 characters of their random ids, and never hol
 | `remote-signal-refused` | A signal the PC turned away, once per session and reason: `unknown-phone`, `pairing-expired`, `bad-signature`, `too-many-sessions`, and for signals sent again `wrong-session` (on the home network, not the session its connection handed out), `lan-session` (through the room server, a session handed out on the home network), `repeated-offer` (an offer seen before) |
 | `remote-session-opened` | A phone's offer starts a session: whether it pairs, replaces an earlier session, how many STUN and TURN servers it may use, and `via` (`server` or `lan`), with `relayIgnored` on the home network when the room server asks for relay only |
 | `remote-session-state` | The connection's state changes, with the candidates gathered on each side by type, and `direct` or `relay` once connected |
+| `turn-bridge` | A connection of the TURN-over-TLS bridge: `connected` (how long it took), `failed` (the error's type), `closed` (the reason, how long it lasted, bytes each way). No addresses. |
 | `remote-session-channel`, `remote-session-greeted`, `remote-session-paired` | The data channel opens, the phone's `hello` is accepted (with its app version, and `pings` when it answers the PC's), pairing completes |
 | `remote-session-refused` | `protocol` (with the phone's protocol), `pairing-expired`, `already-paired` |
 | `remote-session-closed` | Once per session, with the first reason (`failed`, `disconnected`, `closed`, `channel-closed`, `replaced`, `removed`, `protocol`, `unreadable-offer`, `stopped`), its age, its path, and `via` |
