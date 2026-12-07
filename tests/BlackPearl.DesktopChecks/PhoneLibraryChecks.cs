@@ -39,7 +39,8 @@ static class PhoneLibraryChecks
             var bytes = Enumerable.Range(0, 3_000_000).Select(i => (byte)(i * 7 % 253)).ToArray();
             File.WriteAllBytes(path, bytes);
             var store = new LibraryStore(data);
-            store.Save(new MediaItem("night-signal", path, "Night Signal", "Movie", 2024));
+            // Its picture's size as the library read it from the file's header; the file here is no video at all.
+            store.Save(new MediaItem("night-signal", path, "Night Signal", "Movie", 2024, FileVideoWidth: 1920, FileVideoHeight: 800));
             // A show of three episodes, and a queue that holds one of them twice and a video the library no longer has.
             foreach (var episode in new[] { 1, 2, 3 })
             {
@@ -87,6 +88,11 @@ static class PhoneLibraryChecks
             phone.Send(new { type = "watch", request = 1, id = "night-signal", quality = StreamQuality.OriginalId, network = "home" });
             var stream = await phone.Next("stream", 15000);
             Check(stream is { } s && s.GetProperty("resource").GetString() == "file/night-signal", "the phone starts watching the video");
+            Check(stream is { } sized && sized.GetProperty("width").GetInt32() == 1920 && sized.GetProperty("height").GetInt32() == 800,
+                "the answer says how large the file's picture is, as the library read it");
+            var offered = stream?.GetProperty("qualities").EnumerateArray().Select(q => q.GetString()).ToArray() ?? [];
+            Check(Ffmpeg.Find() is null ? offered.SequenceEqual([StreamQuality.OriginalId]) : offered.SequenceEqual([StreamQuality.OriginalId, "1080p", "720p", "480p"]),
+                $"the qualities a file allows go by the size the library read, without reading the file again ({string.Join(", ", offered)})");
             var read = await phone.Read("file/night-signal", 1000, 50000);
             Check(read.Error is null && read.Bytes.AsSpan().SequenceEqual(bytes.AsSpan(1000, 50000)), "the phone reads the video");
 
@@ -295,6 +301,9 @@ static class PhoneLibraryChecks
         var original = await phone.Next("stream", 15000);
         Check(original?.GetProperty("kind").GetString() == "file" && original?.GetProperty("convertible").GetBoolean() == false,
             "the original file asked for is not offered as convertible");
+        // The library hasn't read this file's picture: ffmpeg reads it for the answer, as before.
+        Check(original is { } probed && probed.GetProperty("width").ValueKind == System.Text.Json.JsonValueKind.Number && probed.GetProperty("width").GetInt32() > 0 && probed.GetProperty("height").GetInt32() > 0,
+            "a file whose picture the library hasn't read has its size read for the answer");
     }
 
     // A 720p film with English SubRip subtitles (one line from 2 to 4 seconds), and a Japanese ASS track whose file

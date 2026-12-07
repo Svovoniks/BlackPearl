@@ -471,6 +471,10 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         // The file is already as small as the conversion would be: asked again with convertAnyway, the PC converts it.
         var convertible = false;
         long durationMs = (long)((item.DurationSeconds ?? 0) * 1000);
+        // The size of the file's picture, which the library has read from the file's header for nearly every file
+        // (LibraryPictures); 0 when it hasn't. A phone that plays the file itself gets it, and makes its video output at
+        // that size before it opens the file.
+        var (pictureWidth, pictureHeight) = item is { FileVideoWidth: > 0 and var knownWidth, FileVideoHeight: > 0 and var knownHeight } ? (knownWidth, knownHeight) : (0, 0);
         if (wanted != StreamQuality.OriginalId && !(wanted == "auto" && home) && !item.IsMusic)
         {
             var (converted, why, smaller) = await ConvertVideo(item, file, wanted == "auto" ? "720p" : wanted, Number(message, "audio"), Number(message, "subtitle"), TrackHint(message, "audio"), TrackHint(message, "subtitle"), qualities, Flag(message, "convertAnyway"), replaced);
@@ -478,8 +482,18 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             if (converted is not null) { stream = converted; durationMs = converted.Converter!.Stream.DurationMs; }
             else (note, convertible) = (why, smaller);
         }
+        // The file itself: the qualities it allows go by its picture's size. With the size the library read, the
+        // answer doesn't wait for ffmpeg to read the file again, which takes a tenth of a second on a fast disk and
+        // seconds on one that was asleep.
+        else if (pictureWidth > 0)
+        {
+            if (ffmpeg is not null) qualities.AddRange(StreamQuality.For(VideoProbe.ClassOf(pictureWidth, pictureHeight)).Select(q => q.Id));
+        }
         else if (ffmpeg is not null && await Probe(ffmpeg, item, TimeSpan.FromSeconds(2)) is { } probe)
+        {
             qualities.AddRange(StreamQuality.For(probe.ClassHeight).Select(q => q.Id));
+            (pictureWidth, pictureHeight) = (probe.Width, probe.Height);
+        }
         // Where the phone goes from here, worked out before the stream is registered, so the answer follows at once. A
         // failure on the way closes the stream (and its conversion), which nothing else would close.
         SavedQueue? inQueue; int place; EpisodeStep? back, forward, start; object tracks;
@@ -510,7 +524,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
                 subtitleTrack = stream.Subtitle }
             : (object)new { type = "stream", request, id = item.Id, title, detail, positionMs = resume, durationMs, kind = "file", resource = "file/" + item.Id,
                 length = file.Media.Length, extension = file.Media.Extension, quality = StreamQuality.OriginalId, qualities, note, convertible,
-                previous = back, next = forward, first = start, tracks, queue });
+                previous = back, next = forward, first = start, tracks, queue,
+                width = pictureWidth > 0 ? pictureWidth : (int?)null, height = pictureWidth > 0 ? pictureHeight : (int?)null });
     }
 
     // The saved queue a phone plays a video from, and the video's place in it: the place it named while that still holds
