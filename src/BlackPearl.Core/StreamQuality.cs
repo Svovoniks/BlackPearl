@@ -70,7 +70,8 @@ public sealed record VideoProbe(long DurationMs, double StartSeconds, int Width,
     private static readonly string[] Fonts = ["ttf", "otf"];
     // The height of the full 16:9 frame this picture is cut from: a film is as wide as its class and often shorter, so
     // 1920x800 and 1920x1034 are 1080p films.
-    public int ClassHeight => Math.Max(Height, (Width * 9 + 8) / 16);
+    public int ClassHeight => ClassOf(Width, Height);
+    public static int ClassOf(int width, int height) => Math.Max(height, (width * 9 + 8) / 16);
 
     // A file with no picture (music) is described only when sound is all that is wanted: its height is 0.
     public static VideoProbe? Parse(string output, bool sound = false)
