@@ -19,7 +19,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
 {
     public const int PageSize = 40;
     // missing: a browse with "missing" lists missing and upcoming episodes and films (placeholders) as the PC does.
-    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing"];
+    // versions: a show's versions (several files of its episodes) are listed, and one chosen, with versions and choose-version.
+    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing", "versions"];
     public static string StreamCacheDirectory => Path.Combine(Path.GetTempPath(), "BlackPearl", "stream-cache");
 
     // The library's videos, read on the dispatcher thread.
@@ -40,6 +41,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
     public Action<MediaItem, PhoneProgress, bool>? ProgressSaved { get; init; }
     // The window only: a phone took a title out of Continue watching, or put it back; Home shows it.
     public Action? ContinueChanged { get; init; }
+    // The window only: a phone chose the version of a show; the lists and Home lead with it.
+    public Action? VersionChosen { get; init; }
     // The window only: completes once its library has loaded. Until then Items is empty, and a phone that connected
     // early got an empty Home it kept (it has no reason to ask again), so requests wait for it.
     public Task? Ready { get; init; }
@@ -140,7 +143,7 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         {
             // Within the phone's 20 seconds for an answer; a library that takes longer is said to be loading. Only the
             // library's own requests wait: every request reaches here, and others (listen) are answered elsewhere.
-            if (Ready is { IsCompleted: false } ready && type is "browse" or "queues" or "watch" or "play" or "progress" or "mark-watched" or "hide-continue")
+            if (Ready is { IsCompleted: false } ready && type is "browse" or "queues" or "watch" or "play" or "progress" or "mark-watched" or "hide-continue" or "versions" or "choose-version")
             {
                 await Task.WhenAny(ready, Task.Delay(ReadyWait, lifetime));
                 if (current() != remote) return;
@@ -159,6 +162,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
                 case "progress": SaveProgress(session, message); break;
                 case "mark-watched": MarkWatchedFor(remote, session, request, message, Fail); break;
                 case "hide-continue": HideContinueFor(remote, session, request, message, Fail); break;
+                case "versions": await VersionsFor(remote, session, request, message, Fail); break;
+                case "choose-version": await ChooseVersionFor(remote, session, request, message, Fail); break;
                 case "play":
                     if (!await Play(message, Fail)) break;
                     // The phone hands its video to the PC and stops watching. Its stream ends first: a phone still
@@ -199,7 +204,7 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             {
                 var settings = library.PlaybackSettings();
                 var page = SharedLibrary.Browse(source, browse, ArtworkToken, settings, PageSize,
-                    placeholders ? library.Wanted().Select(title => title.Id).ToHashSet() : null);
+                    placeholders ? library.Wanted().Select(title => title.Id).ToHashSet() : null, owner: true);
                 return (settings, page, CardsWatched(source, page.Entries, settings));
             });
         }
@@ -815,6 +820,67 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         int? season = level == "season" ? (int?)Number(message, "season") ?? -1 : null;
         MarkWatched(item, level, season, flag.ValueKind == JsonValueKind.True);
         remote.SendMessage(session, new { type = "done", request });
+    }
+
+    // A show's versions: the releases its episodes come in where the library holds several files of one episode, such as
+    // a colour and a black-and-white release, and the one its seasons list. Of one season when the phone names one.
+    private async Task VersionsFor(PhoneRemoteHost remote, PhoneRemoteSession session, long request, JsonElement message, Action<string, string> fail)
+    {
+        if (ShowOf(message, fail) is not { } show) return;
+        var (source, season, chosen) = (Items().ToArray(), Season(message), library.Setting("version:" + LibraryIdentity.ShowKey(show)));
+        var versions = await Task.Run(() => ShowVersions(source, show, season, chosen));
+        if (current() != remote) return;
+        remote.SendMessage(session, new { type = "versions", request, versions = versions.Names, chosen = versions.Chosen });
+    }
+
+    // The phone picks the release a show's episodes play in, as a Version pill of an episode's page on the PC does: its
+    // seasons list that release, and Next and the show's episode order follow it.
+    private async Task ChooseVersionFor(PhoneRemoteHost remote, PhoneRemoteSession session, long request, JsonElement message, Action<string, string> fail)
+    {
+        if (ShowOf(message, fail) is not { } show) return;
+        var (source, season, wanted) = (Items().ToArray(), Season(message), Text(message, "version"));
+        var names = (await Task.Run(() => ShowVersions(source, show, season, null, int.MaxValue))).Names;
+        if (current() != remote) return;
+        if (names.FirstOrDefault(name => name.Equals(wanted, StringComparison.OrdinalIgnoreCase)) is not { } version)
+        {
+            fail("gone", "That version is no longer in the PC's library.");
+            return;
+        }
+        library.Setting("version:" + LibraryIdentity.ShowKey(show), version);
+        VersionChosen?.Invoke();
+        remote.SendMessage(session, new { type = "done", request });
+    }
+
+    private MediaItem? ShowOf(JsonElement message, Action<string, string> fail)
+    {
+        var id = Text(message, "id");
+        if (Items().FirstOrDefault(x => x.Id == id) is { Series: not null, IsMusic: false } show) return show;
+        fail("gone", "That show is no longer in the PC's library.");
+        return null;
+    }
+    // A season card without a number holds the episodes that have none, as on the PC.
+    private static int? Season(JsonElement message) => Number(message, "season") is { } season ? (int)season : null;
+
+    // At most this many versions are offered: a show whose files differ by more than a release name, such as episode
+    // titles in some file names only, would otherwise offer one for nearly every episode.
+    public const int MaxVersions = 8;
+
+    // The release names of a show's (or a season's) available files where an episode has several, those of the most
+    // episodes first; and the one its lists lead with now: that of most of the episodes PreferredFiles picks. None when
+    // there is no choice to make.
+    internal static (string[] Names, string? Chosen) ShowVersions(IEnumerable<MediaItem> source, MediaItem show, int? season, string? preferred, int limit = MaxVersions)
+    {
+        var key = LibraryIdentity.ShowKey(show);
+        var files = source.Where(x => x.Available && !x.IsVirtual && !x.IsExtra && x.Series is not null && LibraryIdentity.ShowKey(x) == key &&
+            (season is null || (x.Season ?? -1) == season)).OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var labels = LibraryCatalog.EpisodeVersionLabels(files);
+        string? Most(IEnumerable<MediaItem> items) => items.Where(x => labels.ContainsKey(x.Id)).GroupBy(x => labels[x.Id], StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count()).FirstOrDefault()?.Key;
+        var names = files.Where(x => labels.ContainsKey(x.Id)).GroupBy(x => labels[x.Id], StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count()).Select(g => g.Key).Take(limit).ToArray();
+        if (names.Length < 2) return ([], null);
+        var shown = Most(LibraryCatalog.PreferredFiles(files, preferred, labels));
+        return (names, names.FirstOrDefault(name => name.Equals(shown, StringComparison.OrdinalIgnoreCase)));
     }
 
     // The phone takes a title out of Continue watching, as the PC's own Remove does, until it is played again; or, with

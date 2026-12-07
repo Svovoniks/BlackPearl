@@ -155,6 +155,48 @@ static class PhoneLibraryChecks
             phone.Send(new { type = "watch", request = 16, id = "night-signal", quality = StreamQuality.OriginalId, network = "home" });
             await phone.Next("stream", 15000);
 
+            // A show in two releases: the phone lists its versions, picks one, and its season lists and plays that one.
+            foreach (var (release, number) in new[] { ("Color", 1), ("Color", 2), ("BW", 1), ("BW", 2) })
+            {
+                var folder = Path.Combine(data, "Tide Line " + release); Directory.CreateDirectory(folder);
+                var file = Path.Combine(folder, $"Tide Line S01E0{number}.mkv");
+                File.WriteAllBytes(file, bytes.AsSpan(0, 1000).ToArray());
+                store.Save(new MediaItem($"tide-{release.ToLowerInvariant()}-{number}", file, "Tide Line", "Show", 2022, "Tide Line", 1, number));
+            }
+            items = store.All();
+            async Task<string?[]> Season(long request)
+            {
+                phone.Send(new { type = "browse", request, parentId = "tide-color-1", season = 1 });
+                return (await phone.Next("page", 10000))?.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("id").GetString() + " " + e.GetProperty("caption").GetString()).ToArray() ?? [];
+            }
+            async Task<(string?[] Names, string? Chosen)> Versions(long request, int? season = null)
+            {
+                phone.Send(new { type = "versions", request, id = "tide-bw-2", season });
+                var answer = await phone.Next("versions", 10000);
+                return answer is { } a ? (a.GetProperty("versions").EnumerateArray().Select(v => v.GetString()).ToArray(),
+                    a.GetProperty("chosen").ValueKind == System.Text.Json.JsonValueKind.String ? a.GetProperty("chosen").GetString() : null) : ([], null);
+            }
+            var before = await Season(60);
+            Check(before.Length == 2 && before[0]!.StartsWith("tide-bw-1 ") && before[1]!.StartsWith("tide-bw-2 ") && before.All(e => e!.EndsWith(" · BW · 2 versions")),
+                "a season in two releases lists one of each episode, named by its release: " + string.Join(", ", before));
+            var offered = await Versions(61);
+            Check(offered.Names.SequenceEqual(["BW", "Color"]) && offered.Chosen == "BW", $"the phone is told the show's versions and the one its seasons list ({string.Join(", ", offered.Names)}; {offered.Chosen})");
+            Check((await Versions(62, 1)).Names.Length == 2 && (await Versions(63, 2)).Names.Length == 0, "a season's versions are those of its own episodes");
+            phone.Send(new { type = "versions", request = 64, id = "harbor-1" });
+            Check(await phone.Next("versions", 10000) is { } single && single.GetProperty("versions").GetArrayLength() == 0, "a show with one file of each episode offers no versions");
+            phone.Send(new { type = "choose-version", request = 65, id = "tide-bw-1", version = "color" });
+            Check(await phone.Next("done", 10000) is { } chose && chose.GetProperty("request").GetInt64() == 65 &&
+                store.Setting("version:" + LibraryIdentity.ShowKey(items.First(x => x.Id == "tide-bw-1"))) == "Color", "the phone chooses a version, saved as the PC's own Version pills save it");
+            var after = await Season(66);
+            Check(after.Length == 2 && after[0]!.StartsWith("tide-color-1 ") && after[1]!.StartsWith("tide-color-2 ") && (await Versions(67)).Chosen == "Color",
+                "the season then lists the chosen version: " + string.Join(", ", after));
+            phone.Send(new { type = "watch", request = 68, id = "tide-color-1", quality = StreamQuality.OriginalId, network = "home" });
+            Check(Step(await phone.Next("stream", 15000), "next") == "tide-color-2", "Next goes on in the chosen version");
+            phone.Send(new { type = "choose-version", request = 69, id = "tide-bw-1", version = "Sepia" });
+            Check(await phone.Next("error", 10000) is { } refused && refused.GetProperty("code").GetString() == "gone" && store.Setting("version:" + LibraryIdentity.ShowKey(items.First(x => x.Id == "tide-bw-1"))) == "Color",
+                "a version the show doesn't have is refused");
+            phone.Send(new { type = "stream-stop" });
+
             // Continue on PC: the PC plays it, and the phone's stream has ended by the time the phone hears so.
             phone.Send(new { type = "play", request = 2, id = "night-signal", positionMs = 60000 });
             var done = await phone.Next("done", 10000);
