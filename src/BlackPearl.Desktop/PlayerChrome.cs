@@ -72,12 +72,38 @@ public partial class MainWindow
     // A menu takes keyboard focus as it opens. Left there once it closes, focus sits on a track row or a
     // button nobody can see, and the player's shortcuts skip lists and buttons, so Space would not pause.
     // Hand it back to the player. Escape and Enter move focus to the pill afterwards themselves.
+    // A dialog opened from the menu, such as Subtitles online or the file picker, keeps focus: focusing the player would
+    // activate the video's window over it. The action that opened it gives the keys back once it closes.
     private void TakeFocusFromMenu(System.Windows.Controls.Primitives.Popup menu)
     {
-        if (menu.Child is not { } child) return;
+        if (menu.Child is not { } child || ModalOpen) return;
         var focused = Keyboard.FocusedElement as DependencyObject;
         if (focused is null || child.IsKeyboardFocusWithin || child.IsAncestorOf(focused)) PlayerOverlay.Focus();
     }
+
+    // An in-app dialog, or a Windows dialog such as the file picker, which disables the window while it is open.
+    private bool ModalOpen => InAppDialog.Open.Count > 0 || !IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+    // After a dialog opened from a player menu: the menu is gone and focus with it, so the player takes the keys back, as it
+    // does when a menu closes, and Space pauses again.
+    private void ReturnKeysToPlayer()
+    {
+        if (RoomPage.Visibility == Visibility.Visible && !ModalOpen && !PlayerMenuOpen) PlayerOverlay.Focus();
+    }
+    // A Windows dialog disables only the window that owns it. The video's see-through window stays clickable beside it,
+    // and a click there pauses the video and lifts that window over the dialog. It waits until the dialog closes.
+    private IDisposable WaitForWindowsDialog()
+    {
+        var overlay = Window.GetWindow(PlayerOverlay) is { } window && window != this ? new System.Windows.Interop.WindowInteropHelper(window).Handle : IntPtr.Zero;
+        if (overlay == IntPtr.Zero || !IsWindowEnabled(overlay)) return new Reenable(IntPtr.Zero);
+        EnableWindow(overlay, false);
+        return new Reenable(overlay);
+    }
+    private sealed class Reenable(IntPtr window) : IDisposable
+    {
+        public void Dispose() { if (window != IntPtr.Zero) EnableWindow(window, true); }
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool EnableWindow(IntPtr window, bool enable);
 
     // An open menu holds the mouse, so the press that dismisses it never reaches another pill. When that
     // press lands on a different pill, open its menu once the button is released over it, as a normal

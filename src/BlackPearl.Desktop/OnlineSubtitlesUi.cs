@@ -126,7 +126,9 @@ public partial class MainWindow
         ClosePlayerMenus();
         if (!File.Exists(item.Path)) { SetStatus("This video's file is unavailable, so subtitles can't be saved beside it."); return; }
         var generation = loadGeneration;
-        if (FindSubtitlesOnline(item) is not { } saved) return;
+        var found = FindSubtitlesOnline(item);
+        ReturnKeysToPlayer();
+        if (found is not { } saved) return;
         ForgetFileTracks(item.Path);
         // The video changed while the dialog was open: the file is saved and plays with it next time.
         if (generation != loadGeneration || player is null || !ready) { SetStatus(SavedNote(saved)); return; }

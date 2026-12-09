@@ -2086,8 +2086,12 @@ public partial class MainWindow : Window
     private void LoadSubtitles(object sender, RoutedEventArgs e)
     {
         if (player is null || !ready || room?.Identity?.Host == false) return;
+        ClosePlayerMenus();
         var picker = new OpenFileDialog { Filter = "Subtitles|*.srt;*.ass;*.ssa;*.sub" };
-        if (picker.ShowDialog(this) == true && LoadSubtitleFile(picker.FileName))
+        bool? chosen;
+        using (WaitForWindowsDialog()) chosen = picker.ShowDialog(this);
+        ReturnKeysToPlayer();
+        if (chosen == true && LoadSubtitleFile(picker.FileName))
             SetStatus(room is not null ? "Sharing subtitles with the room…" : "Subtitles loaded for your player.");
     }
     // Plays a subtitle file with the video: shared with the room for whoever streams it, or added to this player.
@@ -2139,7 +2143,9 @@ public partial class MainWindow : Window
     {
         if (room is not { } client || ((Button)sender).Tag is not string id) return;
         var name = client.Roster.FirstOrDefault(p => p.Id == id)?.Name ?? client.Members.FirstOrDefault(member => member.Id == id)?.Name ?? "this person";
-        if (!Dialogs.Confirm(this, "Remove " + name + "?", name + " leaves the room and can't join it again until you let them back in.", "Remove")) return;
+        var remove = Dialogs.Confirm(this, "Remove " + name + "?", name + " leaves the room and can't join it again until you let them back in.", "Remove");
+        ReturnKeysToPlayer();
+        if (!remove) return;
         try { client.Send(new("remove", Target: id)); ShowRoomFeedback(name + " was removed."); }
         catch (IOException ex) { ShowRoomFeedback(ex.Message); SetStatus(ex.Message); }
     }

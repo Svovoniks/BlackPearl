@@ -17,6 +17,8 @@ namespace BlackPearl.Desktop;
 // separate window. It lives in a popup so it also covers the video, which draws in its own native window. The
 // popup is owned by the app window and is not topmost, so it never floats over other apps and minimizes with
 // the app. ShowDialog waits for an answer the way Window.ShowDialog does.
+// Over the player, the owner also owns LibVLC's see-through window over the video, which holds the player's controls.
+// The dialog stays above that window and dims it where the popup can't reach, so the video's controls never take its clicks.
 public class InAppDialog : ContentControl
 {
     private static readonly List<InAppDialog> open = [];
@@ -29,7 +31,8 @@ public class InAppDialog : ContentControl
     private DispatcherFrame? frame;
     private IInputElement? restoreFocus;
     private Window? attached;
-    private ScrimAdorner? margins;
+    private readonly List<ScrimAdorner> margins = [];
+    private VideoWindows? video;
     private bool? result;
     private const double Gutter = 48, HeaderHeight = 54;
 
@@ -102,7 +105,7 @@ public class InAppDialog : ContentControl
         {
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             layer.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
-            margins?.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
+            foreach (var scrim in margins) scrim.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
         }
@@ -152,10 +155,12 @@ public class InAppDialog : ContentControl
         if (owner is null) return;
         owner.SizeChanged += OwnerChanged; owner.LocationChanged += OwnerChanged; owner.StateChanged += OwnerChanged;
         owner.Activated += OwnerActivated; owner.Closing += OwnerClosing;
+        video = new VideoWindows(owner, VideoWindowRaised, OwnerChanged);
     }
     private void Detach()
     {
-        if (margins is not null) { AdornerLayer.GetAdornerLayer(margins.AdornedElement)?.Remove(margins); margins = null; }
+        RemoveMargins();
+        video?.Dispose(); video = null;
         if (attached is not { } owner) return;
         owner.SizeChanged -= OwnerChanged; owner.LocationChanged -= OwnerChanged; owner.StateChanged -= OwnerChanged;
         owner.Activated -= OwnerActivated; owner.Closing -= OwnerClosing;
@@ -164,6 +169,19 @@ public class InAppDialog : ContentControl
     private void OwnerChanged(object? sender, EventArgs e) { if (popup.IsOpen) { Fit(); KeepWithOwner(); } }
     private void OwnerActivated(object? sender, EventArgs e) { if (popup.IsOpen && open.LastOrDefault() == this) { KeepWithOwner(); Activate(); } }
     private void OwnerClosing(object? sender, CancelEventArgs e) => Hide();
+    // Activating the video's window, as focusing one of the player's controls does, lifts it over the dialog. Put the dialogs
+    // back on top, and after an activation the keys back in the top one, once the focus change behind it has finished.
+    private void VideoWindowRaised(bool activated)
+    {
+        if (!popup.IsOpen || open.LastOrDefault() != this) return;
+        foreach (var dialog in open.ToArray()) dialog.KeepWithOwner();
+        if (activated) Dispatcher.BeginInvoke(DispatcherPriority.Input, () => { if (popup.IsOpen && open.LastOrDefault() == this) Activate(); });
+    }
+    private void RemoveMargins()
+    {
+        foreach (var scrim in margins) AdornerLayer.GetAdornerLayer(scrim.AdornedElement)?.Remove(scrim);
+        margins.Clear();
+    }
     // Covers the owner's content exactly and keeps the card inside it.
     private void Fit()
     {
@@ -181,17 +199,24 @@ public class InAppDialog : ContentControl
         popup.HorizontalOffset = popup.HorizontalOffset == left ? left + 0.01 : left;
         popup.VerticalOffset = top;
         var hole = new Rect(left, top, popupWidth, popupHeight);
-        if (target is not null && (popupWidth < width || popupHeight < height))
+        RemoveMargins();
+        if (target is null || popupWidth >= width && popupHeight >= height) return;
+        var brush = target.TryFindResource("Scrim") as Brush;
+        // The window's own content, and the see-through window over the video, which the window's content can't draw over.
+        AddMargins(target, hole, brush);
+        foreach (var window in video?.Windows ?? [])
         {
-            if (margins?.AdornedElement != target)
-            {
-                if (margins is not null) AdornerLayer.GetAdornerLayer(margins.AdornedElement)?.Remove(margins);
-                margins = null;
-                if (AdornerLayer.GetAdornerLayer(target) is { } adorners) adorners.Add(margins = new ScrimAdorner(target, this));
-            }
-            margins?.Update(hole, target.TryFindResource("Scrim") as Brush);
+            if (!window.IsVisible || window.Content is not FrameworkElement content || PresentationSource.FromVisual(content) is null) continue;
+            var corner = content.PointFromScreen(target.PointToScreen(hole.TopLeft));
+            AddMargins(content, new Rect(corner, hole.Size), brush);
         }
-        else if (margins is not null) { AdornerLayer.GetAdornerLayer(margins.AdornedElement)?.Remove(margins); margins = null; }
+    }
+    private void AddMargins(FrameworkElement surface, Rect hole, Brush? brush)
+    {
+        if (AdornerLayer.GetAdornerLayer(surface) is not { } adorners) return;
+        var scrim = new ScrimAdorner(surface, this);
+        scrim.Update(hole, brush);
+        adorners.Add(scrim); margins.Add(scrim);
     }
     // The largest popup WPF will show over the window: Popup.RestrictSize keeps width × height within 75% of the
     // monitor's area, in device pixels. A pixel is left over for rounding.
@@ -285,7 +310,8 @@ public class InAppDialog : ContentControl
         }
         var timer = new DispatcherTimer { Interval = duration };
         var dismissed = false;
-        void Closed() { toast.IsOpen = false; owner.SizeChanged -= Moved; owner.LocationChanged -= Moved; }
+        VideoWindows? video = null;
+        void Closed() { toast.IsOpen = false; owner.SizeChanged -= Moved; owner.LocationChanged -= Moved; video?.Dispose(); }
         void Dismiss()
         {
             if (dismissed) return;
@@ -298,7 +324,10 @@ public class InAppDialog : ContentControl
         // Reading a long notice shouldn't race its timer.
         toastCard.MouseEnter += (_, _) => timer.Stop();
         toastCard.MouseLeave += (_, _) => { if (!dismissed) timer.Start(); };
-        toast.Opened += (_, _) => { if (PresentationSource.FromVisual(toastCard) is HwndSource source) StayWithOwner(source.Handle, owner); };
+        void Raise() { if (toast.IsOpen && PresentationSource.FromVisual(toastCard) is HwndSource source) StayWithOwner(source.Handle, owner); }
+        toast.Opened += (_, _) => Raise();
+        // A click on the video activates the player's see-through window, which would cover the notice and take its clicks.
+        video = new VideoWindows(owner, _ => Raise());
         owner.SizeChanged += Moved; owner.LocationChanged += Moved;
         if (animate) { toastCard.Opacity = 0; shift.Y = 14; }
         Place(); toast.IsOpen = true; timer.Start();
@@ -306,6 +335,48 @@ public class InAppDialog : ContentControl
         FlashUntilActive(owner);
         return Dismiss;
     }
+    // LibVLC draws the video in a native window and puts the player's controls over it in a see-through window the owner
+    // owns. Activating or raising that window, as a click on the video does, lifts it over the owner's other windows, so a
+    // popup over the player watches it and goes back on top. True tells an activation from another move up the stack.
+    private sealed class VideoWindows : IDisposable
+    {
+        public readonly List<Window> Windows = [];
+        private readonly List<HwndSource> sources = [];
+        private readonly Action<bool> raised;
+        private readonly EventHandler? moved;
+        public VideoWindows(Window owner, Action<bool> raised, EventHandler? moved = null)
+        {
+            this.raised = raised; this.moved = moved;
+            foreach (Window window in owner.OwnedWindows)
+            {
+                if (window.GetType().Assembly != typeof(LibVLCSharp.WPF.VideoView).Assembly) continue;
+                Windows.Add(window);
+                window.Activated += Activated;
+                if (moved is not null) { window.SizeChanged += Resized; window.LocationChanged += moved; }
+                if (PresentationSource.FromVisual(window) is HwndSource source) { source.AddHook(Message); sources.Add(source); }
+            }
+        }
+        private void Activated(object? sender, EventArgs e) => raised(true);
+        private void Resized(object? sender, SizeChangedEventArgs e) => moved?.Invoke(sender, e);
+        private IntPtr Message(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            // WINDOWPOS.flags follows two handles and four ints; without SWP_NOZORDER the window changed its place in the stack.
+            if (message == 0x0047 /* WM_WINDOWPOSCHANGED */ && (Marshal.ReadInt32(lParam, IntPtr.Size * 2 + 16) & 0x0004) == 0)
+                Dispatcher.CurrentDispatcher.BeginInvoke(() => raised(false));
+            return IntPtr.Zero;
+        }
+        public void Dispose()
+        {
+            foreach (var window in Windows)
+            {
+                window.Activated -= Activated;
+                if (moved is not null) { window.SizeChanged -= Resized; window.LocationChanged -= moved; }
+            }
+            foreach (var source in sources) source.RemoveHook(Message);
+            Windows.Clear(); sources.Clear();
+        }
+    }
+
     // Flashes the window's taskbar button until it comes to the front, when it is not already there.
     internal static void FlashUntilActive(Window owner)
     {
