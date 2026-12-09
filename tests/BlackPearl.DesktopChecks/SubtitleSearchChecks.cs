@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -19,6 +20,50 @@ static class SubtitleSearchChecks
 {
     private struct NativeRect { public int Left, Top, Right, Bottom; }
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    private struct NativePoint { public int X, Y; }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(NativePoint point);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr SetActiveWindow(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    // Whether the first window is above the second in the stack of windows.
+    static bool Above(IntPtr window, IntPtr other)
+    {
+        for (var next = GetWindow(window, 2); next != IntPtr.Zero; next = GetWindow(next, 2)) if (next == other) return true;
+        return false;
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool EnumThreadWindows(int thread, EnumWindowsProc callback, IntPtr parameter);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern int GetCurrentThreadId();
+    // A Windows dialog, such as the file picker, owned by this window.
+    static IntPtr OwnedDialog(IntPtr owner)
+    {
+        var found = IntPtr.Zero;
+        EnumThreadWindows(GetCurrentThreadId(), (candidate, _) =>
+        {
+            if (GetWindow(candidate, 4 /* GW_OWNER */) == owner && ClassName(candidate).StartsWith("#32770", StringComparison.Ordinal)) { found = candidate; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    static bool HasText(Visual node, string text)
+    {
+        if (node is TextBlock block && block.Text == text) return true;
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) if (VisualTreeHelper.GetChild(node, i) is Visual child && HasText(child, text)) return true;
+        return false;
+    }
+    static string ClassName(IntPtr window)
+    {
+        var name = new StringBuilder(256); GetClassName(window, name, name.Capacity);
+        var title = new StringBuilder(256); GetWindowText(window, title, title.Capacity);
+        return $"{name} “{title}” ({window})";
+    }
 
     sealed class Api(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
@@ -176,14 +221,180 @@ static class SubtitleSearchChecks
             var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
             using var file = File.Create(Path.Combine(directory, "subtitle-menu.png")); encoder.Save(file);
         }
+        // Over the playing video, in the window and in fullscreen, the dialog stays above LibVLC's see-through window over the
+        // video, which holds the player's controls and pauses on a click. Focusing a player control activates that window and
+        // lifts it, and the closing Subtitles menu once did that; both are done here. In fullscreen the popup can't cover the
+        // whole screen, and the rest of the video is dimmed in that window, where the main window can't draw.
+        menu.IsOpen = false;
+        for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); }
+        var overlayContent = (FrameworkElement)window.FindName("PlayerOverlay");
+        var overlayWindow = Window.GetWindow(overlayContent)!;
+        var overlayHandle = new System.Windows.Interop.WindowInteropHelper(overlayWindow).Handle;
+        foreach (var full in new[] { false, true })
+        {
+            var mode = full ? "in fullscreen" : "in the window";
+            if (full) { Call("SetFullscreen", true); for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); } }
+            var problems = new List<string>();
+            var opened = false;
+            var probe = Dispatcher.CurrentDispatcher.InvokeAsync(async () =>
+            {
+                for (var i = 0; i < 100 && !InAppDialog.Open.OfType<SubtitleSearchDialog>().Any(); i++) await Task.Delay(50);
+                if (InAppDialog.Open.OfType<SubtitleSearchDialog>().FirstOrDefault() is not { } dialog) return;
+                opened = true;
+                var list = (ListBox)dialog.FindName("SubtitleResults");
+                for (var i = 0; i < 100 && !list.HasItems; i++) await Task.Delay(50);
+                var popup = (Popup)typeof(InAppDialog).GetField("popup", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(dialog)!;
+                var dialogHandle = ((System.Windows.Interop.HwndSource)PresentationSource.FromVisual(popup.Child)!).Handle;
+                void Look(string when)
+                {
+                    if (!Above(dialogHandle, overlayHandle)) problems.Add($"the video's window is above the dialog {when}");
+                    foreach (var name in new[] { "SubtitleQuery", "SubtitleSearchButton", "SubtitleDownload", "SubtitleResults" })
+                    {
+                        var control = (FrameworkElement)dialog.FindName(name);
+                        var centre = control.PointToScreen(new Point(control.ActualWidth / 2, control.ActualHeight / 2));
+                        var hit = GetAncestor(WindowFromPoint(new NativePoint { X = (int)centre.X, Y = (int)centre.Y }), 2);
+                        if (hit != dialogHandle) problems.Add($"{when}, {name} is under {ClassName(hit)}");
+                    }
+                    if (!dialog.IsKeyboardFocusWithin) problems.Add($"{when}, keyboard focus is on {Keyboard.FocusedElement?.GetType().Name ?? "nothing"}");
+                }
+                // Past the menu's fold and the player's next tick.
+                for (var i = 0; i < 32; i++) { Settle(); await Task.Delay(25); }
+                Look("once open");
+                // What a player control taking focus does to the video's window, and anything else that activates or raises it.
+                var mainHandle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+                SetActiveWindow(mainHandle);
+                overlayContent.Focus();
+                for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+                Look("after the player takes focus");
+                SetActiveWindow(mainHandle);
+                SetActiveWindow(overlayHandle);
+                for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+                Look("after the video's window is activated");
+                SetWindowPos(overlayHandle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+                Look("after the video's window is raised");
+                if (full)
+                {
+                    // The popup is narrower than the screen; the video beside it is dimmed as much as the video behind it.
+                    var root = (Visual)VisualTreeHelper.GetChild(overlayWindow, 0);
+                    var dpi = VisualTreeHelper.GetDpi(overlayWindow);
+                    var image = new RenderTargetBitmap((int)Math.Ceiling(overlayWindow.ActualWidth * dpi.DpiScaleX), (int)Math.Ceiling(overlayWindow.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+                    image.Render(root);
+                    var edge = popup.Child.PointToScreen(new Point());
+                    var margin = overlayContent.PointFromScreen(edge);
+                    byte Alpha(double x, double y)
+                    {
+                        var pixel = new byte[4];
+                        image.CopyPixels(new Int32Rect((int)(x * dpi.DpiScaleX), (int)(y * dpi.DpiScaleY), 1, 1), pixel, 4, 0);
+                        return pixel[3];
+                    }
+                    var scrim = ((SolidColorBrush)popup.Child.GetValue(Panel.BackgroundProperty)).Color.A;
+                    var middle = overlayContent.ActualHeight / 2;
+                    if (margin.X < 8) problems.Add($"the popup fills the screen ({margin.X:0} DIP margin), so no margin is checked");
+                    else if (Alpha(margin.X / 2, middle) < scrim - 2 || Alpha(overlayContent.ActualWidth - margin.X / 2, middle) < scrim - 2)
+                        problems.Add($"the video beside the popup is not dimmed (alpha {Alpha(margin.X / 2, middle)} and {Alpha(overlayContent.ActualWidth - margin.X / 2, middle)}, scrim {scrim})");
+                    else if (Alpha(overlayContent.ActualWidth / 2, middle) > 8)
+                        problems.Add($"the video's window dims the video under the popup as well (alpha {Alpha(overlayContent.ActualWidth / 2, middle)})");
+                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
+                    using (var file = File.Create(Path.Combine(directory, "subtitle-dialog-fullscreen-overlay.png"))) encoder.Save(file);
+                    // The dialog's popup too, with where it sits over the video's window, to see the two together.
+                    var card = (FrameworkElement)popup.Child;
+                    var cardImage = new RenderTargetBitmap((int)Math.Ceiling(card.ActualWidth * dpi.DpiScaleX), (int)Math.Ceiling(card.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+                    cardImage.Render(card);
+                    var cardEncoder = new PngBitmapEncoder(); cardEncoder.Frames.Add(BitmapFrame.Create(cardImage));
+                    using (var file = File.Create(Path.Combine(directory, "subtitle-dialog-fullscreen-popup.png"))) cardEncoder.Save(file);
+                    File.WriteAllText(Path.Combine(directory, "subtitle-dialog-fullscreen-popup.txt"), $"{margin.X * dpi.DpiScaleX:0} {margin.Y * dpi.DpiScaleY:0}");
+                }
+                dialog.Close();
+            });
+            menu.IsOpen = true;
+            for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); }
+            // A click on Search online leaves keyboard focus on it while its menu folds away.
+            button.Focus();
+            button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await probe.Task.Unwrap();
+            check(opened && problems.Count == 0, $"{mode}, the Subtitles online dialog stays above the player's controls and keeps the keyboard{(problems.Count == 0 ? "" : ": " + string.Join("; ", problems))}");
+            for (var i = 0; i < 4; i++) { Settle(); await Task.Delay(25); }
+            check(overlayContent.IsKeyboardFocused, $"{mode}, closing the dialog gives the keys back to the player (focus on {Keyboard.FocusedElement?.GetType().Name ?? "nothing"})");
+            if (full) { Call("SetFullscreen", false); for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); } }
+        }
+
+        // Load file opens Windows' own file picker, which only disables the main window: the video's window stays
+        // clickable beside it, and a click there, or the folding menu handing focus to the player, lifted that window
+        // over the picker. The picker stays on top, the video's window waits, and the keys come back after.
+        var mainHandle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        foreach (var full in new[] { false, true })
+        {
+            var mode = full ? "in fullscreen" : "in the window";
+            if (full) { Call("SetFullscreen", true); for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); } }
+            var problems = new List<string>();
+            var found = IntPtr.Zero;
+            var probe = Dispatcher.CurrentDispatcher.InvokeAsync(async () =>
+            {
+                for (var i = 0; i < 100 && (found = OwnedDialog(mainHandle)) == IntPtr.Zero; i++) await Task.Delay(50);
+                if (found == IntPtr.Zero) return;
+                // Past the menu's fold.
+                for (var i = 0; i < 16; i++) await Task.Delay(25);
+                if (!Above(found, overlayHandle)) problems.Add("the video's window is above the file picker once open");
+                // A click activates a window that takes clicks; a disabled one, as the window is under a Windows dialog, ignores it.
+                if (IsWindowEnabled(overlayHandle))
+                {
+                    problems.Add("the video's window takes clicks beside the file picker");
+                    SetActiveWindow(overlayHandle);
+                    for (var i = 0; i < 8; i++) await Task.Delay(25);
+                    if (!Above(found, overlayHandle)) problems.Add("the video's window is above the file picker after a click on it");
+                }
+                PostMessage(found, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+            });
+            var loadButton = (Button)window.FindName("LoadSubtitlesButton");
+            menu.IsOpen = true;
+            for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); }
+            loadButton.Focus();
+            loadButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await probe.Task.Unwrap();
+            for (var i = 0; i < 16; i++) { Settle(); await Task.Delay(25); }
+            check(found != IntPtr.Zero && problems.Count == 0, $"{mode}, the file picker from Load file stays above the player's controls{(problems.Count == 0 ? "" : ": " + string.Join("; ", problems))}");
+            check(IsWindowEnabled(overlayHandle) && overlayContent.IsKeyboardFocused && !menu.IsOpen,
+                $"{mode}, closing the file picker gives the player its clicks and keys back (focus on {Keyboard.FocusedElement?.GetType().Name ?? "nothing"})");
+            if (full) { Call("SetFullscreen", false); for (var i = 0; i < 20; i++) { Settle(); await Task.Delay(25); } }
+        }
+
+        // Notices in the corner, such as auto-download's, also show while the player is open. A click on the video activates
+        // its window, which once covered them, so their close button paused the video instead.
+        {
+            const string text = "Fargo S01E10 is ready to watch.";
+            var dismiss = InAppDialog.Toast(window, text, TimeSpan.FromSeconds(20));
+            for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+            var toast = System.Windows.PresentationSource.CurrentSources.OfType<System.Windows.Interop.HwndSource>()
+                .FirstOrDefault(source => source.RootVisual is { } root && HasText(root, text))?.Handle ?? IntPtr.Zero;
+            var problems = new List<string>();
+            if (toast == IntPtr.Zero) problems.Add("no notice");
+            else
+            {
+                if (!Above(toast, overlayHandle)) problems.Add("below the video's window once shown");
+                SetActiveWindow(mainHandle); overlayContent.Focus();
+                for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+                if (!Above(toast, overlayHandle)) problems.Add("below the video's window after a click on the video");
+                SetWindowPos(overlayHandle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                for (var i = 0; i < 12; i++) { Settle(); await Task.Delay(25); }
+                if (!Above(toast, overlayHandle)) problems.Add("below the video's window after it is raised");
+            }
+            dismiss();
+            check(problems.Count == 0, $"a notice over the player stays above its controls{(problems.Count == 0 ? "" : ": " + string.Join("; ", problems))}");
+        }
+
         var before = player.SpuDescription.Select(track => track.Id).ToHashSet();
+        menu.IsOpen = true;
+        for (var i = 0; i < 10; i++) { Settle(); await Task.Delay(25); }
         AnswerNextDialog(1);
         button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
         var saved = Path.Combine(folder, "Dune.2021.1080p.WEBRip.x264-RARBG.en.srt");
         for (var i = 0; i < 60 && !player.SpuDescription.Any(track => !before.Contains(track.Id) && player.Spu == track.Id); i++) await Task.Delay(100);
+        // The menu folds away for a moment after Search online closes it.
+        for (var i = 0; i < 40 && menu.IsOpen; i++) await Task.Delay(50);
         var status = ((TextBlock)window.FindName("StatusText"))?.Text ?? "";
         check(!menu.IsOpen && File.Exists(saved) && player.SpuDescription.Any(track => !before.Contains(track.Id) && player.Spu == track.Id),
-            $"Search online saves the chosen subtitles beside the video and switches them on in the player (track {player.Spu})");
+            $"Search online saves the chosen subtitles beside the video and switches them on in the player (track {player.Spu} of {string.Join(", ", player.SpuDescription.Select(track => $"{track.Id} {track.Name}"))}, menu open {menu.IsOpen}, saved {File.Exists(saved)}, dialogs {InAppDialog.Open.Count}, status “{status}”)");
 
         // The video page: Find online saves another file beside the video, and the page lists it.
         Set("selected", item);
