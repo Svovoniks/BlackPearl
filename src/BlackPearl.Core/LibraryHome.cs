@@ -53,14 +53,14 @@ public static class LibraryHome
             var facts = Facts(LibraryWatchProgress.IsWatched(members, title, Watched, Position));
             seen.Add(facts);
             // Removed from Continue watching and not played since: it stays a started title, out of that row, and goes to
-            // Unwatched unless it was a rewatch.
+            // Unwatched unless it was finished before: a rewatch, or a show continuing with a special.
             var latest = members.Max(item => Played(item.Id));
             var hidden = members.Any(item => Hidden(item.Id) >= latest);
-            void Continue(HomeLibraryCard entry, bool rewatch)
+            void Continue(HomeLibraryCard entry, bool finished)
             {
                 if (!hidden) { continuing.Add((entry, latest)); return; }
                 removed++;
-                if (!rewatch) unfinished.Add(facts);
+                if (!finished) unfinished.Add(facts);
             }
             // A film continues with a copy left part-way, the one played last; with none, a watched copy means it's done. A
             // watched copy being watched again is part-way too, at its place in the rewatch.
@@ -68,7 +68,7 @@ public static class LibraryHome
             {
                 if (members.Where(item => item.Available && Resume(item.Id) >= 10000).MaxBy(item => Played(item.Id)) is { } resume)
                     Continue(new(resume.Id == title.Media.Id ? title : title with { Media = resume }, "continue", Resume(resume.Id)),
-                        rewatch: members.Any(item => Watched(item.Id)));
+                        finished: members.Any(item => Watched(item.Id)));
                 continue;
             }
             var remaining = files.Where(item => !Completed(item)).OrderBy(item => item.Season ?? int.MaxValue)
@@ -82,10 +82,11 @@ public static class LibraryHome
             var regular = files.Any(Regular);
             var next = remaining.Where(item => Position(item.Id) >= 10000).MaxBy(item => Played(item.Id))
                 ?? remaining.FirstOrDefault(item => !regular || Regular(item));
+            // Finished even when a special left part-way is what it continues with.
+            var done = regular ? !remaining.Any(Regular) : next is null;
             // Every episode watched: a show being watched again continues with the episode rewatched last, where the rewatch
             // left it, or once that was seen to the end, the episode after it. A show finished and not started again, or
             // whose rewatch reached its last episode, stays out.
-            var rewatching = next is null;
             if (next is null)
             {
                 bool Counts(MediaItem item) => !regular || Regular(item);
@@ -102,7 +103,7 @@ public static class LibraryHome
             }
             var card = next.Series is null ? title : new LibraryCard(next.Series + " · " + next.EpisodeDisplayTitle,
                 next.Caption, LibraryCatalog.EpisodeArtwork(next), next, "episode", next.Season);
-            Continue(new(card, "continue", Resume(next.Id)), rewatch: rewatching);
+            Continue(new(card, "continue", Resume(next.Id)), finished: done);
         }
         // Most recently played first; titles without a play time keep catalog order.
         var result = continuing.OrderByDescending(entry => entry.Played).Select(entry => entry.Entry).Take(ContinueLimit).ToList();

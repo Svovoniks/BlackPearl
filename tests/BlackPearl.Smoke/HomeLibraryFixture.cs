@@ -106,9 +106,26 @@ static class HomeLibraryFixture
         check(SpecialsCard() is null, "a show with only specials left unwatched leaves continue watching");
         specialPlayback["position:pilot"] = "60000";
         check(SpecialsCard() is { Card.Media.Id: "pilot", PositionMs: 60000 }, "a special left part-way still continues");
+        // Such a show is finished all the same: removed from Continue watching, it doesn't become unwatched.
+        bool Unfinished(MediaItem[] source, IReadOnlyDictionary<string, string> settings)
+        {
+            var overview = LibraryHome.Overview(source, settings, 7);
+            check(overview.Removed == 1, "the fixture's show was taken out of Continue watching");
+            return overview.Entries.Any(entry => entry.Section == "unwatched");
+        }
+        var removedSpecial = new Dictionary<string, string>(specialPlayback) { [LibraryHome.HiddenPrefix + "pilot"] = "1" };
+        check(!Unfinished(specials, removedSpecial), "a finished show removed with a special part-way stays out of Unwatched");
+        removedSpecial.Remove("position:pilot"); removedSpecial["position:p-nced"] = "15000";
+        check(!Unfinished(specials, removedSpecial), "a finished show removed with a bonus clip part-way stays out of Unwatched");
+        removedSpecial["rewatch:p-s1"] = "60000";
+        check(!Unfinished(specials, removedSpecial), "a rewatch removed with a bonus clip part-way stays out of Unwatched");
+        removedSpecial["watched:p-s2b"] = "false";
+        check(Unfinished(specials, removedSpecial), "a show removed with a bonus clip part-way and an episode left is in Unwatched");
         MediaItem[] onlySpecials = [Episode("ova1", "OVA show", 0, 1), Episode("ova2", "OVA show", 0, 2)];
         check(LibraryHome.Browse(onlySpecials, new Dictionary<string, string> { ["watched:ova1"] = "true" }, 7)
             .SingleOrDefault(entry => entry.Section == "continue")?.Card.Media.Id == "ova2", "a show with nothing but specials goes through them in order");
+        check(Unfinished(onlySpecials, new Dictionary<string, string> { ["watched:ova1"] = "true", [LibraryHome.HiddenPrefix + "ova2"] = "1" }),
+            "a show with nothing but specials, removed with one left, is in Unwatched");
         // Rewatching: every episode watched, some with an old place left from before they were marked.
         MediaItem[] again = [Episode("r1", "Again show", 1, 1), Episode("r2", "Again show", 1, 2), Episode("r3", "Again show", 2, 1),
             new("rfilm", "C:/private/rfilm.mkv", "Again film", "Movie", RuntimeMinutes: 100)];
