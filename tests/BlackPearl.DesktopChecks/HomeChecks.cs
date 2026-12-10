@@ -74,7 +74,7 @@ static class HomeChecks
             Check(Control<Border>("HomeHero").Visibility == Visibility.Visible && Control<ItemsControl>("HomeContinue").Items.Count == 1 &&
                 Control<Border>("HomeStrip").Visibility == Visibility.Visible, "the hero resumes one title and the slim bar lists the other unfinished one");
             Check(Row("Movie").Spotlight is not null && Row("Movie").Tiles.Length == LibraryHome.SuggestionsPerKind - 1 && Row("Show").Spotlight is null && Row("Anime").Spotlight is null &&
-                Row("Movie").CountText == "12 not started" && Control<Button>("HomeMysteryPlay").IsEnabled,
+                Control<Button>("HomeMysteryPlay").IsEnabled,
                 "local Home fills only categories with unstarted titles and enables the mystery deck");
             // The draw's blanks start at a random choice with something to draw, shown in the blanks; the checks below start
             // from the first choice in each.
@@ -132,13 +132,22 @@ static class HomeChecks
                 "the blanks keep a choice you made when Home refreshes");            LibraryCardView[] Unwatched() => Control<ItemsControl>("HomeUnwatched").Items.Cast<LibraryCardView>().ToArray();
             Check(Control<StackPanel>("HomeUnwatchedSection").Visibility == Visibility.Visible && Unwatched().Length == 12 &&
                 Unwatched().All(view => view.HomeSection == "unwatched" && view.Card.Media.Id.StartsWith("home-new", StringComparison.Ordinal)) &&
-                Control<TextBlock>("HomeUnwatchedCount").Text == "Newest first · 12 not started" && Unwatched()[0].HomeDetail == "2026",
-                "Home's Unwatched row lists every title not started, and says how many");
+                Unwatched()[0].HomeDetail == "2026",
+                "Home's Unwatched row lists every title not started");
             store.SetSettings([new("added:home-new7", "3000"), new("added:home-new2", "2000"), new("added:home-new9", "1000")]);
             Call("RefreshHome");
             await Until(() => Unwatched().FirstOrDefault()?.Card.Media.Id == "home-new7");
             Check(Unwatched().Take(3).Select(view => view.Card.Media.Id).SequenceEqual(["home-new7", "home-new2", "home-new9"]),
                 "the Unwatched row leads with the titles added last");
+            // An unfinished show taken out of Continue watching moves to Unwatched; played again, it goes back.
+            var leaving = Continuing().Single(view => view.IsEpisode);
+            Call("RemoveFromContinue", leaving, false);
+            await Until(() => Continuing().Length == 1);
+            Check(Unwatched().Length == 13 && Unwatched().Single(view => view.Card.Level == "series") is { DisplayTitle: "Night Train" } moved && moved.HomeDetail.Contains("2 episodes"),
+                "an unfinished show removed from Continue watching moves to Home's Unwatched row");
+            store.HideFromContinue(leaving.Card.Media.Id, false);
+            Call("RefreshHome"); await Until(() => Continuing().Length == 2);
+            Check(Unwatched().Length == 12, "a title back in Continue watching leaves the Unwatched row");
             var next = Continuing().Single(view => view.IsEpisode);
             Check(next.Card.Media.Id == "home-episode2" && next.PlaybackLabel == "Next episode" && next.HomeDetail == "S1 E2 · Up next", "continue watching identifies the next unwatched episode");
             Check(Continuing().Single(view => view.IsMovie).HomeDetail == "1 h 39 m left", "unfinished movies show the time left");
@@ -262,7 +271,7 @@ static class HomeChecks
                 if ((index + 1) * SharedLibrary.PageSize >= page.Total) break;
             }
             Check(Continuing().Length == 2 && Suggested() == LibraryHome.SuggestionsPerKind && Control<Button>("HomeMysteryPlay").IsEnabled &&
-                Control<FrameworkElement>("HomeMysteryFilters").Visibility == Visibility.Collapsed && Row("Movie").CountText == "",
+                Control<FrameworkElement>("HomeMysteryFilters").Visibility == Visibility.Collapsed,
                 "guest Home assembles all paginated continue, suggestion, and mystery cards");
             var paused = Continuing().Single(view => !view.IsEpisode);
             Check(paused.IsRemote && paused.PlaybackLabel == "Resume · 1:30", "guest Home displays the host's saved movie progress");

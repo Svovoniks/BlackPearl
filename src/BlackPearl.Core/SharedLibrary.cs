@@ -1,6 +1,6 @@
 namespace BlackPearl.Core;
 
-// Unwatched lists every unstarted title, newest first, as Home's Unwatched row begins it.
+// Unwatched lists all of Home's Unwatched row (HomeOverview.Unwatched), newest first.
 public record LibraryBrowseRequest(string Query = "", int Category = 0, string? ParentId = null, int? Season = null, int Page = 0, bool Home = false, int Seed = 0,
     bool Unwatched = false);
 // Placeholder: a missing or upcoming episode or film, or a show or season with no file at all, listed only when the
@@ -116,9 +116,9 @@ public static class SharedLibrary
         var visible = publicItems.Where(x => request.Category switch { 1 => x.Kind == "Movie", 2 => x.Kind == "Show", 3 => x.Kind == "Anime",
             LibraryCatalog.Music => x.IsMusic, _ => parent is not null || !x.IsMusic });
         var overview = request.Home || request.Unwatched ? LibraryHome.Overview(all, playback, request.Seed) : null;
-        var home = request.Unwatched ? overview!.Unseen.Select(title => new HomeLibraryCard(title.Card, "unwatched")).ToList() : overview?.Entries;
+        var home = request.Unwatched ? overview!.Unwatched.Select(title => new HomeLibraryCard(title.Card, "unwatched")).ToList() : overview?.Entries;
         // A series' episode count describes it on Home, as in the host's own.
-        var episodes = overview?.Unseen.ToDictionary<HomeTitle, LibraryCard, int>(title => title.Card, title => title.Episodes, ReferenceEqualityComparer.Instance);
+        var episodes = overview?.Unwatched.ToDictionary<HomeTitle, LibraryCard, int>(title => title.Card, title => title.Episodes, ReferenceEqualityComparer.Instance);
         var cards = home?.Select(entry => entry.Card).ToList() ?? LibraryCatalog.Search(visible, request.Query, parent is null ? null : LibraryIdentity.ShowKey(publicItems.First(x => x.Id == parent.Id)), parent?.Kind, request.Season,
             preferVersion: preferVersion, versionLabels: versionLabels);
         var page = Math.Min(request.Page, Math.Max(0, (cards.Count - 1) / pageSize));

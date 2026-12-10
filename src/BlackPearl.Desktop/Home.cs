@@ -18,16 +18,14 @@ public sealed class HomeRowView(string kind, string label, int category) : INoti
     public string ReshuffleLabel => $"New {Label} suggestions";
     public LibraryCardView? Spotlight { get; private set; }
     public LibraryCardView[] Tiles { get; private set; } = [];
-    public string CountText { get; private set; } = "";
     public Visibility Visibility => Spotlight is null ? Visibility.Collapsed : Visibility.Visible;
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed(string property) => PropertyChanged?.Invoke(this, new(property));
     // Keep the existing tile array when its members are unchanged so loaded posters stay put.
-    public void Update(LibraryCardView? spotlight, LibraryCardView[] tiles, string count)
+    public void Update(LibraryCardView? spotlight, LibraryCardView[] tiles)
     {
         if (!ReferenceEquals(Spotlight, spotlight)) { Spotlight = spotlight; Changed(nameof(Spotlight)); Changed(nameof(Visibility)); }
         if (!Tiles.SequenceEqual(tiles)) { Tiles = tiles; Changed(nameof(Tiles)); }
-        if (CountText != count) { CountText = count; Changed(nameof(CountText)); }
     }
 }
 
@@ -136,8 +134,7 @@ public partial class MainWindow
         foreach (var row in HomeRowViews)
         {
             var members = suggestions.Where(view => view.Card.Media.Kind == row.Kind).ToArray();
-            var unseen = homeUnseen.Count(title => title.Card.Media.Kind == row.Kind);
-            row.Update(members.FirstOrDefault(), members.Skip(1).ToArray(), GuestLibrary || unseen == 0 ? "" : $"{unseen} not started");
+            row.Update(members.FirstOrDefault(), members.Skip(1).ToArray());
             // The spotlight card is reused when its title changes, so its image's Loaded event does not fire again.
             foreach (var tile in row.Tiles) tile.ShowIn(140, 210);
             if (row.Spotlight is { } spotlight) { spotlight.ShowIn(250, 210); _ = spotlight.LoadPosterAsync(); }
@@ -190,7 +187,8 @@ public partial class MainWindow
         HomeStripMore.Visibility = homeContinueAll.Length > columns ? Visibility.Visible : Visibility.Collapsed;
         HomeStripMore.Content = homeStripExpanded ? "Show less" : $"All {homeContinueAll.Length}";
     }
-    // Unwatched: the titles not started yet, newest first. A streamer's app from before the row sends none, and it hides.
+    // Unwatched: the titles not started yet and the unfinished ones removed from Continue watching, newest first. A
+    // streamer's app from before the row sends none, and it hides.
     private void RenderHomeUnwatched(LibraryCardView[] views)
     {
         var unwatched = views.Where(view => view.HomeSection == "unwatched").ToArray();
@@ -198,8 +196,6 @@ public partial class MainWindow
         if (!homeUnwatched.SequenceEqual(unwatched)) { homeUnwatched = unwatched; HomeUnwatched.ItemsSource = unwatched; }
         HomeUnwatchedSection.Visibility = unwatched.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         // The whole list is the library's Unwatched filter, which someone else's library doesn't offer.
-        var all = homeUnseen.Length;
-        HomeUnwatchedCount.Text = GuestLibrary || all == 0 ? "Newest first" : $"Newest first · {all} not started";
         HomeUnwatchedAll.Visibility = GuestLibrary ? Visibility.Collapsed : Visibility.Visible;
     }
     // See all: the library's search, listing every title with an unwatched status.
@@ -211,8 +207,9 @@ public partial class MainWindow
         ApplySearchFilters(new(), 3); SearchBox.Clear();
         FilterLibrary();
     }
-    // Takes a title out of Continue watching in your own library until any of its videos is played again. Its places and
-    // watched marks stay, so it picks up where it was. Someone else's Continue watching is theirs to change.
+    // Takes a title out of Continue watching in your own library until any of its videos is played again. Not finished, it
+    // moves to Unwatched. Its places and watched marks stay, so it picks up where it was. Someone else's Continue watching
+    // is theirs to change.
     private async void RemoveFromContinue(LibraryCardView view, bool keyboard)
     {
         if (GuestLibrary || view.IsRemote || view.HomeSection != "continue") return;

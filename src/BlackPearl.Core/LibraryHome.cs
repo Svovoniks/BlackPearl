@@ -4,9 +4,10 @@ public record HomeLibraryCard(LibraryCard Card, string Section, long PositionMs 
 // A title with the facts Home uses to describe it and filter mystery draws. AddedAt: when its newest file arrived
 // (LibraryAdded), 0 when unknown. Finished: a started title watched to the end, as its watched mark says.
 public record HomeTitle(LibraryCard Card, int Episodes, int? Minutes, long AddedAt = 0, bool Finished = false);
-// Unseen lists the unstarted titles newest first, as the Unwatched row does; Seen the started ones, to draw a rewatch from.
-// Removed counts the titles taken out of Continue watching by hand and not played since.
-public record HomeOverview(List<HomeLibraryCard> Entries, HomeTitle[] Unseen, HomeTitle[] Seen, int Removed = 0);
+// Unseen lists the unstarted titles newest first; Seen the started ones, to draw a rewatch from. Removed counts the titles
+// taken out of Continue watching by hand and not played since. Unwatched is the Unwatched row's whole list, newest first:
+// Unseen and the removed titles not finished yet, which would otherwise be nowhere on Home.
+public record HomeOverview(List<HomeLibraryCard> Entries, HomeTitle[] Unseen, HomeTitle[] Seen, int Removed, HomeTitle[] Unwatched);
 public enum MysteryLength { Any, Short, Evening, LongNight }
 
 public static class LibraryHome
@@ -14,7 +15,8 @@ public static class LibraryHome
     public static readonly string[] Kinds = ["Anime", "Show", "Movie"];
     public const int ContinueLimit = 20, SuggestionsPerKind = 7, UnwatchedLimit = 30;
     // Taken out of Continue watching by hand: the video its card stood on, and when (Unix milliseconds). The title stays
-    // out until one of its videos is played after that, and keeps its places and watched marks meanwhile.
+    // out until one of its videos is played after that, and keeps its places and watched marks meanwhile. Not finished, it
+    // is in the Unwatched row until then.
     public const string HiddenPrefix = "continue-hidden:";
     public static List<HomeLibraryCard> Browse(IEnumerable<MediaItem> source, IReadOnlyDictionary<string, string>? playback = null, int seed = 0) =>
         Overview(source, playback, seed).Entries;
@@ -35,6 +37,7 @@ public static class LibraryHome
         var continuing = new List<(HomeLibraryCard Entry, long Played)>();
         var unseen = new List<HomeTitle>();
         var seen = new List<HomeTitle>();
+        var unfinished = new List<HomeTitle>();
         var removed = 0;
         foreach (var title in titles)
         {
@@ -47,17 +50,25 @@ public static class LibraryHome
                 files.Select(item => item.RuntimeMinutes).FirstOrDefault(minutes => minutes > 0),
                 files.Select(item => LibraryAdded.At(playback, item.Id) ?? 0).DefaultIfEmpty().Max(), finished);
             if (!started) { unseen.Add(Facts(false)); continue; }
-            seen.Add(Facts(LibraryWatchProgress.IsWatched(members, title, Watched, Position)));
-            // Removed from Continue watching and not played since: it stays a started title, out of the row.
+            var facts = Facts(LibraryWatchProgress.IsWatched(members, title, Watched, Position));
+            seen.Add(facts);
+            // Removed from Continue watching and not played since: it stays a started title, out of that row, and goes to
+            // Unwatched unless it was a rewatch.
             var latest = members.Max(item => Played(item.Id));
             var hidden = members.Any(item => Hidden(item.Id) >= latest);
-            void Continue(HomeLibraryCard entry) { if (hidden) removed++; else continuing.Add((entry, latest)); }
+            void Continue(HomeLibraryCard entry, bool rewatch)
+            {
+                if (!hidden) { continuing.Add((entry, latest)); return; }
+                removed++;
+                if (!rewatch) unfinished.Add(facts);
+            }
             // A film continues with a copy left part-way, the one played last; with none, a watched copy means it's done. A
             // watched copy being watched again is part-way too, at its place in the rewatch.
             if (title.Level == "movie")
             {
                 if (members.Where(item => item.Available && Resume(item.Id) >= 10000).MaxBy(item => Played(item.Id)) is { } resume)
-                    Continue(new(resume.Id == title.Media.Id ? title : title with { Media = resume }, "continue", Resume(resume.Id)));
+                    Continue(new(resume.Id == title.Media.Id ? title : title with { Media = resume }, "continue", Resume(resume.Id)),
+                        rewatch: members.Any(item => Watched(item.Id)));
                 continue;
             }
             var remaining = files.Where(item => !Completed(item)).OrderBy(item => item.Season ?? int.MaxValue)
@@ -74,6 +85,7 @@ public static class LibraryHome
             // Every episode watched: a show being watched again continues with the episode rewatched last, where the rewatch
             // left it, or once that was seen to the end, the episode after it. A show finished and not started again, or
             // whose rewatch reached its last episode, stays out.
+            var rewatching = next is null;
             if (next is null)
             {
                 bool Counts(MediaItem item) => !regular || Regular(item);
@@ -90,7 +102,7 @@ public static class LibraryHome
             }
             var card = next.Series is null ? title : new LibraryCard(next.Series + " · " + next.EpisodeDisplayTitle,
                 next.Caption, LibraryCatalog.EpisodeArtwork(next), next, "episode", next.Season);
-            Continue(new(card, "continue", Resume(next.Id)));
+            Continue(new(card, "continue", Resume(next.Id)), rewatch: rewatching);
         }
         // Most recently played first; titles without a play time keep catalog order.
         var result = continuing.OrderByDescending(entry => entry.Played).Select(entry => entry.Entry).Take(ContinueLimit).ToList();
@@ -104,12 +116,15 @@ public static class LibraryHome
                 .Select(card => new HomeLibraryCard(card, "suggestions")));
         }
         if (titles.Count > 0) result.Add(new(titles.MinBy(card => Rank(card, "mystery", seed), StringComparer.Ordinal)!, "mystery"));
-        // Unwatched: every unstarted title, newest first; a show is as new as its newest file. Titles with no known date
-        // follow, by their stable identity, so metadata arriving in the background doesn't reorder them. It comes last, so
-        // apps that don't know it find the other sections where they were.
-        var newest = unseen.OrderByDescending(title => title.AddedAt).ThenBy(title => LibraryIdentity.TitleKey(title.Card.Media), StringComparer.Ordinal).ToArray();
-        result.AddRange(newest.Take(UnwatchedLimit).Select(title => new HomeLibraryCard(title.Card, "unwatched")));
-        return new(result, newest, seen.ToArray(), removed);
+        // Unwatched: every unstarted title and the unfinished ones removed from Continue watching, newest first; a show is
+        // as new as its newest file. Titles with no known date follow, by their stable identity, so metadata arriving in the
+        // background doesn't reorder them. It comes last, so apps that don't know it find the other sections where they were.
+        static HomeTitle[] Newest(IEnumerable<HomeTitle> list) => list.OrderByDescending(title => title.AddedAt)
+            .ThenBy(title => LibraryIdentity.TitleKey(title.Card.Media), StringComparer.Ordinal).ToArray();
+        var newest = Newest(unseen);
+        // The limit is for unstarted titles only: an unfinished one, however old its files, has no other place on Home.
+        result.AddRange(Newest(newest.Take(UnwatchedLimit).Concat(unfinished)).Select(title => new HomeLibraryCard(title.Card, "unwatched")));
+        return new(result, newest, seen.ToArray(), removed, Newest(newest.Concat(unfinished)));
     }
     public static bool Matches(HomeTitle title, string? kind, MysteryLength length)
     {

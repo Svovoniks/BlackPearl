@@ -151,7 +151,6 @@
          <Button DockPanel.Dock="Right" Click="ReshuffleHomeRow" Style="{StaticResource QuietButton}" Padding="8,4" MinHeight="0" Margin="0" AutomationProperties.Name="{Binding ReshuffleLabel}">
           <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE72C;" Style="{StaticResource Icon}" FontSize="11" Margin="0,1,6,0"/><TextBlock Text="New suggestions" FontSize="12.5"/></StackPanel></Button>
          <TextBlock Text="{Binding Label}" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Bottom"/>
-         <TextBlock Text="{Binding CountText}" Foreground="{DynamicResource Muted}" FontSize="12" Margin="10,0,0,3" VerticalAlignment="Bottom"/>
         </DockPanel>
         <!-- Room around the artwork for its shadow, which the scroller would cut off. -->
         <local:HorizontalScroller Padding="0,10,0,26" ArrowCenter="115">
@@ -228,13 +227,12 @@
       </DockPanel>
      </Border>
 
-     <!-- Every title not started yet, the ones added last first. -->
+     <!-- Every title not started yet, and the unfinished ones removed from Continue watching, the ones added last first. -->
      <StackPanel x:Name="HomeUnwatchedSection" Margin="0,0,0,8" Visibility="Collapsed">
       <DockPanel>
        <Button x:Name="HomeUnwatchedAll" DockPanel.Dock="Right" Click="OpenHomeUnwatched" Style="{StaticResource QuietButton}" Foreground="{DynamicResource Accent}" Padding="8,4" MinHeight="0" Margin="10,0,0,0" VerticalAlignment="Bottom" AutomationProperties.Name="See all unwatched titles in library">
         <StackPanel Orientation="Horizontal"><TextBlock Text="See all" FontSize="12.5"/><TextBlock Text="&#xE76C;" Style="{StaticResource Icon}" FontSize="9" Margin="6,1,0,0"/></StackPanel></Button>
        <TextBlock Text="Unwatched" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Bottom"/>
-       <TextBlock x:Name="HomeUnwatchedCount" Foreground="{DynamicResource Muted}" FontSize="12" Margin="10,0,0,4" VerticalAlignment="Bottom"/>
       </DockPanel>
       <!-- Room around the artwork for its shadow, which the scroller would cut off. -->
       <local:HorizontalScroller Padding="0,10,0,26" ArrowCenter="115">
