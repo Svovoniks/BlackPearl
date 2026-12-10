@@ -40,8 +40,10 @@ static class HomeLibraryFixture
         var hiding = new Dictionary<string, string>(playback) { [LibraryHome.HiddenPrefix + "film"] = "2500" };
         string[] Continuing() => LibraryHome.Browse(items, hiding, 7).Where(entry => entry.Section == "continue").Select(entry => entry.Card.Media.Id).ToArray();
         check(Continuing() is ["a3"] && LibraryHome.Overview(items, hiding, 7) is var hidden && hidden.Removed == 1 && hidden.Seen.Any(title => title.Card.Media.Id == "film") &&
-            !hidden.Entries.Any(entry => entry.Section is "suggestions" or "unwatched" && entry.Card.Media.Id == "film"),
+            !hidden.Unseen.Any(title => title.Card.Media.Id == "film") && !hidden.Entries.Any(entry => entry.Section == "suggestions" && entry.Card.Media.Id == "film"),
             "a film removed from Continue watching leaves the row and stays a started title, not a suggestion");
+        string[] Waiting() => LibraryHome.Browse(items, hiding, 7).Where(entry => entry.Section == "unwatched").Select(entry => entry.Card.Media.Series ?? entry.Card.Media.Id).Order().ToArray();
+        check(Waiting().SequenceEqual(new[] { "film", "fresh", "New anime", "New show" }.Order()), "an unfinished film removed from Continue watching is in Unwatched");
         check(SharedLibrary.Browse(items, new LibraryBrowseRequest(Home: true, Seed: 7), playback: hiding).Entries.Where(entry => entry.HomeSection == "continue").Select(entry => entry.Id).SequenceEqual(["a3"]),
             "a title removed from Continue watching leaves the phone's and the guests' Home too");
         hiding["played:film"] = "2600";
@@ -49,10 +51,20 @@ static class HomeLibraryFixture
             "a film played again after it was removed comes back, where it was");
         hiding[LibraryHome.HiddenPrefix + "a3"] = "3000";
         check(Continuing() is ["film"], "a show removed from Continue watching leaves the row");
+        check(Waiting().SequenceEqual(new[] { "Started show", "fresh", "New anime", "New show" }.Order()),
+            "an unfinished show removed from Continue watching is in Unwatched however much of it was watched, and a film played again leaves it");
+        check(SharedLibrary.Browse(items, new LibraryBrowseRequest(Unwatched: true), playback: hiding).Entries.Single(entry => entry.Title == "Started show") is { Level: "series", Episodes: 3, HomeSection: "unwatched" },
+            "the phone's unwatched list has the removed show too, with its episode count");
         hiding["played:a1"] = "3100";
-        check(Continuing() is ["a3", "film"] && LibraryHome.Overview(items, hiding, 7).Removed == 0, "playing any of a removed show's episodes brings it back");
+        check(Continuing() is ["a3", "film"] && LibraryHome.Overview(items, hiding, 7).Removed == 0 && !Waiting().Contains("Started show"),
+            "playing any of a removed show's episodes brings it back, out of Unwatched");
         hiding[LibraryHome.HiddenPrefix + "film"] = "9000"; hiding["watched:film"] = "true"; hiding["position:film"] = "0";
-        check(LibraryHome.Overview(items, hiding, 7).Removed == 0, "a removed title finished since isn't counted as removed: it would have left the row anyway");
+        check(LibraryHome.Overview(items, hiding, 7).Removed == 0 && !Waiting().Contains("film"), "a removed title finished since isn't counted as removed, nor unwatched: it would have left the row anyway");
+        // A rewatch removed from Continue watching was finished once: it doesn't become unwatched.
+        hiding[LibraryWatchProgress.RewatchPrefix + "film"] = "60000"; hiding[LibraryWatchProgress.RewatchPrefix + "done"] = "60000";
+        hiding["played:done"] = "5000"; hiding[LibraryHome.HiddenPrefix + "done"] = "9000";
+        check(LibraryHome.Overview(items, hiding, 7).Removed == 2 && !Waiting().Contains("film") && !Waiting().Contains("Finished show"),
+            "a film or show being watched again and removed from Continue watching stays out of Unwatched");
         // Shuffle: an earlier episode left part-way, then a later one played after it.
         playback["position:a2"] = "86000"; playback["played:a2"] = "2500";
         HomeLibraryCard ShowCard() => LibraryHome.Browse(items, playback, 7).Single(entry => entry.Section == "continue" && entry.Card.Media.Series is not null);
@@ -94,9 +106,26 @@ static class HomeLibraryFixture
         check(SpecialsCard() is null, "a show with only specials left unwatched leaves continue watching");
         specialPlayback["position:pilot"] = "60000";
         check(SpecialsCard() is { Card.Media.Id: "pilot", PositionMs: 60000 }, "a special left part-way still continues");
+        // Such a show is finished all the same: removed from Continue watching, it doesn't become unwatched.
+        bool Unfinished(MediaItem[] source, IReadOnlyDictionary<string, string> settings)
+        {
+            var overview = LibraryHome.Overview(source, settings, 7);
+            check(overview.Removed == 1, "the fixture's show was taken out of Continue watching");
+            return overview.Entries.Any(entry => entry.Section == "unwatched");
+        }
+        var removedSpecial = new Dictionary<string, string>(specialPlayback) { [LibraryHome.HiddenPrefix + "pilot"] = "1" };
+        check(!Unfinished(specials, removedSpecial), "a finished show removed with a special part-way stays out of Unwatched");
+        removedSpecial.Remove("position:pilot"); removedSpecial["position:p-nced"] = "15000";
+        check(!Unfinished(specials, removedSpecial), "a finished show removed with a bonus clip part-way stays out of Unwatched");
+        removedSpecial["rewatch:p-s1"] = "60000";
+        check(!Unfinished(specials, removedSpecial), "a rewatch removed with a bonus clip part-way stays out of Unwatched");
+        removedSpecial["watched:p-s2b"] = "false";
+        check(Unfinished(specials, removedSpecial), "a show removed with a bonus clip part-way and an episode left is in Unwatched");
         MediaItem[] onlySpecials = [Episode("ova1", "OVA show", 0, 1), Episode("ova2", "OVA show", 0, 2)];
         check(LibraryHome.Browse(onlySpecials, new Dictionary<string, string> { ["watched:ova1"] = "true" }, 7)
             .SingleOrDefault(entry => entry.Section == "continue")?.Card.Media.Id == "ova2", "a show with nothing but specials goes through them in order");
+        check(Unfinished(onlySpecials, new Dictionary<string, string> { ["watched:ova1"] = "true", [LibraryHome.HiddenPrefix + "ova2"] = "1" }),
+            "a show with nothing but specials, removed with one left, is in Unwatched");
         // Rewatching: every episode watched, some with an old place left from before they were marked.
         MediaItem[] again = [Episode("r1", "Again show", 1, 1), Episode("r2", "Again show", 1, 2), Episode("r3", "Again show", 2, 1),
             new("rfilm", "C:/private/rfilm.mkv", "Again film", "Movie", RuntimeMinutes: 100)];
@@ -221,6 +250,11 @@ static class HomeLibraryFixture
         var dated = many.ToDictionary(item => "added:" + item.Id, item => item.Id[1..]);
         check(LibraryHome.Overview(many, dated).Entries.Where(entry => entry.Section == "unwatched").Select(entry => entry.Card.Media.Id)
             .SequenceEqual(Enumerable.Range(12, LibraryHome.UnwatchedLimit).Reverse().Select(index => "m" + index)), "the Unwatched row shows the newest titles up to its limit");
+        // m0 is the oldest, well past the limit.
+        var dropped = new Dictionary<string, string>(dated) { ["position:m0"] = "60000", ["played:m0"] = "1", [LibraryHome.HiddenPrefix + "m0"] = "2" };
+        check(LibraryHome.Overview(many, dropped).Entries.Where(entry => entry.Section == "unwatched").Select(entry => entry.Card.Media.Id)
+            .SequenceEqual(Enumerable.Range(12, LibraryHome.UnwatchedLimit).Reverse().Append(0).Select(index => "m" + index)),
+            "an unfinished title removed from Continue watching is in the Unwatched row even when its files are older than the row's limit reaches");
         // The phone's See all: every unstarted title, in pages, newest first.
         var request = new LibraryBrowseRequest(Unwatched: true);
         var first = SharedLibrary.Browse(many, request, playback: dated, pageSize: 40);

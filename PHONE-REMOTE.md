@@ -273,8 +273,9 @@ Phone → PC: `{"type":"browse","request":<n>,"home":false,"category":0,"query":
 `category` is 0 for all videos, 1 films, 2 shows, 3 anime, 6 music. `parentId` with a show's entry id lists its
 seasons; with a `season` as well, that season's episodes. `home` true lists Home instead: Continue watching, then
 suggestions for each kind (shuffled by `seed`), then one random pick, then (PCs that list `unwatched`) up to 30 titles
-not started yet, newest first. `"unwatched":true` lists every title not started yet, newest first, in pages, with
-location `Unwatched`; a PC that doesn't list `unwatched` answers it as an ordinary browse.
+not started yet, newest first. From 0.3.193 these also include, beyond the 30, every unfinished title removed from
+Continue watching. `"unwatched":true` lists all of them, newest first, in pages, with location `Unwatched`; a PC that
+doesn't list `unwatched` answers it as an ordinary browse.
 
 PC → phone:
 
@@ -421,9 +422,9 @@ or a season marks all its episodes. It answers `{"type":"done","request":<n>}` o
 A PC whose welcome lists `hide-continue` (from 0.3.168) lets the phone take a title out of Continue watching. Phone → PC:
 `{"type":"hide-continue","request":<n>,"id":"…","hidden":true}`, with the `id` of a Continue watching entry (the video it
 names). The title leaves the row, on the PC's Home as on the phone's, until any of its videos is played again after that,
-on the PC or on a phone; its resume points and watched marks stay as they were. `"hidden":false` puts it back (an Undo);
-without `hidden` it is taken out. The PC answers `{"type":"done","request":<n>}` once saved, or an `error` with code
-`invalid` (`hidden` isn't true or false) or `gone` (the video left the library), and the `request`. It needs no
+on the PC or on a phone; its resume points and watched marks stay as they were. Until then, an unfinished title is in
+Unwatched (from 0.3.193). `"hidden":false` puts it back (an Undo); without `hidden` it is taken out. The PC answers
+`{"type":"done","request":<n>}` once saved, or an `error` with code `invalid` (`hidden` isn't true or false) or `gone` (the video left the library), and the `request`. It needs no
 `canStart`.
 
 ### A show's versions
