@@ -201,7 +201,7 @@ public sealed class PeerTransport : IDisposable
             IceServers = TurnOverTls.Route(iceServers), MaxMessageSize = 65536, Mtu = 1200,
             TransportPolicy = relayOnly ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
         };
-        try { peer = new RtcPeerConnection(configuration); }
+        try { peer = IcePeer.Create(configuration); }
         catch (DllNotFoundException ex) when (OperatingSystem.IsWindows()) { throw new IOException("The Windows media transport or its Visual C++ runtime is missing. Republish using build.ps1 -Publish or reinstall the complete BlackPearl package.", ex); }
         peer.OnLocalDescriptionSafe += (_, d) => { PlaybackDiagnostics.Record("signal-local", new { transport = DiagnosticId, type = "sdp" }); Signal?.Invoke("sdp", Wire.Serialize(d)); };
         peer.OnCandidateSafe += (_, c) => { PlaybackDiagnostics.Record("signal-local", new { transport = DiagnosticId, type = "ice" }); Signal?.Invoke("ice", Wire.Serialize(c)); };
@@ -246,7 +246,7 @@ public sealed class PeerTransport : IDisposable
         {
             if (mediaPeer is not null) return;
             isolateMedia = true;
-            mediaPeer = new RtcPeerConnection(configuration);
+            mediaPeer = IcePeer.Create(configuration);
             mediaPeer.OnLocalDescriptionSafe += (_, description) => controls!.Send(Wire.Serialize(new WireMessage("media-signal", Text: "sdp", Data: Wire.Serialize(description))));
             mediaPeer.OnCandidateSafe += (_, candidate) => controls!.Send(Wire.Serialize(new WireMessage("media-signal", Text: "ice", Data: Wire.Serialize(candidate))));
             mediaPeer.OnDataChannel += (_, data) => Attach(data);
@@ -642,7 +642,7 @@ public sealed class PeerTransport : IDisposable
         lock (mediaGate)
         {
             if (lanes.TryGetValue(number, out var existing)) return existing;
-            var peer = new RtcPeerConnection(configuration);
+            var peer = IcePeer.Create(configuration);
             var lane = new MediaLane(number, peer);
             lanes[number] = lane;
             peer.OnLocalDescriptionSafe += (_, description) => SendLaneSignal(lane, "lane-sdp", Wire.Serialize(description));

@@ -84,7 +84,9 @@ sealed class FakePhone : IAsyncDisposable
         // A PC's home-network socket hands out the session id to offer under (PHONE-REMOTE.md, "On the home network").
         using (var data = JsonDocument.Parse(welcome.Data!))
             if (data.RootElement.TryGetProperty("session", out var handed) && handed.GetString() is { Length: 32 } given) { result.session = given; result.lan = true; }
-        result.peer = new RtcPeerConnection(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
+        // This stand-in runs on Windows too. As offerer it can be the first socket on libjuice's shared
+        // poll thread, before the PC's socket has joined it, so it needs its own loopback wake-up.
+        result.peer = IcePeer.Create(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
         result.peer.OnLocalDescriptionSafe += (_, d) => result.Signal("sdp", Wire.Serialize(new RemoteSdp(d.Type == RtcDescriptionType.Offer ? "offer" : "answer", d.Sdp)));
         result.peer.OnCandidateSafe += (_, c) => result.Signal("ice", Wire.Serialize(new RemoteIce(c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, c.Mid)));
         result.peer.OnConnectionStateChange += (_, s) => { if (s is DataChannelDotnet.Bindings.rtcState.RTC_CLOSED or DataChannelDotnet.Bindings.rtcState.RTC_FAILED or DataChannelDotnet.Bindings.rtcState.RTC_DISCONNECTED) result.closed.TrySetResult(); };
@@ -189,7 +191,7 @@ sealed class FakePhone : IAsyncDisposable
     public MediaLink OpenMediaLink(int number)
     {
         var link = links[number] = new MediaLink(this, number);
-        link.Peer = new RtcPeerConnection(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
+        link.Peer = IcePeer.Create(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
         link.Peer.OnLocalDescriptionSafe += (_, d) => Send(new { type = "media-link", link = number, sdp = d.Sdp });
         link.Peer.OnCandidateSafe += (_, c) => Send(new { type = "media-link", link = number, candidate = c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, mid = c.Mid });
         link.Media = link.Peer.CreateDataChannel(new RtcCreateDataChannelArgs { Label = PhoneRemoteProtocol.MediaLabel });

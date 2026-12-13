@@ -14,7 +14,7 @@ static class PeerMediaFixture
         foreach (var newHost in new[] { true, false })
         {
             using var modern = new PeerTransport([]);
-            using var legacy = new RtcPeerConnection(new RtcPeerConfiguration { MaxMessageSize = 65536 });
+            using var legacy = IcePeer.Create(new RtcPeerConfiguration { MaxMessageSize = 65536 });
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var signals = Channel.CreateUnbounded<Action>();
             modern.Signal += (type, data) => signals.Writer.TryWrite(() => {
