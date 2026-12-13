@@ -47,7 +47,30 @@ static class TurnOverTlsFixture
         TurnOverTls.Route([Served[0], "turns:turn.example.net:443?transport=tcp"], "", Port);
         check(bridged is null, "a TURN server without credentials isn't bridged");
 
+        check(IcePeer.HostPort("a=candidate:1 1 UDP 123 192.0.2.1 51234 typ host") == 51234 &&
+            IcePeer.HostPort("candidate:2 1 udp 123 2001:db8::1 51234 typ host generation 0") == 51234,
+            "the peer's UDP port comes from a local host candidate, regardless of address family");
+        check(new[] { "UDP 123 192.0.2.1 51234 typ relay", "UDP 123 192.0.2.1 51234 typ srflx", "TCP 123 192.0.2.1 51234 typ host",
+            "UDP 123 192.0.2.1 0 typ host", "UDP 123 192.0.2.1 65536 typ host", "UDP" }
+            .All(fields => IcePeer.HostPort("candidate:1 1 " + fields) is null), "only well-formed UDP host ports can wake the peer");
+        if (OperatingSystem.IsWindows()) await Gathering(check);
         await Framing(check);
+    }
+
+    // Give the native peer a local TURN endpoint, with no other peer to send it packets. On a PC where the
+    // Windows IPv6 loopback wake-up is lost the first Allocate otherwise takes a minute, past the phone's timeout.
+    static async Task Gathering(Action<bool, string> check)
+    {
+        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)server.Client.LocalEndPoint!).Port;
+        using var stun = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var peer = new PeerTransport([$"turn://test:example@127.0.0.1:{port}?transport=udp", $"stun:localhost:{((IPEndPoint)stun.Client.LocalEndPoint!).Port}"]);
+        var timer = Stopwatch.StartNew();
+        peer.StartOffer();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var packet = await server.ReceiveAsync(timeout.Token);
+        check(packet.Buffer.Length >= 20 && BinaryPrimitives.ReadUInt16BigEndian(packet.Buffer) == 3,
+            $"a Windows peer requests a relay before the phone times out, without incoming traffic ({timer.ElapsedMilliseconds} ms)");
     }
 
     // A stand-in TURN server on plain TCP that records each frame it reads and answers with the frames it is told to.

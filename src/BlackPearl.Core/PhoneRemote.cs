@@ -791,7 +791,7 @@ public sealed class PhoneRemoteHost : IDisposable
         // the very thing that is down, and a relay-only setting can't be kept without one.
         if (viaLan) { servers = []; relay = false; }
         else servers = TurnOverTls.Route(servers);
-        var connection = new RtcPeerConnection(new RtcPeerConfiguration
+        var connection = IcePeer.Create(new RtcPeerConfiguration
         {
             IceServers = servers, MaxMessageSize = 65536, Mtu = 1200,
             TransportPolicy = relay ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
@@ -907,7 +907,7 @@ public sealed class PhoneRemoteHost : IDisposable
         RtcPeerConnection connection;
         try
         {
-            connection = new RtcPeerConnection(new RtcPeerConfiguration
+            connection = IcePeer.Create(new RtcPeerConfiguration
             {
                 IceServers = session.IceServers, MaxMessageSize = 65536, Mtu = 1200,
                 TransportPolicy = session.RelayOnly ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
