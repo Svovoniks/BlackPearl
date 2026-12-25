@@ -1,0 +1,549 @@
+//! The pages that share BlackPearl's media catalog. A route retains its scroll
+//! handles while a nested season or details page is open.
+mod artwork;
+pub(crate) mod catalog;
+mod details;
+mod grid;
+mod home;
+mod inspector;
+mod search;
+
+use crate::{
+    input::{InputEvent, TextInput},
+    library::MediaItem,
+    theme::{DISPLAY_FONT, Theme, icon},
+};
+use catalog::*;
+use gpui::{
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, ObjectFit, Pixels, Point, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, TextAlign, UniformListScrollHandle, Window, anchored,
+    deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgba,
+    uniform_list,
+};
+use home::Home;
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, time::Instant};
+type ControlBounds = Rc<RefCell<Vec<gpui::Bounds<Pixels>>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowsePage {
+    Home,
+    Search,
+    Library,
+    Music,
+}
+
+impl BrowsePage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Library => "Library",
+            Self::Search => "Search",
+            Self::Music => "Music",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BrowseEvent {
+    Play(String),
+    AddToQueue(String),
+    OpenFolders,
+    Rescan,
+    PageChanged(BrowsePage),
+    ToggleWatched(String),
+    OpenFolder(String),
+    JoinRoom,
+    AddTitle(String),
+    WatchTogether(String),
+    Restart(String),
+    HideContinue(String),
+    PlayAll(Vec<String>),
+    SetWatched(Vec<String>, bool),
+    QueueMany(Vec<String>),
+    FixMatch(String),
+    Acquire(String, Option<i32>),
+    Follow(String),
+    Version(String, String),
+    SaveItems(Vec<MediaItem>),
+    BackdropChanged,
+    Remove(Vec<String>),
+}
+
+impl EventEmitter<BrowseEvent> for Browse {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Filter(usize),
+    Mystery(usize),
+    Card(usize),
+}
+
+#[derive(Clone)]
+struct Route {
+    location: Location,
+    grid: UniformListScrollHandle,
+    page: ScrollHandle,
+}
+impl Route {
+    fn new(location: Location) -> Self {
+        Self {
+            location,
+            grid: UniformListScrollHandle::new(),
+            page: ScrollHandle::new(),
+        }
+    }
+}
+
+pub struct Browse {
+    theme: Theme,
+    db: Catalog,
+    acquisition: Option<Entity<crate::acquisition::Acquisition>>,
+    cards: Vec<Card>,
+    route: Route,
+    history: Vec<Route>,
+    input: Entity<TextInput>,
+    focus: FocusHandle,
+    home: Home,
+    width: f32,
+    tab_bounds: ControlBounds,
+    pill_bounds: ControlBounds,
+    glide: Option<grid::Glide>,
+    menu: Option<(Menu, Point<Pixels>)>,
+    menu_index: usize,
+    menu_scroll: ScrollHandle,
+    selection: BTreeSet<usize>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+    file_details: bool,
+    inspector: inspector::Inspector,
+    artwork: artwork::Artwork,
+}
+
+fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn center() -> Div {
+    row().justify_center()
+}
+fn space() -> Div {
+    div().flex_1()
+}
+fn text(s: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px((size * 1.4).round()))
+        .text_color(color)
+        .child(s.into())
+}
+fn serif(s: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+    text(s, size, color).font_family(DISPLAY_FONT)
+}
+fn semibold(s: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+    text(s, size, color).font_weight(FontWeight::SEMIBOLD)
+}
+fn fade(color: Hsla, angle: f32) -> gpui::Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(color, 0.),
+        linear_color_stop(color.opacity(0.), 1.),
+    )
+}
+fn picture(art: &str, fit: ObjectFit) -> gpui::Img {
+    img(PathBuf::from(art))
+        .size_full()
+        .rounded(px(12.))
+        .object_fit(fit)
+}
+fn control_base(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
+    center()
+        .id(id)
+        .tab_stop(true)
+        .flex_none()
+        .cursor_pointer()
+        .h(px(40.))
+        .px(px(16.))
+        .gap(px(8.))
+        .rounded(px(11.))
+        .text_size(px(14.))
+        .text_color(t.ink)
+        .bg(t.elevated)
+        .focus_visible(move |s| s.border_1().border_color(t.accent))
+}
+fn control(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
+    control_base(id, t).map(t.pebble(false, true))
+}
+fn primary(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
+    control_base(id, t).map(t.pebble(true, true))
+}
+fn quiet(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
+    control_base(id, t)
+        .bg(gpui::transparent_black())
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .text_color(t.muted)
+        .hover(move |s| s.bg(t.hover).text_color(t.ink))
+        .active(move |s| s.bg(t.accent_soft))
+}
+
+impl Browse {
+    pub fn new(theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("Search your library", theme, cx);
+            input.set_borderless(true, cx);
+            input
+        });
+        cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed(value) => {
+                this.route.location.search.query = value.clone();
+                this.filter_changed(cx);
+            }
+            InputEvent::Submit => {
+                if !this.cards.is_empty() {
+                    this.focus.focus(window, cx);
+                    this.cursor = Some(0);
+                    cx.notify();
+                }
+            }
+            InputEvent::Escape => {
+                if !this.route.location.search.query.is_empty() {
+                    this.set_query(String::new(), cx);
+                } else {
+                    this.focus.focus(window, cx);
+                }
+            }
+        })
+        .detach();
+        Self {
+            theme,
+            db: Catalog::default(),
+            acquisition: None,
+            cards: vec![],
+            route: Route::new(Location::new(BrowsePage::Home)),
+            history: vec![],
+            input,
+            focus: cx.focus_handle(),
+            home: Home::default(),
+            width: 900.,
+            tab_bounds: Default::default(),
+            pill_bounds: Default::default(),
+            glide: None,
+            menu: None,
+            menu_index: 0,
+            menu_scroll: ScrollHandle::new(),
+            selection: BTreeSet::new(),
+            anchor: None,
+            cursor: None,
+            file_details: false,
+            inspector: Default::default(),
+            artwork: Default::default(),
+        }
+    }
+
+    pub fn set_acquisition(
+        &mut self,
+        entity: Entity<crate::acquisition::Acquisition>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        self.acquisition = Some(entity);
+        cx.notify();
+    }
+    fn can_acquire(&self, m: &MediaItem, cx: &gpui::App) -> bool {
+        m.is_virtual
+            && self
+                .acquisition
+                .as_ref()
+                .is_some_and(|a| a.read(cx).can_acquire(m))
+    }
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.input.update(cx, |i, cx| i.set_theme(theme, cx));
+        cx.notify();
+    }
+    pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
+        self.db = Catalog::new(items);
+        self.home.rebuild(&self.db);
+        self.refresh(cx);
+    }
+    pub fn navigate(&mut self, page: BrowsePage, window: &mut Window, cx: &mut Context<Self>) {
+        self.artwork.editor = None;
+        self.artwork.message.clear();
+        let mut loc = Location::new(page);
+        loc.search = self.route.location.search.clone();
+        loc.category = self.route.location.category;
+        self.history.clear();
+        self.route = Route::new(loc);
+        self.refresh(cx);
+        if page == BrowsePage::Search {
+            self.input.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+    pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.artwork.editor.is_some() {
+            self.close_editor(window, cx);
+            return true;
+        }
+        if self.menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if !self.selection.is_empty() {
+            self.clear_selection(cx);
+            return true;
+        }
+        let Some(route) = self.history.pop() else {
+            return false;
+        };
+        self.route = route;
+        self.focus.focus(window, cx);
+        self.refresh(cx);
+        cx.emit(BrowseEvent::PageChanged(self.route.location.page));
+        true
+    }
+    pub fn open_details(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.db.by_id.contains_key(&id) {
+            return;
+        }
+        let mut loc = self.route.location.clone();
+        loc.detail = Some(id);
+        self.push(loc, cx);
+    }
+    fn push(&mut self, location: Location, cx: &mut Context<Self>) {
+        self.glide = None;
+        let page = if let Some(i) = location
+            .detail
+            .as_ref()
+            .and_then(|id| self.db.by_id.get(id))
+        {
+            if self.db.items[*i].is_music() {
+                BrowsePage::Music
+            } else {
+                BrowsePage::Library
+            }
+        } else {
+            location.page
+        };
+        let old = std::mem::replace(&mut self.route, Route::new(location));
+        self.history.push(old);
+        self.refresh(cx);
+        cx.emit(BrowseEvent::PageChanged(page));
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let loc = &mut self.route.location;
+        if loc
+            .series
+            .as_ref()
+            .is_some_and(|s| self.db.title(s).is_none())
+        {
+            loc.series = None;
+            loc.season = None;
+        }
+        if loc
+            .detail
+            .as_ref()
+            .is_some_and(|s| !self.db.by_id.contains_key(s))
+        {
+            loc.detail = None;
+        }
+        if self.input.read(cx).value() != loc.search.query {
+            self.input
+                .update(cx, |i, cx| i.set_value(loc.search.query.clone(), cx));
+        }
+        self.cards = if loc.detail.is_some() || loc.page == BrowsePage::Home && loc.series.is_none()
+        {
+            vec![]
+        } else {
+            self.db.browse(loc)
+        };
+        self.menu = None;
+        self.cursor = None;
+        self.file_details = false;
+        self.load_inspector(cx);
+        self.load_backdrop(cx);
+        self.clear_selection(cx);
+    }
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.route.grid = UniformListScrollHandle::new();
+        self.refresh(cx);
+    }
+    fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.route.location.search.query = query;
+        self.filter_changed(cx);
+    }
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection.clear();
+        self.anchor = None;
+        cx.notify();
+    }
+    fn activate(&mut self, main: usize, level: Level, cx: &mut Context<Self>) {
+        let m = &self.db.items[main];
+        let mut loc = self.route.location.clone();
+        match level {
+            Level::Title if m.series.is_some() => {
+                loc.series = Some(m.id.clone());
+                loc.season = None;
+                if loc.page == BrowsePage::Home {
+                    loc.page = BrowsePage::Library;
+                    loc.category = Category::All;
+                }
+            }
+            Level::Season(s) => loc.season = Some(s),
+            _ => loc.detail = Some(m.id.clone()),
+        }
+        self.push(loc, cx);
+    }
+    fn emit(
+        &self,
+        event: BrowseEvent,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, _, _, cx| {
+            this.menu = None;
+            cx.stop_propagation();
+            cx.emit(event.clone());
+            cx.notify();
+        })
+    }
+    fn show_menu(
+        &mut self,
+        menu: Menu,
+        p: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = Some((menu, p));
+        self.menu_index = 0;
+        self.menu_scroll = ScrollHandle::new();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.artwork.editor.is_some() {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        if self.menu.is_some() {
+            self.menu_key(key, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if key == "escape" {
+            if self.back(window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.cards.is_empty() {
+            return;
+        }
+        let columns = self.columns();
+        let i = self.cursor.unwrap_or(0);
+        let target = match key {
+            "left" => i.saturating_sub(1),
+            "right" => i + 1,
+            "up" => i.saturating_sub(columns),
+            "down" => i + columns,
+            "home" => 0,
+            "end" => self.cards.len() - 1,
+            "a" if e.keystroke.modifiers.control => {
+                self.selection = (0..self.cards.len()).collect();
+                self.anchor = Some(0);
+                i
+            }
+            "enter" if self.cursor.is_some() => {
+                let card = &self.cards[i];
+                self.activate(card.main, card.level, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "space" if self.cursor.is_some() => {
+                self.select(i, false, cx);
+                i
+            }
+            _ => return,
+        }
+        .min(self.cards.len() - 1);
+        self.cursor = Some(target);
+        if e.keystroke.modifiers.shift {
+            self.select(target, true, cx);
+        }
+        self.route
+            .grid
+            .scroll_to_item(target / columns, ScrollStrategy::Top);
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+impl Render for Browse {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(glide) = &self.glide {
+            if glide.start.elapsed().as_millis() < 280 {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
+            } else {
+                self.glide = None;
+            }
+        }
+        let page = if let Some(i) = self
+            .route
+            .location
+            .detail
+            .as_ref()
+            .and_then(|id| self.db.by_id.get(id))
+            .copied()
+        {
+            self.details(i, cx)
+        } else if self.route.location.page == BrowsePage::Home
+            && self.route.location.series.is_none()
+        {
+            self.home_view(window, cx)
+        } else {
+            self.grid(window, cx)
+        };
+        let weak = cx.weak_entity();
+        let width = self.width;
+        col()
+            .relative()
+            .track_focus(&self.focus)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .text_color(self.theme.ink)
+            .text_size(px(14.))
+            .on_key_down(cx.listener(Self::key))
+            .child(page)
+            .when_some(self.artwork.editor.clone(), |el, input| {
+                el.child(self.edit_dialog(input, cx))
+            })
+            .when_some(self.menu, |el, (menu, p)| {
+                el.child(self.popup(menu, p, window, cx))
+            })
+            .on_children_prepainted(move |bounds, _, cx| {
+                if let Some(b) = bounds.first() {
+                    let next = f32::from(b.size.width);
+                    if next > 0. && (width - next).abs() > 0.5 {
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.width = next;
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
+    }
+}

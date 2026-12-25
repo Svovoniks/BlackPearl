@@ -1,0 +1,302 @@
+use super::*;
+
+impl Shell {
+    // A scan, an edit and a metadata refresh can finish in any order.
+    // The newest request must win even if an earlier snapshot takes longer.
+    pub(super) fn reload(
+        &mut self,
+        initial: bool,
+        file: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_revision += 1;
+        let revision = self.load_revision;
+        let db = self.library.clone();
+        let load = cx
+            .background_executor()
+            .spawn(async move { anyhow::Ok((db.all()?, db.folders()?, setting(&db, "rooms"))) });
+        cx.spawn_in(window, async move |this, cx| {
+            let snapshot = load.await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                if revision == s.load_revision {
+                    match snapshot {
+                        Ok((items, folders, rooms)) => {
+                            s.music = items.iter().any(MediaItem::is_music)
+                                || folders.iter().any(|f| f.kind == "Music");
+                            let welcome = folders.is_empty()
+                                && items.is_empty()
+                                && matches!(rooms.trim(), "" | "[]" | "null");
+                            s.library_status = format!(
+                                "{} videos available · {} folders",
+                                items.iter().filter(|m| m.available).count(),
+                                folders.len()
+                            );
+                            if !welcome && initial {
+                                s.status = s.library_status.clone();
+                            }
+                            s.items = items;
+                            s.browse
+                                .update(cx, |b, cx| b.set_items(s.items.clone(), cx));
+                            s.queues
+                                .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
+                            if (!welcome && s.page == Page::Welcome)
+                                || (s.page == Page::Browse(BrowsePage::Music) && !s.music)
+                            {
+                                s.navigate(Page::Browse(BrowsePage::Home), window, cx);
+                            }
+                        }
+                        Err(e) => s.status = format!("Could not read library. {e}"),
+                    }
+                    cx.notify();
+                }
+                if let Some(path) = file {
+                    s.open_path(path, window, cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_scan(&self) {
+        if let Some(flag) = &self.scan {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn rescan(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.scan.is_some() {
+            return;
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        self.scan = Some(token.clone());
+        self.settings.update(cx, |s, cx| s.set_scanning(true, cx));
+        self.status = "Scanning folders…".into();
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        let db = self.library.clone();
+        let scan = cx.background_executor().spawn(async move {
+            let mut last = Instant::now();
+            db.scan_with_progress(move |count, path| {
+                if last.elapsed() >= Duration::from_millis(150) {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    let _ = tx.try_send(format!("Scanning {count} · {file}"));
+                    last = Instant::now();
+                }
+                !token.load(Ordering::Acquire)
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(status) = rx.recv().await {
+                if this
+                    .update(cx, |s, cx| {
+                        s.status = status;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let result = scan.await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                let cancelled = s
+                    .scan
+                    .take()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                s.settings.update(cx, |v, cx| v.set_scanning(false, cx));
+                s.status = match result {
+                    _ if cancelled => "Scan cancelled".into(),
+                    Ok(report) => {
+                        let mut summary = format!(
+                            "Scanned {} · {} added · {} updated · {} missing · {} removed",
+                            report.scanned,
+                            report.added,
+                            report.updated,
+                            report.missing,
+                            report.removed
+                        );
+                        if let Some(warning) = report.warnings.first() {
+                            summary.push_str(&format!(" · {warning}"));
+                        }
+                        if report.scanned > 0 {
+                            s.lookup.update(cx, |l, cx| l.refresh(4, cx));
+                        }
+                        summary
+                    }
+                    Err(e) => format!("Scan failed. {e}"),
+                };
+                s.reload(false, None, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn store_edits(&mut self, changes: Vec<MediaItem>, window: &Window, cx: &mut Context<Self>) {
+        let db = self.library.clone();
+        let write = cx.background_executor().spawn(async move {
+            use crate::library::store;
+            let mut connection = db.connect()?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for media in changes {
+                let previous = store::raw_item(&tx, &media.id)?.ok_or_else(|| {
+                    anyhow::anyhow!("This item was removed while you were editing it.")
+                })?;
+                store::write(&tx, media, Some(&previous))?;
+            }
+            tx.commit()?;
+            anyhow::Ok(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = write.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                match outcome {
+                    Ok(()) => s.reload(false, None, w, cx),
+                    Err(e) => s.status = format!("Could not save your edits. {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove(&mut self, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scan.is_some() {
+            self.status = "Wait for the scan to finish before removing titles.".into();
+            return;
+        }
+        let prompt=window.prompt(PromptLevel::Warning,"Remove from library?",
+            Some("Unavailable videos and missing placeholders will be removed. Files on disk stay. Reconnecting the drive and rescanning brings unavailable videos back."),
+            &["Remove","Cancel"],cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(0) = prompt.await {
+                let _ = this.update_in(cx, |s, window, cx| {
+                    if s.scan.is_some() {
+                        return;
+                    }
+                    match s.library.remove(&ids) {
+                        Ok(()) => s.reload(false, None, window, cx),
+                        Err(e) => s.status = e.to_string(),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn browse_event(
+        &mut self,
+        _: &Entity<Browse>,
+        event: &BrowseEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use BrowseEvent::*;
+        let edit = match event {
+            ToggleWatched(id) => self
+                .item(id)
+                .map(|m| self.library.mark_watched(id, !m.watched)),
+            HideContinue(id) => Some(self.library.hide_continue(id, true)),
+            SetWatched(ids, watched) => Some(
+                self.library
+                    .mark_many_watched(ids.iter().map(String::as_str), *watched),
+            ),
+            _ => None,
+        };
+        if let Some(result) = edit {
+            match result {
+                Ok(()) => self.reload(false, None, window, cx),
+                Err(e) => self.status = e.to_string(),
+            }
+        }
+        match event {
+            Play(id) | Restart(id) => self.play_item(id, matches!(event, Restart(_)), window, cx),
+            WatchTogether(id) => {
+                if self.rooms.read(cx).connected() {
+                    self.play_item(id, false, window, cx);
+                } else {
+                    self.playback.pending = Some(id.clone());
+                    self.navigate(Page::Rooms, window, cx);
+                    self.status = "Create or join a room to watch together.".into();
+                }
+            }
+            AddToQueue(id) => self
+                .queues
+                .update(cx, |q, cx| q.offer_add(vec![id.clone()], window, cx)),
+            QueueMany(ids) => self
+                .queues
+                .update(cx, |q, cx| q.offer_add(ids.clone(), window, cx)),
+            PlayAll(ids) => self.play_list(ids.clone(), 0, false, window, cx),
+            OpenFolders => self.folders(window, cx),
+            Rescan => self.rescan(window, cx),
+            PageChanged(page) => {
+                if matches!(self.page, Page::Browse(_)) {
+                    self.page = Page::Browse(*page);
+                }
+            }
+            OpenFolder(id) => {
+                if let Some(item) = self.item(id) {
+                    cx.reveal_path(Path::new(&item.path))
+                }
+            }
+            JoinRoom => self.navigate(Page::Rooms, window, cx),
+            AddTitle(query) => self.add_title(query.clone(), window, cx),
+            BackdropChanged => {}
+            SaveItems(changes) => self.store_edits(changes.clone(), window, cx),
+            Version(key, value) => match self.library.set_setting(key, value) {
+                Ok(()) => self.reload(false, None, window, cx),
+                Err(e) => self.status = e.to_string(),
+            },
+            Remove(ids) => self.remove(ids.clone(), window, cx),
+            Acquire(id, season) => {
+                if let Some(item) = self.item(id).cloned() {
+                    self.acquisition
+                        .update(cx, |a, cx| a.acquire(item, *season, window, cx));
+                }
+            }
+            Follow(id) => {
+                if let Some(item) = self.item(id).cloned() {
+                    self.acquisition
+                        .update(cx, |a, cx| a.follow(item, window, cx));
+                }
+            }
+            FixMatch(id) => {
+                if let Some(m) = self.item(id).cloned() {
+                    self.dialog = true;
+                    self.lookup.update(cx, |l, cx| l.fix_match(m, window, cx));
+                }
+            }
+            ToggleWatched(_) | HideContinue(_) | SetWatched(_, _) => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn queue_event(
+        &mut self,
+        _: &Entity<Queues>,
+        event: &QueueEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            QueueEvent::Edit(edit) => self
+                .rooms
+                .update(cx, |r, cx| r.edit_queue(edit.clone(), cx)),
+            QueueEvent::OpenFolders => self.folders(window, cx),
+            QueueEvent::Status(s) => self.status = s.clone(),
+            QueueEvent::Dismissed => window.focus(&self.focus, cx),
+            QueueEvent::Play(ids, index) => self.play_list(ids.clone(), *index, true, window, cx),
+            QueueEvent::Changed(ids, index) => {
+                if self.playback.queue {
+                    self.playback.ids = ids.clone();
+                    self.playback.index = *index;
+                    self.update_controls(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+}

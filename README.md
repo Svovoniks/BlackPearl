@@ -2,6 +2,8 @@
 
 A Windows desktop preview for watching local movies together. C# / WPF, LibVLCSharp, SQLite and native libdatachannel. Only whoever plays a video for a room needs its file.
 
+The [Rust and GPUI development preview](src/BlackPearl.Gpui/README.md) targets Windows and Linux. It has a separate data directory and build instructions. The rest of this guide covers the Windows WPF app.
+
 ## Run the app
 
 Open `artifacts/BlackPearl/BlackPearl.exe` after publishing, or build from source below. The self-contained publish includes the .NET runtime, libVLC, and app-local Microsoft Visual C++ x64 runtime dependencies; installing VLC or copying runtime DLLs separately is unnecessary.

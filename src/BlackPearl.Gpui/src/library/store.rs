@@ -1,0 +1,614 @@
+use super::*;
+use serde_json::json;
+
+const SCHEMA: &str = "
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS shows(id TEXT PRIMARY KEY, json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS seasons(id TEXT PRIMARY KEY, show_id TEXT NOT NULL, json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS media_show_id ON media(json_extract(json, '$.showId'));
+";
+
+pub(crate) fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn put(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.prepare_cached("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?
+        .execute(params![key, value])?;
+    Ok(())
+}
+
+pub(crate) fn get_json<T: DeserializeOwned + Default>(db: &Connection, key: &str) -> Result<T> {
+    match setting(db, key)? {
+        None => Ok(T::default()),
+        Some(s) => serde_json::from_str(&s)
+            .with_context(|| format!("Reading '{key}' from library settings")),
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl Library {
+    pub fn open(root: &Path) -> Result<Self> {
+        ensure!(!root.as_os_str().is_empty(), "Choose a library directory");
+        std::fs::create_dir_all(root).with_context(|| format!("Creating {}", root.display()))?;
+        let library = Self {
+            root: std::path::absolute(root)?,
+            retention_checked: Default::default(),
+        };
+        library.connect()?.execute_batch(SCHEMA)?;
+        Ok(library)
+    }
+
+    pub(crate) fn connect(&self) -> Result<Connection> {
+        let file = self.root.join("library.db");
+        let db = Connection::open(&file).with_context(|| format!("Opening {}", file.display()))?;
+        db.busy_timeout(std::time::Duration::from_secs(15))?;
+        Ok(db)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        setting(&self.connect()?, key)
+    }
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        put(&self.connect()?, key, value)
+    }
+
+    pub fn folders(&self) -> Result<Vec<LibraryFolder>> {
+        get_json(&self.connect()?, "folders")
+    }
+    pub fn set_folders(&self, folders: &[LibraryFolder]) -> Result<()> {
+        self.set_setting("folders", &serde_json::to_string(folders)?)
+    }
+    #[cfg(test)]
+    pub fn set_exclusions(&self, exclusions: &[String]) -> Result<()> {
+        self.set_setting("exclusions", &serde_json::to_string(exclusions)?)
+    }
+    pub fn queues(&self) -> Result<Vec<SavedQueue>> {
+        get_json(&self.connect()?, "queues")
+    }
+    #[cfg(test)]
+    pub fn set_queues(&self, queues: &[SavedQueue]) -> Result<()> {
+        self.set_setting("queues", &serde_json::to_string(queues)?)
+    }
+
+    pub fn hide_continue(&self, id: &str, hidden: bool) -> Result<()> {
+        let key = format!("continue-hidden:{id}");
+        if hidden {
+            self.set_setting(&key, &now().to_string())
+        } else {
+            self.connect()?
+                .execute("DELETE FROM settings WHERE key=?1", [key])?;
+            Ok(())
+        }
+    }
+
+    pub fn mark_watched(&self, id: &str, watched: bool) -> Result<()> {
+        self.mark_many_watched([id], watched)
+    }
+
+    pub fn mark_many_watched<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+        watched: bool,
+    ) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in ids {
+            put(
+                &tx,
+                &format!("watched:{id}"),
+                if watched { "true" } else { "false" },
+            )?;
+            put(&tx, &format!("position:{id}"), "0")?;
+            tx.prepare_cached("DELETE FROM settings WHERE key=?1")?
+                .execute([format!("rewatch:{id}")])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn save_progress(
+        &self,
+        id: &str,
+        position_ms: i64,
+        duration_ms: i64,
+        ended: bool,
+    ) -> Result<()> {
+        if position_ms < 0 && !ended {
+            return Ok(());
+        }
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let music = tx
+            .query_row(
+                "SELECT json_extract(json,'$.kind')='Music' FROM media WHERE id=?1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if music {
+            return Ok(());
+        }
+        let watched = setting(&tx, &format!("watched:{id}"))?.as_deref() == Some("true");
+        let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
+        let time = if finished { 0 } else { position_ms.max(0) };
+        put(
+            &tx,
+            &format!("position:{id}"),
+            &if watched { 0 } else { time }.to_string(),
+        )?;
+        if watched && (finished || time >= 10_000) {
+            put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
+        }
+        if ended {
+            put(&tx, &format!("watched:{id}"), "true")?;
+            put(&tx, &format!("rewatch:{id}"), "0")?;
+        }
+        if position_ms >= 10_000 {
+            put(&tx, &format!("played:{id}"), &now().to_string())?;
+        }
+        if duration_ms > 0 {
+            put(&tx, &format!("duration:{id}"), &duration_ms.to_string())?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn all(&self) -> Result<Vec<MediaItem>> {
+        // A single consistent snapshot, including a concurrently edited show and playback state.
+        let mut db = self.connect()?;
+        self.expire_metadata(&mut db)?;
+        let tx = db.transaction()?;
+        let mut items = read_catalog(&tx)?;
+        let mut settings = playback(&tx)?;
+        tx.commit()?;
+        // WPF only stored write times on tracks and transport streams. For
+        // earlier video rows prefer a unique cached key to probing a drive on
+        // every startup. Ambiguous entries wait for the next scan.
+        let mut by_path = HashMap::<String, String>::new();
+        for (key, path) in &settings {
+            if let Some(file) = key.strip_prefix("trackLanguageFile:") {
+                by_path
+                    .entry(format!("trackFileByPath:{path}"))
+                    .and_modify(|v| v.clear())
+                    .or_insert_with(|| file.to_owned());
+            }
+        }
+        settings.extend(by_path);
+        for item in &mut items {
+            item.read_settings(&settings);
+        }
+        items.sort_by_cached_key(|item| {
+            (
+                item.series.as_deref().unwrap_or(&item.title).to_lowercase(),
+                item.season,
+                item.episode,
+            )
+        });
+        Ok(items)
+    }
+
+    #[cfg(test)]
+    pub fn save(&self, item: &MediaItem) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = raw_item(&tx, &item.id)?;
+        write(&tx, item.clone(), previous.as_ref())?;
+        Ok(tx.commit()?)
+    }
+
+    #[cfg(test)]
+    pub fn remove_unavailable(&self) -> Result<usize> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = tx.prepare("SELECT id FROM media WHERE json_extract(json, '$.available')=0 AND COALESCE(json_extract(json, '$.isVirtual'), 0)=0")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            remove(&tx, id, true)?;
+        }
+        clean_hierarchy(&tx)?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+}
+
+pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = db.prepare("SELECT key, value FROM settings WHERE key GLOB 'watched:*' OR key GLOB 'position:*'
+        OR key GLOB 'played:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
+        OR key GLOB 'version:*' OR key GLOB 'duration:*' OR key GLOB 'trackList:*' OR key GLOB 'trackLanguage:*'
+        OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'sidecars:*'")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl MediaItem {
+    pub(crate) fn read_settings(&mut self, settings: &HashMap<String, String>) {
+        let value = |key: &str| {
+            settings
+                .get(&format!("{key}:{}", self.id))
+                .map(String::as_str)
+        };
+        let number = |key: &str| {
+            value(key)
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or_default()
+                .max(0)
+        };
+        self.preferred_version = settings
+            .get(&format!("version:{}", self.title_key()))
+            .cloned();
+        self.watched = value("watched") == Some("true");
+        self.position_ms = number(if self.watched { "rewatch" } else { "position" });
+        self.last_played = number("played");
+        self.hidden_at = number("continue-hidden");
+        self.added_at = number("added");
+        self.duration_ms = number("duration");
+        if self.duration_ms == 0 {
+            self.duration_ms = self.duration_seconds.filter(|&n| n > 0).map_or_else(
+                || i64::from(self.runtime_minutes.unwrap_or_default().max(0)) * 60_000,
+                |n| i64::from(n) * 1_000,
+            );
+        }
+        tracks::resolve(self, settings);
+    }
+
+    fn apply_runtime(&mut self) {
+        if !self.is_music()
+            && !self.metadata_locked
+            && !self
+                .locked_fields
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("RuntimeMinutes"))
+            && let Some(runtime) = self.file_runtime_minutes.filter(|&min| min > 0)
+        {
+            self.runtime_minutes = Some(runtime);
+            if let Some(fields) = self.tmdb_fields.as_object_mut() {
+                fields.remove("runtimeMinutes");
+            }
+        }
+    }
+
+    fn apply_hierarchy(&mut self, show: Option<&Value>, season: Option<&Value>) {
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        if let Some(show) = show {
+            retention::transfer(
+                &show["tmdbFields"],
+                &mut self.tmdb_fields,
+                retention::SHOW,
+                false,
+            );
+            if !self.locked("Title") && show["title"].is_string() {
+                self.series = text(&show["title"]);
+            }
+            if let Some(kind) = text(&show["kind"]) {
+                self.kind = kind;
+            }
+            if !self.locked("Year") {
+                self.year = show["year"].as_i64().and_then(|n| n.try_into().ok());
+            }
+            if let Some(order) = text(&show["numberingOrder"]) {
+                self.numbering_order = order;
+            }
+            if !self.locked("Overview") && show["overview"].is_string() {
+                self.overview = text(&show["overview"]);
+            }
+            if show["poster"].is_string() {
+                self.series_poster = text(&show["poster"]);
+            }
+            if let Some(ids) = show["providerIds"].as_object() {
+                for (provider, id) in ids {
+                    if !self
+                        .provider_ids
+                        .keys()
+                        .any(|p| p.eq_ignore_ascii_case(provider))
+                        && let Some(id) = text(id)
+                    {
+                        self.provider_ids.insert(provider.to_owned(), id);
+                    }
+                }
+            }
+        }
+        if let Some(season) = season {
+            retention::transfer(
+                &season["tmdbFields"],
+                &mut self.tmdb_fields,
+                retention::SEASON,
+                false,
+            );
+            if !self.locked("SeasonTitle") && season["title"].is_string() {
+                self.season_title = text(&season["title"]);
+            }
+            if !self.locked("SeasonOverview") && season["overview"].is_string() {
+                self.season_overview = text(&season["overview"]);
+            }
+            if season["poster"].is_string() {
+                self.season_poster = text(&season["poster"]);
+            }
+        }
+        self.apply_runtime();
+    }
+}
+
+fn hierarchy(db: &Connection, sql: &str) -> Result<HashMap<String, Value>> {
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut result = HashMap::new();
+    while let Some(row) = rows.next()? {
+        result.insert(
+            row.get(0)?,
+            serde_json::from_str(&row.get::<_, String>(1)?)?,
+        );
+    }
+    Ok(result)
+}
+
+pub(crate) fn read_catalog(db: &Connection) -> Result<Vec<MediaItem>> {
+    let shows = hierarchy(db, "SELECT id,json FROM shows")?;
+    let seasons = hierarchy(db, "SELECT id,json FROM seasons")?;
+    let mut stmt = db.prepare("SELECT id,json FROM media")?;
+    let mut rows = stmt.query([])?;
+    let mut items: Vec<MediaItem> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, String>(0)?;
+        let mut item: MediaItem = serde_json::from_str(&row.get::<_, String>(1)?)
+            .with_context(|| format!("Invalid media record {id}"))?;
+        let show = item.show_id.as_ref().and_then(|id| shows.get(id));
+        let season = item.season_id.as_ref().and_then(|id| seasons.get(id));
+        item.apply_hierarchy(show, season);
+        items.push(item);
+    }
+    Ok(items)
+}
+
+pub(crate) fn raw_item(db: &Connection, id: &str) -> Result<Option<MediaItem>> {
+    let raw = db
+        .prepare_cached("SELECT json FROM media WHERE id=?1")?
+        .query_row([id], |r| r.get::<_, String>(0))
+        .optional()?;
+    Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
+}
+
+fn current_hierarchy(db: &Connection, sql: &str, id: &str, reset: bool) -> Result<Value> {
+    if !reset {
+        let raw = db
+            .prepare_cached(sql)?
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()?;
+        if let Some(json) = raw {
+            return Ok(serde_json::from_str(&json)?);
+        }
+    }
+    Ok(json!({}))
+}
+
+pub(crate) fn write(
+    db: &Connection,
+    mut item: MediaItem,
+    previous: Option<&MediaItem>,
+) -> Result<()> {
+    ensure!(
+        !item.id.is_empty() && !item.path.is_empty(),
+        "A media record needs an ID and path"
+    );
+    item.ensure_identity();
+    item.apply_runtime();
+    // Computed properties from System.Text.Json are derived from the actual
+    // fields on read. Do not re-emit old captions after a metadata edit.
+    for property in [
+        "isMusic",
+        "caption",
+        "bonusLabel",
+        "bonusOrder",
+        "displayTitle",
+        "shownName",
+        "shownTitle",
+        "queueTitle",
+        "episodeDisplayTitle",
+        "detailOverview",
+    ] {
+        item.extra.remove(property);
+    }
+    db.prepare_cached(
+        "INSERT INTO media(id,path,json) VALUES(?1,?2,?3)
+        ON CONFLICT(id) DO UPDATE SET path=excluded.path,json=excluded.json",
+    )?
+    .execute(params![item.id, item.path, serde_json::to_string(&item)?])?;
+    let (Some(show_id), Some(season_id)) = (&item.show_id, &item.season_id) else {
+        return Ok(());
+    };
+    let reset = previous.is_some_and(|p| {
+        (p.metadata_type != item.metadata_type && item.metadata_type.is_some())
+            || (p.metadata_kind != item.metadata_kind && item.metadata_kind.is_some())
+            || (p.metadata_provider == item.metadata_provider
+                && p.metadata_id.is_some()
+                && item.metadata_id.is_some()
+                && p.metadata_id != item.metadata_id)
+            || (p.metadata_provider.is_some()
+                && item.metadata_provider.is_none()
+                && item.metadata_id.is_none()
+                && item.provider_ids.is_empty())
+    });
+    let mut show = current_hierarchy(db, "SELECT json FROM shows WHERE id=?1", show_id, reset)?;
+    let mut season =
+        current_hierarchy(db, "SELECT json FROM seasons WHERE id=?1", season_id, reset)?;
+    retention::transfer(
+        &item.tmdb_fields,
+        &mut show["tmdbFields"],
+        retention::SHOW,
+        true,
+    );
+    retention::transfer(
+        &item.tmdb_fields,
+        &mut season["tmdbFields"],
+        retention::SEASON,
+        true,
+    );
+    show["id"] = json!(show_id);
+    season["id"] = json!(season_id);
+    season["showId"] = json!(show_id);
+    season["number"] = json!(item.season);
+    for (name, value, changed) in [
+        (
+            "title",
+            json!(item.series),
+            previous.is_some_and(|p| p.series != item.series),
+        ),
+        (
+            "kind",
+            json!(item.kind),
+            previous.is_some_and(|p| p.kind != item.kind),
+        ),
+        (
+            "year",
+            json!(item.year),
+            previous.is_some_and(|p| p.year != item.year),
+        ),
+        (
+            "numberingOrder",
+            json!(item.numbering_order),
+            previous.is_some_and(|p| p.numbering_order != item.numbering_order),
+        ),
+    ] {
+        if show[name].is_null() || changed {
+            show[name] = value;
+        }
+    }
+    fn merge(
+        target: &mut Value,
+        key: &str,
+        value: Option<&String>,
+        previous: Option<Option<&String>>,
+    ) {
+        if target[key].is_null() || (value.is_some() && previous != Some(value)) {
+            target[key] = json!(value);
+        }
+    }
+    merge(
+        &mut show,
+        "overview",
+        item.overview.as_ref(),
+        previous.map(|p| p.overview.as_ref()),
+    );
+    merge(
+        &mut show,
+        "poster",
+        item.series_poster.as_ref().or(item.poster.as_ref()),
+        previous.map(|p| p.series_poster.as_ref().or(p.poster.as_ref())),
+    );
+    merge(
+        &mut season,
+        "title",
+        item.season_title.as_ref(),
+        previous.map(|p| p.season_title.as_ref()),
+    );
+    merge(
+        &mut season,
+        "poster",
+        item.season_poster.as_ref(),
+        previous.map(|p| p.season_poster.as_ref()),
+    );
+    merge(
+        &mut season,
+        "overview",
+        item.season_overview.as_ref(),
+        previous.map(|p| p.season_overview.as_ref()),
+    );
+    if !show["providerIds"].is_object() {
+        show["providerIds"] = json!({});
+    }
+    for (provider, id) in &item.provider_ids {
+        show["providerIds"][provider] = json!(id);
+    }
+    if let (Some(provider), Some(id)) = (
+        &item.metadata_provider,
+        item.metadata_id.filter(|&id| id > 0),
+    ) {
+        show["providerIds"][provider] = json!(id.to_string());
+    }
+    db.prepare_cached(
+        "INSERT INTO shows(id,json) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET json=excluded.json",
+    )?
+    .execute(params![show_id, show.to_string()])?;
+    db.prepare_cached(
+        "INSERT INTO seasons(id,show_id,json) VALUES(?1,?2,?3)
+        ON CONFLICT(id) DO UPDATE SET show_id=excluded.show_id,json=excluded.json",
+    )?
+    .execute(params![season_id, show_id, season.to_string()])?;
+    Ok(())
+}
+
+pub(crate) fn remove(db: &Connection, id: &str, forget: bool) -> Result<()> {
+    db.prepare_cached("DELETE FROM media WHERE id=?1")?
+        .execute([id])?;
+    if forget {
+        for key in [
+            "position",
+            "rewatch",
+            "hidden",
+            "continue-hidden",
+            "watched",
+            "played",
+            "added",
+            "duration",
+            "sidecars",
+        ] {
+            db.prepare_cached("DELETE FROM settings WHERE key=?1")?
+                .execute([format!("{key}:{id}")])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn clean_hierarchy(db: &Connection) -> Result<()> {
+    db.execute_batch("
+        DELETE FROM seasons WHERE id NOT IN (SELECT json_extract(json,'$.seasonId') FROM media WHERE json_extract(json,'$.seasonId') IS NOT NULL);
+        DELETE FROM shows WHERE id NOT IN (SELECT json_extract(json,'$.showId') FROM media WHERE json_extract(json,'$.showId') IS NOT NULL);")?;
+    Ok(())
+}
+
+impl Library {
+    /// Remove unavailable records or stop tracking a wanted title. A selected
+    /// card can include available releases too, which must stay in the catalog.
+    pub fn remove(&self, ids: &[String]) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut wanted = std::collections::HashSet::new();
+        for id in ids {
+            if let Some(item) = raw_item(&tx, id)? {
+                if item.is_virtual {
+                    wanted.insert(item.show_key());
+                }
+                if !item.available || item.is_virtual {
+                    remove(&tx, id, true)?;
+                }
+            }
+            if setting(&tx, &format!("wanted:{id}"))?.is_some() {
+                wanted.insert(id.clone());
+            }
+        }
+        if !wanted.is_empty() {
+            for item in read_catalog(&tx)? {
+                if item.is_virtual && wanted.contains(&item.show_key()) {
+                    remove(&tx, &item.id, true)?;
+                }
+            }
+            for id in wanted {
+                tx.execute(
+                    "DELETE FROM settings WHERE key=?1",
+                    [format!("wanted:{id}")],
+                )?;
+            }
+        }
+        clean_hierarchy(&tx)?;
+        Ok(tx.commit()?)
+    }
+}

@@ -1,0 +1,53 @@
+# BlackPearl for GPUI
+
+This is a development preview of the Rust desktop app for Windows x64 and Linux. The WPF app remains the reference for appearance, behavior and the library format. The preview has its own profile. Keep the original app and library in place.
+
+## Try a portable Windows build
+
+Extract the entire archive to a writable folder and open `blackpearl.exe`. Leave `ffmpeg.exe`, `ffprobe.exe` and `libmpv-2.dll` beside it. The preview stores data in `%LOCALAPPDATA%\BlackPearl-GPUI-preview`. A graphics driver with the Vulkan runtime is required by some Windows media builds. No installer, sign-in task, file association, or update is registered by the preview.
+
+A regular Linux launch uses `$XDG_DATA_HOME/BlackPearl-GPUI-preview`, defaulting to `~/.local/share/BlackPearl-GPUI-preview`. A media path can be supplied as the sole positional argument. The executable accepts `--data-dir DIRECTORY` or `BLACKPEARL_GPUI_DATA` to select a separate profile. Never use an installed app's live directory for migration tests. Development launches use their own location as described below.
+
+## Build from the repository root
+
+Use stable Rust with Cargo, a C/C++ toolchain, CMake and PowerShell 7. The manifest pins GPUI and gpui_platform to 0.3.0. On Windows, install the Windows SDK, resource compiler and Visual Studio C++ build tools. On Linux, install pkg-config, ALSA, Opus, X11/XCB, Wayland and xkbcommon development packages, Vulkan drivers and Noto Sans and Noto Serif. The app builds its own SQLite.
+
+Playback uses libmpv 2 with the software rendering API. On Linux the loader looks for `libmpv.so.2`. On Windows use `libmpv-2.dll` or `mpv-2.dll` beside the executable. Install FFmpeg and ffprobe for file technical details, track discovery, conversions and subtitle detection. They may be placed beside the executable, under its `ffmpeg` directory, or on PATH. Optional Tesseract with trained language data enables recognition of image subtitles. System credential storage is needed for saved provider accounts.
+
+```sh
+cargo build --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml
+cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml
+pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui
+```
+
+The launcher uses `.tools/gpui-dev-data` by default, waits for a rendered frame and only closes a preview started from the same executable. Use `-Stop` to close it. On Windows use `-Gpui -Scratch` to make an independent copy of the usual library with the existing .NET copy tool. On Linux that switch creates an empty temporary profile. Use `-Data` to reopen a test copy. Media paths may still reference original files. Use generated clips to test anything that writes beside a video. Development launches disable follow timers, automatic updates and LAN exposure.
+
+The local Windows packaging helper accepts a directory containing x64 media binaries and their license notices. Use it only with trusted builds for local testing. It does not download dependencies or publish a release.
+
+```powershell
+./scripts/package-gpui-windows.ps1 -MediaDirectory <media-folder> -Exe <path-to-blackpearl.exe>
+```
+
+## Verification
+
+Run the normal Cargo tests plus the opt-in decoder test with libmpv and FFmpeg installed.
+
+```sh
+cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml player::native::tests::decodes_seeks_and_resizes -- --exact --ignored
+bash scripts/check-gpui-linux.sh
+```
+
+The Linux interaction check also needs Xvfb, xauth, xcompmgr, xdotool, Python 3 and FFmpeg with x11grab and libx264. It uses real input and isolated data, captures screens at 100%, 125%, 150% and 175%, and verifies SQLite state after navigation and paused seeks. Inspect the screenshots under the printed scratch directory. The checks cannot establish visual identity with WPF.
+
+For reference captures on Windows, create a fresh scratch library using `scripts/scratch-library.ps1`. Set `BLACKPEARL_DATA` only for the WPF checks, pointing at the copy. Run the following for each scale and repeat with a short window. Use a separate untouched copy for the GPUI comparison. The Windows screenshots and databases are private and must stay outside version control.
+
+```powershell
+dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --render-screens <output-folder> 1280 850 --scale 1.5
+```
+
+## Limits of this preview
+
+- The Windows executable needs interactive verification. The Linux font and icon fallbacks, button shading, motion, menus and player chrome can differ from WPF. Compare light and dark themes, keyboard focus, pressed and hover states, long text and artwork at each scale.
+- The library supports the desktop database format. Historical repairs, provider matching, metadata expiry and real library round trips still need comparison. A keyless preview cannot reproduce the shipped app's TMDB and OpenSubtitles results. Avoid refreshing a copied collection without the intended credentials.
+- The port includes local playback, queues, watch rooms, voice, phone control and plugin workflows. The shared library browser, stream caching, identification of untagged audio, subtitle language models and voice processing still differ from the Windows app. Real WPF peers, network traversal, phone devices, audio hardware, cloud provider logins and downloads still need end-to-end testing.
+- Phone access and follow checks currently depend on an open app. Windows background registration, desktop notifications, crash uploads, automatic installer updates and macOS support remain outside the preview.

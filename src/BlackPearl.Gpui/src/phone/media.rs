@@ -1,0 +1,392 @@
+//! Session-scoped video, subtitle and poster reads. Resource names are opaque
+//! handles into the host's catalogue. No part of a phone request is a path.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    io::{Read, Seek, SeekFrom},
+};
+use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
+
+const MAX_READ: usize = 262144;
+const FRAME: usize = 16384;
+const HEADER: usize = 24;
+
+struct Stream {
+    id: String,
+    file: Arc<Mutex<File>>,
+    conversion: Option<Arc<convert::Conversion>>,
+    rewatch: bool,
+    disconnected: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Resources {
+    streams: Mutex<HashMap<String, Stream>>,
+    art: Mutex<HashMap<String, PathBuf>>,
+    images: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+}
+
+impl Resources {
+    pub fn connected(&self, id: &str) {
+        if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
+            stream.disconnected = None;
+        }
+    }
+    pub fn disconnected(&self, id: &str) {
+        if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
+            stream.disconnected = Some(Instant::now());
+        }
+    }
+    pub fn expire(&self) {
+        self.streams.lock().unwrap().retain(|_, s| {
+            s.disconnected
+                .is_none_or(|t| t.elapsed() < Duration::from_secs(120))
+        });
+    }
+    pub fn stop(&self, id: &str) {
+        self.streams.lock().unwrap().remove(id);
+    }
+    pub fn start(
+        &self,
+        id: &str,
+        item: &MediaItem,
+        file: File,
+        conversion: Option<convert::Conversion>,
+    ) {
+        let mut streams = self.streams.lock().unwrap();
+        let rewatch = streams
+            .get(id)
+            .filter(|s| s.id == item.id)
+            .map_or(item.watched, |s| s.rewatch);
+        streams.insert(
+            id.into(),
+            Stream {
+                id: item.id.clone(),
+                file: Arc::new(Mutex::new(file)),
+                conversion: conversion.map(Arc::new),
+                rewatch,
+                disconnected: None,
+            },
+        );
+    }
+    pub fn progress(&self, id: &str, item: &str, ended: bool) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        let Some(stream) = streams.get_mut(id).filter(|s| s.id == item) else {
+            return false;
+        };
+        let rewatch = stream.rewatch;
+        if ended {
+            stream.rewatch = false
+        }
+        rewatch
+    }
+    pub fn artwork(&self, path: Option<&str>) -> Option<String> {
+        let path = path.filter(|s| !s.is_empty())?;
+        let token = format!("{:x}", Sha256::digest(path.as_bytes()))[..24].to_owned();
+        let mut art = self.art.lock().unwrap();
+        if art.len() >= 60000 {
+            art.clear()
+        }
+        art.insert(token.clone(), PathBuf::from(path));
+        Some(token)
+    }
+    fn picture(&self, token: &str, width: u32) -> Option<Arc<Vec<u8>>> {
+        let path = self.art.lock().unwrap().get(token)?.clone();
+        self.picture_path(path, width)
+    }
+    fn picture_path(&self, path: PathBuf, width: u32) -> Option<Arc<Vec<u8>>> {
+        let key = format!(
+            "{:x}/{width}",
+            Sha256::digest(path.as_os_str().as_encoded_bytes())
+        );
+        if let Some(bytes) = self.images.lock().unwrap().get(&key).cloned() {
+            return Some(bytes);
+        }
+        let reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let img = reader.decode().ok()?;
+        let img = if img.width() > width {
+            img.resize(width, u32::MAX, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
+            .encode_image(&img.to_rgb8())
+            .ok()?;
+        let bytes = Arc::new(bytes);
+        let mut cache = self.images.lock().unwrap();
+        if cache.values().map(|b| b.len()).sum::<usize>() + bytes.len() > 16 * 1024 * 1024 {
+            cache.clear()
+        }
+        cache.insert(key, bytes.clone());
+        Some(bytes)
+    }
+    pub(super) fn read(
+        &self,
+        phone: &str,
+        resource: &str,
+        offset: u64,
+        count: usize,
+    ) -> Option<(u64, Vec<u8>)> {
+        if !(1..=MAX_READ).contains(&count) || offset > i64::MAX as u64 {
+            return None;
+        }
+        let parts: Vec<_> = resource.split('/').collect();
+        match parts.as_slice() {
+            ["file", id] => {
+                let file = self
+                    .streams
+                    .lock()
+                    .unwrap()
+                    .get(phone)
+                    .filter(|s| s.id == *id && s.conversion.is_none())?
+                    .file
+                    .clone();
+                let mut file = file.lock().unwrap();
+                let length = file.metadata().ok()?.len();
+                let size = length.saturating_sub(offset).min(count as u64) as usize;
+                let mut data = vec![0; size];
+                if size > 0 {
+                    file.seek(SeekFrom::Start(offset)).ok()?;
+                    file.read_exact(&mut data).ok()?;
+                }
+                Some((length, data))
+            }
+            [kind @ ("stream" | "subtitle"), id, index] => {
+                let conversion = self
+                    .streams
+                    .lock()
+                    .unwrap()
+                    .get(phone)?
+                    .conversion
+                    .clone()?;
+                let data = conversion.piece(kind, id, index.parse().ok()?)?;
+                let start = offset.min(data.len() as u64) as usize;
+                Some((
+                    data.len() as u64,
+                    data[start..(start + count).min(data.len())].to_vec(),
+                ))
+            }
+            ["art", token, width] => {
+                let width = width.parse::<u32>().ok()?.clamp(64, 1280);
+                let bytes = self.picture(token, width)?;
+                let start = offset.min(bytes.len() as u64) as usize;
+                Some((
+                    bytes.len() as u64,
+                    bytes[start..(start + count).min(bytes.len())].to_vec(),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn frame(id: u32, offset: usize, length: u64, data: &[u8]) -> Vec<u8> {
+    let chunk = &data[offset..(offset + FRAME).min(data.len())];
+    let mut buffer = Vec::with_capacity(HEADER + chunk.len());
+    buffer.extend(id.to_le_bytes());
+    buffer.extend((offset as u32).to_le_bytes());
+    buffer.extend((data.len() as u32).to_le_bytes());
+    buffer.extend([0; 4]);
+    buffer.extend(length.to_le_bytes());
+    buffer.extend(chunk);
+    buffer
+}
+
+struct ReadRequest {
+    phone: String,
+    id: u32,
+    resource: String,
+    offset: u64,
+    count: usize,
+    canceled: Arc<AtomicBool>,
+}
+
+async fn fail(channel: &RTCDataChannel, id: u32, code: &str, message: &str) {
+    let _ = channel
+        .send_text(json!({"type":"read-error","id":id,"code":code,"message":message}).to_string())
+        .await;
+}
+
+pub(super) fn attach(
+    channel: Arc<RTCDataChannel>,
+    host: Arc<Host>,
+    identity: watch::Receiver<Option<String>>,
+) -> tokio::task::JoinHandle<()> {
+    let (send, mut reads) = mpsc::channel::<ReadRequest>(64);
+    let active = Arc::new(Mutex::new(HashMap::<u32, Arc<AtomicBool>>::new()));
+    let pending = active.clone();
+    let weak = Arc::downgrade(&channel);
+    channel.on_message(Box::new(move |msg| {
+        let send = send.clone();
+        let pending = pending.clone();
+        let weak = weak.clone();
+        let authorized = identity.borrow().clone();
+        Box::pin(async move {
+            let (Some(phone), Some(channel)) = (authorized, weak.upgrade()) else {
+                return;
+            };
+            if !msg.is_string || msg.data.len() > 4096 {
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&msg.data) else {
+                return;
+            };
+            let Some(id) = body["id"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                return;
+            };
+            if body["type"] == "cancel" {
+                if let Some(flag) = pending.lock().unwrap().remove(&id) {
+                    flag.store(true, Ordering::Release)
+                }
+                return;
+            }
+            if body["type"] != "read" {
+                return;
+            }
+            let (Some(resource), Some(offset), Some(count)) = (
+                body["resource"]
+                    .as_str()
+                    .filter(|s| (1..=512).contains(&s.len())),
+                body["offset"].as_u64().filter(|n| *n <= i64::MAX as u64),
+                body["count"]
+                    .as_u64()
+                    .filter(|n| (1..=MAX_READ as u64).contains(n)),
+            ) else {
+                return fail(&channel, id, "invalid", "That request isn't valid.").await;
+            };
+            let canceled = Arc::new(AtomicBool::new(false));
+            {
+                let mut map = pending.lock().unwrap();
+                if map.contains_key(&id) {
+                    return;
+                }
+                map.insert(id, canceled.clone());
+            }
+            let read = ReadRequest {
+                phone,
+                id,
+                resource: resource.into(),
+                offset,
+                count: count as usize,
+                canceled,
+            };
+            if send.try_send(read).is_err() {
+                pending.lock().unwrap().remove(&id);
+                fail(&channel, id, "busy", "The PC is busy. Ask again.").await;
+            }
+        })
+    }));
+    tokio::spawn(async move {
+        while let Some(read) = reads.recv().await {
+            if read.canceled.load(Ordering::Acquire) {
+                continue;
+            }
+            let result =
+                tokio::time::timeout(Duration::from_secs(30), serve(&host, &channel, &read)).await;
+            let mut active = active.lock().unwrap();
+            if active
+                .get(&read.id)
+                .is_some_and(|flag| Arc::ptr_eq(flag, &read.canceled))
+            {
+                active.remove(&read.id);
+            }
+            if !matches!(result, Ok(Ok(()))) {
+                break;
+            }
+        }
+    })
+}
+
+impl Host {
+    fn read_media(
+        &self,
+        phone: &str,
+        resource: &str,
+        offset: u64,
+        count: usize,
+    ) -> Option<(u64, Vec<u8>)> {
+        if !(1..=MAX_READ).contains(&count) || offset > i64::MAX as u64 {
+            return None;
+        }
+        if let Some(request) = resource.strip_prefix("art/")
+            && let Some((token, width)) = request.split_once('/')
+            && token.len() == 24
+            && token.starts_with('p')
+            && token[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let width = width.parse::<u32>().ok()?.clamp(64, 1280);
+            let path = titles::poster(self, phone, token)?;
+            let bytes = self.media.picture_path(path, width)?;
+            let start = offset.min(bytes.len() as u64) as usize;
+            return Some((
+                bytes.len() as u64,
+                bytes[start..(start + count).min(bytes.len())].to_vec(),
+            ));
+        }
+        self.media.read(phone, resource, offset, count)
+    }
+}
+
+async fn serve(host: &Arc<Host>, channel: &RTCDataChannel, read: &ReadRequest) -> Result<()> {
+    let media = host.clone();
+    let phone = read.phone.clone();
+    let resource = read.resource.clone();
+    let (offset, count) = (read.offset, read.count);
+    let job = tokio::task::spawn_blocking(move || {
+        media
+            .sound
+            .read(&phone, &resource, offset, count)
+            .or_else(|| media.read_media(&phone, &resource, offset, count))
+    });
+    let data = tokio::time::timeout(Duration::from_secs(5), job).await;
+    if read.canceled.load(Ordering::Acquire) || host.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Ok(data) = data else {
+        // A conversion continues in the blocking pool and populates the
+        // stream cache, so the phone can retry the same piece.
+        fail(
+            channel,
+            read.id,
+            "busy",
+            "The PC is preparing this piece. Ask again.",
+        )
+        .await;
+        return Ok(());
+    };
+    let data = data?;
+    let Some((length, bytes)) = data else {
+        fail(
+            channel,
+            read.id,
+            "gone",
+            "That resource isn't available on this PC.",
+        )
+        .await;
+        return Ok(());
+    };
+    for offset in (0..bytes.len().max(1)).step_by(FRAME) {
+        while channel.buffered_amount().await > 1024 * 1024 {
+            ensure!(
+                channel.ready_state() == RTCDataChannelState::Open,
+                "Closed media channel"
+            );
+            if read.canceled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if read.canceled.load(Ordering::Acquire) || host.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        channel
+            .send(&frame(read.id, offset, length, &bytes).into())
+            .await?;
+    }
+    Ok(())
+}

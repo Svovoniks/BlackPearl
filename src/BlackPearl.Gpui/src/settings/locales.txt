@@ -1,0 +1,1064 @@
+af Afrikaans
+af-NA Afrikaans (Namibia)
+af-ZA Afrikaans (South Africa)
+ak Akan
+ak-GH Akan (Ghana)
+sq Albanian
+sq-AL Albanian (Albania)
+sq-XK Albanian (Kosovo)
+sq-MK Albanian (North Macedonia)
+am Amharic
+am-ET Amharic (Ethiopia)
+ar Arabic
+ar-DZ Arabic (Algeria)
+ar-BH Arabic (Bahrain)
+ar-TD Arabic (Chad)
+ar-KM Arabic (Comoros)
+ar-DJ Arabic (Djibouti)
+ar-EG Arabic (Egypt)
+ar-ER Arabic (Eritrea)
+ar-IQ Arabic (Iraq)
+ar-IL Arabic (Israel)
+ar-JO Arabic (Jordan)
+ar-KW Arabic (Kuwait)
+ar-LB Arabic (Lebanon)
+ar-LY Arabic (Libya)
+ar-MR Arabic (Mauritania)
+ar-MA Arabic (Morocco)
+ar-OM Arabic (Oman)
+ar-PS Arabic (Palestinian Territories)
+ar-QA Arabic (Qatar)
+ar-SA Arabic (Saudi Arabia)
+ar-SO Arabic (Somalia)
+ar-SS Arabic (South Sudan)
+ar-SD Arabic (Sudan)
+ar-SY Arabic (Syria)
+ar-TN Arabic (Tunisia)
+ar-AE Arabic (United Arab Emirates)
+ar-EH Arabic (Western Sahara)
+ar-YE Arabic (Yemen)
+hy Armenian
+hy-AM Armenian (Armenia)
+as Assamese
+as-IN Assamese (India)
+az Azerbaijani
+bm Bambara
+bm-ML Bambara (Mali)
+bn Bangla
+bn-BD Bangla (Bangladesh)
+bn-IN Bangla (India)
+ba Bashkir
+ba-RU Bashkir (Russia)
+eu Basque
+eu-ES Basque (Spain)
+be Belarusian
+be-BY Belarusian (Belarus)
+bs Bosnian
+br Breton
+br-FR Breton (France)
+bg Bulgarian
+bg-BG Bulgarian (Bulgaria)
+my Burmese
+my-MM Burmese (Myanmar [Burma])
+ca Catalan
+ca-AD Catalan (Andorra)
+ca-FR Catalan (France)
+ca-IT Catalan (Italy)
+ca-ES Catalan (Spain)
+ce Chechen
+ce-RU Chechen (Russia)
+zh Chinese
+cv Chuvash
+cv-RU Chuvash (Russia)
+kw Cornish
+kw-GB Cornish (United Kingdom)
+hr Croatian
+hr-BA Croatian (Bosnia & Herzegovina)
+hr-HR Croatian (Croatia)
+cs Czech
+cs-CZ Czech (Czechia)
+da Danish
+da-DK Danish (Denmark)
+da-GL Danish (Greenland)
+nl Dutch
+nl-AW Dutch (Aruba)
+nl-BE Dutch (Belgium)
+nl-BQ Dutch (Caribbean Netherlands)
+nl-CW Dutch (Curaçao)
+nl-NL Dutch (Netherlands)
+nl-SX Dutch (Sint Maarten)
+nl-SR Dutch (Suriname)
+dz Dzongkha
+dz-BT Dzongkha (Bhutan)
+en English
+en-AS English (American Samoa)
+en-AI English (Anguilla)
+en-AG English (Antigua & Barbuda)
+en-AU English (Australia)
+en-AT English (Austria)
+en-BS English (Bahamas)
+en-BB English (Barbados)
+en-BE English (Belgium)
+en-BZ English (Belize)
+en-BM English (Bermuda)
+en-BW English (Botswana)
+en-IO English (British Indian Ocean Territory)
+en-VG English (British Virgin Islands)
+en-BI English (Burundi)
+en-CM English (Cameroon)
+en-CA English (Canada)
+en-KY English (Cayman Islands)
+en-CX English (Christmas Island)
+en-CC English (Cocos [Keeling] Islands)
+en-CK English (Cook Islands)
+en-CY English (Cyprus)
+en-CZ English (Czechia)
+en-DK English (Denmark)
+en-DG English (Diego Garcia)
+en-DM English (Dominica)
+en-ER English (Eritrea)
+en-EE English (Estonia)
+en-SZ English (Eswatini)
+en-FK English (Falkland Islands)
+en-FJ English (Fiji)
+en-FI English (Finland)
+en-FR English (France)
+en-GM English (Gambia)
+en-GE English (Georgia)
+en-DE English (Germany)
+en-GH English (Ghana)
+en-GI English (Gibraltar)
+en-GD English (Grenada)
+en-GU English (Guam)
+en-GG English (Guernsey)
+en-GY English (Guyana)
+en-HK English (Hong Kong SAR China)
+en-HU English (Hungary)
+en-IN English (India)
+en-ID English (Indonesia)
+en-IE English (Ireland)
+en-IM English (Isle of Man)
+en-IL English (Israel)
+en-IT English (Italy)
+en-JM English (Jamaica)
+en-JP English (Japan)
+en-JE English (Jersey)
+en-KE English (Kenya)
+en-KI English (Kiribati)
+en-LV English (Latvia)
+en-LS English (Lesotho)
+en-LR English (Liberia)
+en-LT English (Lithuania)
+en-MO English (Macao SAR China)
+en-MG English (Madagascar)
+en-MW English (Malawi)
+en-MY English (Malaysia)
+en-MV English (Maldives)
+en-MT English (Malta)
+en-MH English (Marshall Islands)
+en-MU English (Mauritius)
+en-FM English (Micronesia)
+en-MS English (Montserrat)
+en-NA English (Namibia)
+en-NR English (Nauru)
+en-NL English (Netherlands)
+en-NZ English (New Zealand)
+en-NG English (Nigeria)
+en-NU English (Niue)
+en-NF English (Norfolk Island)
+en-MP English (Northern Mariana Islands)
+en-NO English (Norway)
+en-PK English (Pakistan)
+en-PW English (Palau)
+en-PG English (Papua New Guinea)
+en-PH English (Philippines)
+en-PN English (Pitcairn Islands)
+en-PL English (Poland)
+en-PT English (Portugal)
+en-PR English (Puerto Rico)
+en-RO English (Romania)
+en-RW English (Rwanda)
+en-WS English (Samoa)
+en-SC English (Seychelles)
+en-SL English (Sierra Leone)
+en-SG English (Singapore)
+en-SX English (Sint Maarten)
+en-SK English (Slovakia)
+en-SI English (Slovenia)
+en-SB English (Solomon Islands)
+en-ZA English (South Africa)
+en-GS English (South Georgia & South Sandwich Islands)
+en-SS English (South Sudan)
+en-ES English (Spain)
+en-SH English (St. Helena)
+en-KN English (St. Kitts & Nevis)
+en-LC English (St. Lucia)
+en-VC English (St. Vincent & Grenadines)
+en-SD English (Sudan)
+en-SE English (Sweden)
+en-CH English (Switzerland)
+en-TZ English (Tanzania)
+en-TK English (Tokelau)
+en-TO English (Tonga)
+en-TT English (Trinidad & Tobago)
+en-TC English (Turks & Caicos Islands)
+en-TV English (Tuvalu)
+en-UM English (U.S. Outlying Islands)
+en-VI English (U.S. Virgin Islands)
+en-UG English (Uganda)
+en-UA English (Ukraine)
+en-AE English (United Arab Emirates)
+en-GB English (United Kingdom)
+en-US English (United States)
+en-VU English (Vanuatu)
+en-ZM English (Zambia)
+en-ZW English (Zimbabwe)
+eo Esperanto
+et Estonian
+et-EE Estonian (Estonia)
+ee Ewe
+ee-GH Ewe (Ghana)
+ee-TG Ewe (Togo)
+fo Faroese
+fo-DK Faroese (Denmark)
+fo-FO Faroese (Faroe Islands)
+fi Finnish
+fi-FI Finnish (Finland)
+fr French
+fr-DZ French (Algeria)
+fr-BE French (Belgium)
+fr-BJ French (Benin)
+fr-BF French (Burkina Faso)
+fr-BI French (Burundi)
+fr-CM French (Cameroon)
+fr-CA French (Canada)
+fr-CF French (Central African Republic)
+fr-TD French (Chad)
+fr-KM French (Comoros)
+fr-CG French (Congo - Brazzaville)
+fr-CD French (Congo - Kinshasa)
+fr-CI French (Côte d’Ivoire)
+fr-DJ French (Djibouti)
+fr-GQ French (Equatorial Guinea)
+fr-FR French (France)
+fr-GF French (French Guiana)
+fr-PF French (French Polynesia)
+fr-GA French (Gabon)
+fr-GP French (Guadeloupe)
+fr-GN French (Guinea)
+fr-HT French (Haiti)
+fr-LU French (Luxembourg)
+fr-MG French (Madagascar)
+fr-ML French (Mali)
+fr-MQ French (Martinique)
+fr-MR French (Mauritania)
+fr-MU French (Mauritius)
+fr-YT French (Mayotte)
+fr-MC French (Monaco)
+fr-MA French (Morocco)
+fr-NC French (New Caledonia)
+fr-NE French (Niger)
+fr-RW French (Rwanda)
+fr-RE French (Réunion)
+fr-SN French (Senegal)
+fr-SC French (Seychelles)
+fr-BL French (St. Barthélemy)
+fr-MF French (St. Martin)
+fr-PM French (St. Pierre & Miquelon)
+fr-CH French (Switzerland)
+fr-SY French (Syria)
+fr-TG French (Togo)
+fr-TN French (Tunisia)
+fr-VU French (Vanuatu)
+fr-WF French (Wallis & Futuna)
+ff Fula
+gl Galician
+gl-ES Galician (Spain)
+lg Ganda
+lg-UG Ganda (Uganda)
+ka Georgian
+ka-GE Georgian (Georgia)
+de German
+de-AT German (Austria)
+de-BE German (Belgium)
+de-DE German (Germany)
+de-IT German (Italy)
+de-LI German (Liechtenstein)
+de-LU German (Luxembourg)
+de-CH German (Switzerland)
+el Greek
+el-CY Greek (Cyprus)
+el-GR Greek (Greece)
+gu Gujarati
+gu-IN Gujarati (India)
+ha Hausa
+ha-GH Hausa (Ghana)
+ha-NE Hausa (Niger)
+ha-NG Hausa (Nigeria)
+he Hebrew
+he-IL Hebrew (Israel)
+hi Hindi
+hi-IN Hindi (India)
+hu Hungarian
+hu-HU Hungarian (Hungary)
+is Icelandic
+is-IS Icelandic (Iceland)
+ig Igbo
+ig-NG Igbo (Nigeria)
+id Indonesian
+id-ID Indonesian (Indonesia)
+ia Interlingua
+ie Interlingue
+ie-EE Interlingue (Estonia)
+ga Irish
+ga-IE Irish (Ireland)
+ga-GB Irish (United Kingdom)
+it Italian
+it-IT Italian (Italy)
+it-SM Italian (San Marino)
+it-CH Italian (Switzerland)
+it-VA Italian (Vatican City)
+ja Japanese
+ja-JP Japanese (Japan)
+jv Javanese
+jv-ID Javanese (Indonesia)
+kl Kalaallisut
+kl-GL Kalaallisut (Greenland)
+kn Kannada
+kn-IN Kannada (India)
+ks Kashmiri
+kk Kazakh
+kk-KZ Kazakh (Kazakhstan)
+km Khmer
+km-KH Khmer (Cambodia)
+ki Kikuyu
+ki-KE Kikuyu (Kenya)
+rw Kinyarwanda
+rw-RW Kinyarwanda (Rwanda)
+ko Korean
+ko-CN Korean (China)
+ko-KP Korean (North Korea)
+ko-KR Korean (South Korea)
+ku Kurdish
+ku-TR Kurdish (Türkiye)
+ky Kyrgyz
+ky-KG Kyrgyz (Kyrgyzstan)
+lo Lao
+lo-LA Lao (Laos)
+lv Latvian
+lv-LV Latvian (Latvia)
+ln Lingala
+ln-AO Lingala (Angola)
+ln-CF Lingala (Central African Republic)
+ln-CG Lingala (Congo - Brazzaville)
+ln-CD Lingala (Congo - Kinshasa)
+lt Lithuanian
+lt-LT Lithuanian (Lithuania)
+lu Luba-Katanga
+lu-CD Luba-Katanga (Congo - Kinshasa)
+lb Luxembourgish
+lb-LU Luxembourgish (Luxembourg)
+mk Macedonian
+mk-MK Macedonian (North Macedonia)
+mg Malagasy
+mg-MG Malagasy (Madagascar)
+ms Malay
+ms-BN Malay (Brunei)
+ms-ID Malay (Indonesia)
+ms-MY Malay (Malaysia)
+ms-SG Malay (Singapore)
+ml Malayalam
+ml-IN Malayalam (India)
+mt Maltese
+mt-MT Maltese (Malta)
+gv Manx
+gv-IM Manx (Isle of Man)
+mr Marathi
+mr-IN Marathi (India)
+mn Mongolian
+mn-MN Mongolian (Mongolia)
+mi Māori
+mi-NZ Māori (New Zealand)
+ne Nepali
+ne-IN Nepali (India)
+ne-NP Nepali (Nepal)
+nd North Ndebele
+nd-ZW North Ndebele (Zimbabwe)
+se Northern Sami
+se-FI Northern Sami (Finland)
+se-NO Northern Sami (Norway)
+se-SE Northern Sami (Sweden)
+no Norwegian
+nb Norwegian Bokmål
+nb-NO Norwegian Bokmål (Norway)
+nb-SJ Norwegian Bokmål (Svalbard & Jan Mayen)
+nn Norwegian Nynorsk
+nn-NO Norwegian Nynorsk (Norway)
+oc Occitan
+oc-FR Occitan (France)
+oc-ES Occitan (Spain)
+or Odia
+or-IN Odia (India)
+om Oromo
+om-ET Oromo (Ethiopia)
+om-KE Oromo (Kenya)
+os Ossetic
+os-GE Ossetic (Georgia)
+os-RU Ossetic (Russia)
+ps Pashto
+ps-AF Pashto (Afghanistan)
+ps-PK Pashto (Pakistan)
+fa Persian
+fa-AF Persian (Afghanistan)
+fa-IR Persian (Iran)
+pl Polish
+pl-PL Polish (Poland)
+pt Portuguese
+pt-AO Portuguese (Angola)
+pt-BR Portuguese (Brazil)
+pt-CV Portuguese (Cape Verde)
+pt-GQ Portuguese (Equatorial Guinea)
+pt-GW Portuguese (Guinea-Bissau)
+pt-LU Portuguese (Luxembourg)
+pt-MO Portuguese (Macao SAR China)
+pt-MZ Portuguese (Mozambique)
+pt-PT Portuguese (Portugal)
+pt-CH Portuguese (Switzerland)
+pt-ST Portuguese (São Tomé & Príncipe)
+pt-TL Portuguese (Timor-Leste)
+pa Punjabi
+qu Quechua
+qu-BO Quechua (Bolivia)
+qu-EC Quechua (Ecuador)
+qu-PE Quechua (Peru)
+ro Romanian
+ro-MD Romanian (Moldova)
+ro-RO Romanian (Romania)
+rm Romansh
+rm-CH Romansh (Switzerland)
+rn Rundi
+rn-BI Rundi (Burundi)
+ru Russian
+ru-BY Russian (Belarus)
+ru-KZ Russian (Kazakhstan)
+ru-KG Russian (Kyrgyzstan)
+ru-MD Russian (Moldova)
+ru-RU Russian (Russia)
+ru-UA Russian (Ukraine)
+sg Sango
+sg-CF Sango (Central African Republic)
+sa Sanskrit
+sa-IN Sanskrit (India)
+sc Sardinian
+sc-IT Sardinian (Italy)
+gd Scottish Gaelic
+gd-GB Scottish Gaelic (United Kingdom)
+sr Serbian
+sn Shona
+sn-ZW Shona (Zimbabwe)
+ii Sichuan Yi
+ii-CN Sichuan Yi (China)
+sd Sindhi
+si Sinhala
+si-LK Sinhala (Sri Lanka)
+sk Slovak
+sk-SK Slovak (Slovakia)
+sl Slovenian
+sl-SI Slovenian (Slovenia)
+so Somali
+so-DJ Somali (Djibouti)
+so-ET Somali (Ethiopia)
+so-KE Somali (Kenya)
+so-SO Somali (Somalia)
+st Southern Sotho
+st-LS Southern Sotho (Lesotho)
+st-ZA Southern Sotho (South Africa)
+es Spanish
+es-AR Spanish (Argentina)
+es-BZ Spanish (Belize)
+es-BO Spanish (Bolivia)
+es-BR Spanish (Brazil)
+es-IC Spanish (Canary Islands)
+es-EA Spanish (Ceuta & Melilla)
+es-CL Spanish (Chile)
+es-CO Spanish (Colombia)
+es-CR Spanish (Costa Rica)
+es-CU Spanish (Cuba)
+es-DO Spanish (Dominican Republic)
+es-EC Spanish (Ecuador)
+es-SV Spanish (El Salvador)
+es-GQ Spanish (Equatorial Guinea)
+es-GT Spanish (Guatemala)
+es-HN Spanish (Honduras)
+es-MX Spanish (Mexico)
+es-NI Spanish (Nicaragua)
+es-PA Spanish (Panama)
+es-PY Spanish (Paraguay)
+es-PE Spanish (Peru)
+es-PH Spanish (Philippines)
+es-PR Spanish (Puerto Rico)
+es-ES Spanish (Spain)
+es-US Spanish (United States)
+es-UY Spanish (Uruguay)
+es-VE Spanish (Venezuela)
+su Sundanese
+sw Swahili
+sw-CD Swahili (Congo - Kinshasa)
+sw-KE Swahili (Kenya)
+sw-TZ Swahili (Tanzania)
+sw-UG Swahili (Uganda)
+sv Swedish
+sv-FI Swedish (Finland)
+sv-SE Swedish (Sweden)
+sv-AX Swedish (Åland Islands)
+tg Tajik
+tg-TJ Tajik (Tajikistan)
+ta Tamil
+ta-IN Tamil (India)
+ta-MY Tamil (Malaysia)
+ta-SG Tamil (Singapore)
+ta-LK Tamil (Sri Lanka)
+tt Tatar
+tt-RU Tatar (Russia)
+te Telugu
+te-IN Telugu (India)
+th Thai
+th-TH Thai (Thailand)
+bo Tibetan
+bo-CN Tibetan (China)
+bo-IN Tibetan (India)
+ti Tigrinya
+ti-ER Tigrinya (Eritrea)
+ti-ET Tigrinya (Ethiopia)
+to Tongan
+to-TO Tongan (Tonga)
+tn Tswana
+tn-BW Tswana (Botswana)
+tn-ZA Tswana (South Africa)
+tr Turkish
+tr-CY Turkish (Cyprus)
+tr-TR Turkish (Türkiye)
+tk Turkmen
+tk-TM Turkmen (Turkmenistan)
+uk Ukrainian
+uk-UA Ukrainian (Ukraine)
+ur Urdu
+ur-IN Urdu (India)
+ur-PK Urdu (Pakistan)
+ug Uyghur
+ug-CN Uyghur (China)
+uz Uzbek
+vi Vietnamese
+vi-VN Vietnamese (Vietnam)
+cy Welsh
+cy-GB Welsh (United Kingdom)
+fy Western Frisian
+fy-NL Western Frisian (Netherlands)
+wo Wolof
+wo-SN Wolof (Senegal)
+xh Xhosa
+xh-ZA Xhosa (South Africa)
+yi Yiddish
+yi-UA Yiddish (Ukraine)
+yo Yoruba
+yo-BJ Yoruba (Benin)
+yo-NG Yoruba (Nigeria)
+za Zhuang
+za-CN Zhuang (China)
+zu Zulu
+zu-ZA Zulu (South Africa)
+
+AF Afghanistan
+AL Albania
+DZ Algeria
+AS American Samoa
+AD Andorra
+AO Angola
+AI Anguilla
+AG Antigua & Barbuda
+AR Argentina
+AM Armenia
+AW Aruba
+AU Australia
+AT Austria
+AZ Azerbaijan
+BS Bahamas
+BH Bahrain
+BD Bangladesh
+BB Barbados
+BY Belarus
+BE Belgium
+BZ Belize
+BJ Benin
+BM Bermuda
+BT Bhutan
+BO Bolivia
+BA Bosnia & Herzegovina
+BW Botswana
+BR Brazil
+IO British Indian Ocean Territory
+VG British Virgin Islands
+BN Brunei
+BG Bulgaria
+BF Burkina Faso
+BI Burundi
+KH Cambodia
+CM Cameroon
+CA Canada
+IC Canary Islands
+CV Cape Verde
+BQ Caribbean Netherlands
+KY Cayman Islands
+CF Central African Republic
+EA Ceuta & Melilla
+TD Chad
+CL Chile
+CN China
+CX Christmas Island
+CC Cocos (Keeling) Islands
+CO Colombia
+KM Comoros
+CG Congo - Brazzaville
+CD Congo - Kinshasa
+CK Cook Islands
+CR Costa Rica
+HR Croatia
+CU Cuba
+CW Curaçao
+CY Cyprus
+CZ Czechia
+CI Côte d’Ivoire
+DK Denmark
+DG Diego Garcia
+DJ Djibouti
+DM Dominica
+DO Dominican Republic
+EC Ecuador
+EG Egypt
+SV El Salvador
+GQ Equatorial Guinea
+ER Eritrea
+EE Estonia
+SZ Eswatini
+ET Ethiopia
+FK Falkland Islands
+FO Faroe Islands
+FJ Fiji
+FI Finland
+FR France
+GF French Guiana
+PF French Polynesia
+GA Gabon
+GM Gambia
+GE Georgia
+DE Germany
+GH Ghana
+GI Gibraltar
+GR Greece
+GL Greenland
+GD Grenada
+GP Guadeloupe
+GU Guam
+GT Guatemala
+GG Guernsey
+GN Guinea
+GW Guinea-Bissau
+GY Guyana
+HT Haiti
+HN Honduras
+HK Hong Kong SAR China
+HU Hungary
+IS Iceland
+IN India
+ID Indonesia
+IR Iran
+IQ Iraq
+IE Ireland
+IM Isle of Man
+IL Israel
+IT Italy
+JM Jamaica
+JP Japan
+JE Jersey
+JO Jordan
+KZ Kazakhstan
+KE Kenya
+KI Kiribati
+XK Kosovo
+KW Kuwait
+KG Kyrgyzstan
+LA Laos
+LV Latvia
+LB Lebanon
+LS Lesotho
+LR Liberia
+LY Libya
+LI Liechtenstein
+LT Lithuania
+LU Luxembourg
+MO Macao SAR China
+MG Madagascar
+MW Malawi
+MY Malaysia
+MV Maldives
+ML Mali
+MT Malta
+MH Marshall Islands
+MQ Martinique
+MR Mauritania
+MU Mauritius
+YT Mayotte
+MX Mexico
+FM Micronesia
+MD Moldova
+MC Monaco
+MN Mongolia
+ME Montenegro
+MS Montserrat
+MA Morocco
+MZ Mozambique
+MM Myanmar (Burma)
+NA Namibia
+NR Nauru
+NP Nepal
+NL Netherlands
+NC New Caledonia
+NZ New Zealand
+NI Nicaragua
+NE Niger
+NG Nigeria
+NU Niue
+NF Norfolk Island
+KP North Korea
+MK North Macedonia
+MP Northern Mariana Islands
+NO Norway
+OM Oman
+PK Pakistan
+PW Palau
+PS Palestinian Territories
+PA Panama
+PG Papua New Guinea
+PY Paraguay
+PE Peru
+PH Philippines
+PN Pitcairn Islands
+PL Poland
+PT Portugal
+PR Puerto Rico
+QA Qatar
+RO Romania
+RU Russia
+RW Rwanda
+RE Réunion
+WS Samoa
+SM San Marino
+SA Saudi Arabia
+SN Senegal
+RS Serbia
+SC Seychelles
+SL Sierra Leone
+SG Singapore
+SX Sint Maarten
+SK Slovakia
+SI Slovenia
+SB Solomon Islands
+SO Somalia
+ZA South Africa
+GS South Georgia & South Sandwich Islands
+KR South Korea
+SS South Sudan
+ES Spain
+LK Sri Lanka
+BL St. Barthélemy
+SH St. Helena
+KN St. Kitts & Nevis
+LC St. Lucia
+MF St. Martin
+PM St. Pierre & Miquelon
+VC St. Vincent & Grenadines
+SD Sudan
+SR Suriname
+SJ Svalbard & Jan Mayen
+SE Sweden
+CH Switzerland
+SY Syria
+ST São Tomé & Príncipe
+TW Taiwan
+TJ Tajikistan
+TZ Tanzania
+TH Thailand
+TL Timor-Leste
+TG Togo
+TK Tokelau
+TO Tonga
+TT Trinidad & Tobago
+TN Tunisia
+TM Turkmenistan
+TC Turks & Caicos Islands
+TV Tuvalu
+TR Türkiye
+UM U.S. Outlying Islands
+VI U.S. Virgin Islands
+UG Uganda
+UA Ukraine
+AE United Arab Emirates
+GB United Kingdom
+US United States
+UY Uruguay
+UZ Uzbekistan
+VU Vanuatu
+VA Vatican City
+VE Venezuela
+VN Vietnam
+WF Wallis & Futuna
+EH Western Sahara
+YE Yemen
+ZM Zambia
+ZW Zimbabwe
+AX Åland Islands
+
+af Afrikaans
+agq Aghem
+ak Akan
+sq Albanian
+am Amharic
+blo Anii
+ar Arabic
+hy Armenian
+as Assamese
+ast Asturian
+asa Asu
+az Azerbaijani
+ksf Bafia
+bm Bambara
+bn Bangla
+bas Basaa
+ba Bashkir
+eu Basque
+be Belarusian
+bem Bemba
+bez Bena
+bho Bhojpuri
+brx Bodo
+bs Bosnian
+br Breton
+bg Bulgarian
+bua Buriat
+my Burmese
+yue Cantonese
+ca Catalan
+ceb Cebuano
+tzm Central Atlas Tamazight
+ckb Central Kurdish
+ccp Chakma
+ce Chechen
+chr Cherokee
+cgg Chiga
+zh Chinese
+cv Chuvash
+ksh Colognian
+kw Cornish
+hr Croatian
+cs Czech
+da Danish
+doi Dogri
+dua Duala
+nl Dutch
+dz Dzongkha
+ebu Embu
+en English
+eo Esperanto
+et Estonian
+ee Ewe
+ewo Ewondo
+fo Faroese
+fil Filipino
+fi Finnish
+fr French
+fur Friulian
+ff Fula
+gaa Ga
+gl Galician
+lg Ganda
+ka Georgian
+de German
+el Greek
+gu Gujarati
+guz Gusii
+bgc Haryanvi
+ha Hausa
+haw Hawaiian
+he Hebrew
+hi Hindi
+hu Hungarian
+is Icelandic
+ig Igbo
+smn Inari Sami
+id Indonesian
+ia Interlingua
+ie Interlingue
+ga Irish
+it Italian
+ja Japanese
+jv Javanese
+dyo Jola-Fonyi
+kea Kabuverdianu
+kab Kabyle
+kgp Kaingang
+kkj Kako
+kl Kalaallisut
+kln Kalenjin
+kam Kamba
+xnr Kangri
+kn Kannada
+ks Kashmiri
+kk Kazakh
+km Khmer
+ki Kikuyu
+rw Kinyarwanda
+kok Konkani
+ko Korean
+khq Koyra Chiini
+ses Koyraboro Senni
+ku Kurdish
+kxv Kuvi
+nmg Kwasio
+ky Kyrgyz
+lkt Lakota
+lag Langi
+lo Lao
+lv Latvian
+lij Ligurian
+ln Lingala
+lt Lithuanian
+lmo Lombard
+nds Low German
+dsb Lower Sorbian
+lu Luba-Katanga
+luo Luo
+lb Luxembourgish
+luy Luyia
+mk Macedonian
+jmc Machame
+mai Maithili
+vmw Makhuwa
+mgh Makhuwa-Meetto
+kde Makonde
+mg Malagasy
+ms Malay
+ml Malayalam
+mt Maltese
+mni Manipuri
+gv Manx
+mr Marathi
+mas Masai
+mzn Mazanderani
+mer Meru
+mgo Metaʼ
+mn Mongolian
+mfe Morisyen
+mua Mundang
+mi Māori
+naq Nama
+ne Nepali
+nnh Ngiemboon
+jgo Ngomba
+yrl Nheengatu
+pcm Nigerian Pidgin
+nd North Ndebele
+lrc Northern Luri
+se Northern Sami
+nso Northern Sotho
+no Norwegian
+nn Norwegian Nynorsk
+nus Nuer
+nyn Nyankole
+nqo N’Ko
+oc Occitan
+or Odia
+om Oromo
+os Ossetic
+ps Pashto
+fa Persian
+pms Piedmontese
+pl Polish
+pt Portuguese
+prg Prussian
+pa Punjabi
+qu Quechua
+raj Rajasthani
+ro Romanian
+rm Romansh
+rof Rombo
+rn Rundi
+ru Russian
+rwk Rwa
+saq Samburu
+sg Sango
+sbp Sangu
+sa Sanskrit
+sat Santali
+sc Sardinian
+gd Scottish Gaelic
+seh Sena
+sr Serbian
+ksb Shambala
+shn Shan
+sn Shona
+ii Sichuan Yi
+scn Sicilian
+szl Silesian
+sd Sindhi
+si Sinhala
+sk Slovak
+sl Slovenian
+xog Soga
+so Somali
+st Southern Sotho
+es Spanish
+zgh Standard Moroccan Tamazight
+su Sundanese
+sw Swahili
+csw Swampy Cree
+sv Swedish
+gsw Swiss German
+syr Syriac
+shi Tachelhit
+dav Taita
+tg Tajik
+ta Tamil
+twq Tasawaq
+tt Tatar
+te Telugu
+teo Teso
+th Thai
+bo Tibetan
+ti Tigrinya
+tok Toki Pona
+to Tongan
+tn Tswana
+tr Turkish
+tk Turkmen
+tyv Tuvinian
+uk Ukrainian
+hsb Upper Sorbian
+ur Urdu
+ug Uyghur
+uz Uzbek
+vai Vai
+vec Venetian
+vi Vietnamese
+vun Vunjo
+wae Walser
+cy Welsh
+fy Western Frisian
+wo Wolof
+xh Xhosa
+sah Yakut
+yav Yangben
+yi Yiddish
+yo Yoruba
+dje Zarma
+za Zhuang
+zu Zulu

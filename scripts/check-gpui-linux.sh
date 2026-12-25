@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Exercise the real app and capture scaled renders without connecting to a
+# desktop session, library, media server, metadata provider or room service.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project=src/BlackPearl.Gpui
+if [[ ${1:-} != --on-display ]]; then
+    for tool in cargo pwsh Xvfb xvfb-run xcompmgr xdotool ffmpeg python3; do
+        command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+    done
+    cargo build --locked --manifest-path "$project/Cargo.toml"
+    export GPUI_CHECK_DIR
+    mkdir -p .tools
+    GPUI_CHECK_DIR="$(mktemp -d "$PWD/.tools/gpui-check.XXXXXX")"
+    echo "Scratch data and renders in $GPUI_CHECK_DIR"
+    export XDG_SESSION_TYPE=x11
+    unset WAYLAND_DISPLAY
+    exec xvfb-run -a -s '-screen 0 2500x1800x24' bash "$0" --on-display
+fi
+
+: "${GPUI_CHECK_DIR:?Missing test directory}"
+xcompmgr -n >"$GPUI_CHECK_DIR/compositor.log" 2>&1 &
+compositor=$!
+launch() { pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui -Data "$data" "$@"; }
+finish() {
+    launch -Stop
+    kill "$compositor" 2>/dev/null || true
+}
+trap finish EXIT
+scale() { awk -v x="$1" -v s="$GPUI_X11_SCALE_FACTOR" 'BEGIN{print int(x*s+0.5)}'; }
+move() { xdotool mousemove --window "$wid" "$(scale "$1")" "$(scale "$2")"; }
+click() { move "$@"; xdotool click 1; sleep 0.35; }
+capture() {
+    local name="$1"
+    sleep 0.4
+    local X Y WIDTH HEIGHT
+    eval "$(xdotool getwindowgeometry --shell "$wid")"
+    ffmpeg -y -loglevel error -f x11grab -draw_mouse 0 -video_size "${WIDTH}x${HEIGHT}" \
+        -i "$DISPLAY+$X,$Y" -frames:v 1 -threads 1 "$data/$name.png"
+}
+focus_app() {
+    wid=$(xdotool search --onlyvisible --name '^BlackPearl$' | head -n1)
+    xdotool windowfocus "$wid"
+    sleep 0.6
+}
+for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
+    export GPUI_X11_SCALE_FACTOR
+    data="$GPUI_CHECK_DIR/$GPUI_X11_SCALE_FACTOR"
+    mkdir "$data"
+    launch
+    focus_app
+    capture welcome
+    move 596 532; capture hover
+    xdotool mousedown 1; capture pressed
+    xdotool mouseup 1; sleep 0.35; capture folders
+    click 74 92; capture home
+    click 74 134; xdotool type Moon; capture search
+    click 74 176; capture library
+    click 74 232; capture queues
+    click 74 271; capture rooms
+    click 32 32; capture folded
+    move 64 316; xdotool mousedown 1; move 64 134; sleep 0.25
+    xdotool mouseup 1; capture dragged
+    click 32 32; click 74 788; capture settings
+    xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
+    capture short
+    launch -Stop
+    python3 - "$data" <<'PY'
+import hashlib, pathlib, sqlite3, sys
+root = pathlib.Path(sys.argv[1])
+rows = sqlite3.connect(root / 'library.db')
+assert rows.execute("select value from settings where key='railCollapsed'").fetchone()==('false',)
+screens = list(root.glob('*.png'))
+assert len(screens)==13
+assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
+assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 12, 'Some pages did not change'
+PY
+done
+
+# A real file with no audio, and two quick seeks while paused. A throttled
+# position update used to leave SQLite one seek behind the visible frame.
+export GPUI_X11_SCALE_FACTOR=1
+data="$GPUI_CHECK_DIR/player"
+mkdir "$data"
+movie="$data/Local movie (2001).mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 -t 90 -c:v libx264 -preset ultrafast -crf 38 -an "$movie"
+launch -Arguments "$movie"
+focus_app
+sleep 1
+move 768 740
+xdotool key space
+sleep 0.6
+xdotool key --delay 120 Right Right
+capture paused
+sleep 0.7
+python3 - "$data" <<'PY'
+import sqlite3, pathlib, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db')
+positions = db.execute("select cast(value as integer) from settings where key like 'position:%'").fetchall()
+assert any(t >= 20_000 for (t,) in positions), positions
+print('Player saved the position after both seeks', positions)
+PY
+launch -Stop
+
+# Populate a separate profile with synthetic titles and local artwork. A
+# missing saved row and duplicate queue entry exercise the two cursor types.
+export GPUI_X11_SCALE_FACTOR=1.5
+data="$GPUI_CHECK_DIR/populated"
+mkdir "$data"
+python3 - "$data" "$movie" <<'PY'
+import json, os, pathlib, sqlite3, sys
+root, clip = map(pathlib.Path, sys.argv[1:])
+art = pathlib.Path('src/BlackPearl.Desktop/Assets/BlackPearl.png').resolve()
+db = sqlite3.connect(root / 'library.db')
+db.executescript('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL); CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);')
+def put(key, value):
+    db.execute('insert into settings values(?,?)',(key, json.dumps(value)))
+put('folders',[dict(path=str(root),kind='Mixed')])
+put('queues',[dict(id='q',name='Movie night',mediaIds=['missing','m0','m1','m0'])])
+for i in range(24):
+    name = f'm{i}'
+    path = root / (name + '.mp4')
+    os.link(clip, path)
+    item = dict(kind='Movie', title=f'Harbour {i+1}', year=2000+i, path=str(path), fileSize=path.stat().st_size,
+                poster=str(art), id=name, available=True, matched=True, runtimeMinutes=2, overview='A small town on the coast.')
+    if i >= 17:
+        item.update(kind='Show', series='Observatory', title='Observatory', season=1, year=2024, episode=i-16)
+    db.execute('insert into media values(?,?,?)', (name,str(path),json.dumps(item)))
+    put('added:'+name, 1800000000000-i*120000)
+    if i in (0, 1, 18):
+        put('played:'+name,1800000000000-i*120000)
+        put('position:'+name,22000)
+        put('duration:'+name,90000)
+db.commit()
+db.close()
+PY
+launch
+focus_app
+sleep 1
+capture home
+move 338 280; capture resume
+click 514 280; capture details
+click 74 232; capture gallery
+click 325 173; capture queue
+# Double-click the second occurrence of the first video, after the gap.
+move 470 554; xdotool click --repeat 2 --delay 100 1
+sleep 1
+move 768 740; xdotool key space; capture queue-player
+launch -Stop
+python3 - "$data" <<'PY'
+import json, pathlib, sqlite3, sys
+root = pathlib.Path(sys.argv[1])
+db = sqlite3.connect(root / 'library.db')
+assert db.execute('select count(*) from media').fetchone()==(24,)
+assert json.loads(db.execute("select value from settings where key='queues'").fetchone()[0])[0]['mediaIds']==['missing','m0','m1','m0']
+assert db.execute("select value from settings where key='activeQueue'").fetchone()==('q',)
+assert db.execute("select value from settings where key='queuePosition'").fetchone()==('2',)
+assert len({p.read_bytes() for p in root.glob('*.png')})==6
+PY
+echo "Check the captured images in $GPUI_CHECK_DIR against the Windows reference."

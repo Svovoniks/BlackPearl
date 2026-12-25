@@ -1,0 +1,561 @@
+use super::*;
+use std::collections::HashSet;
+
+pub(in crate::lookup) fn fix(
+    providers: &Providers,
+    library: &Library,
+    group: &Snapshot,
+    choice: &Title,
+) -> Result<String> {
+    ensure!(
+        providers
+            .options
+            .order()
+            .contains(&choice.provider.split(':').next().unwrap_or_default()),
+        "The chosen provider was disabled. Please search again."
+    );
+    ensure!(
+        group.wanted().is_none() || group.key == choice.wanted_id(),
+        "This show is tracked under another identity. Stop tracking it before changing the match."
+    );
+    let mut t = providers.details(choice)?;
+    let episodes_missing = t.tv && numbering::listing(providers, &mut t, &group.entries).is_err();
+    if episodes_missing {
+        t.seasons.clear();
+    }
+    let art = load_art(providers, &t, &group.entries, Mode::Manual);
+    let mut db = library.connect()?;
+    let result=group.write(&mut db,&providers.net.stop,false,|tx|{
+        // A provider change can leave its IDs on the shared show record.
+        // store::write resets that record on a same-provider ID change.
+        if group.entries.iter().any(|item|item.metadata_provider.as_deref().is_some_and(|p|p!=t.provider)){
+            tx.execute("UPDATE shows SET json=json_remove(json,'$.providerIds','$.poster','$.overview') WHERE id=?1",[&group.key])?;
+        }
+        let mut updated=Vec::new();
+        for entry in &group.entries {
+            if entry.is_virtual && !t.tv && !entry.metadata_locked {
+                store::remove(tx,&entry.id,true)?;
+                continue;
+            }
+            let mut item=apply(entry,&t,&art,Mode::Manual,group.wanted().is_some());
+            if episodes_missing {item.metadata_fetched_at=0;}
+            if !entry.metadata_locked {store::write(tx,item.clone(),Some(entry))?;}
+            updated.push(item);
+        }
+        if t.tv && !episodes_missing {
+            reconcile(tx,providers,group,&t,&updated)?;
+        }
+        store::clean_hierarchy(tx)?;
+        Ok(())
+    })?;
+    ensure!(
+        result.is_some(),
+        "The title changed during the search. Please try again."
+    );
+    let mut message = format!("Title matched with {}.", t.label());
+    if art.poster.is_none()
+        && !group
+            .entries
+            .iter()
+            .any(|i| locked(i, "Poster") || i.poster_source.as_deref() == Some("Local artwork"))
+    {
+        message.push_str(" Poster unavailable. Use Retry missing artwork to try again.");
+    }
+    if episodes_missing {
+        message.push_str(" Episode details were unavailable.");
+    }
+    if library.reconcile_wanted().is_err() {
+        message.push_str(" Could not check for newly arrived files. Rescan to retry.");
+    }
+    Ok(message)
+}
+
+fn numbers(value: &Value) -> BTreeSet<i32> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_i64().or_else(|| n["number"].as_i64()))
+        .filter_map(|n| i32::try_from(n).ok())
+        .collect()
+}
+
+fn coverage(item: &MediaItem) -> impl Iterator<Item = (i32, i32)> {
+    let first = item.episode.unwrap_or(1);
+    let last = item
+        .episode_end
+        .unwrap_or(first)
+        .clamp(first, first.saturating_add(99));
+    (first..=last).filter_map(move |n| {
+        (item.episode.is_some() && item.numbering_conflict.is_none())
+            .then_some((item.season.unwrap_or(1), n))
+    })
+}
+
+fn update_tracking(
+    tx: &Connection,
+    group: &Snapshot,
+    details: &Title,
+    add: &mut Add,
+) -> Result<bool> {
+    let Some(raw) = group.wanted() else {
+        return Ok(false);
+    };
+    let mut tracked = serde_json::from_str::<Value>(raw)?;
+    ensure!(
+        tracked["id"] == group.key
+            && tracked["provider"] == details.provider
+            && tracked["providerId"] == details.id
+            && tracked["type"] == details.media_type(),
+        "The tracked title has a different identity."
+    );
+    let old = numbers(&tracked["knownSeasons"]);
+    add.tracked = numbers(&tracked["seasons"]);
+    if tracked["addNewSeasons"] == true && tracked["knownSeasons"].is_array() {
+        add.tracked.extend(
+            details
+                .seasons
+                .keys()
+                .copied()
+                .filter(|n| *n > 0 && !old.contains(n)),
+        );
+    }
+    let next = add.wanted();
+    for key in [
+        "title",
+        "originalTitle",
+        "overview",
+        "year",
+        "poster",
+        "releaseDate",
+        "knownSeasons",
+        "seasons",
+        "fetchedAt",
+    ] {
+        if !next[key].is_null() {
+            tracked[key] = next[key].clone();
+        }
+    }
+    if !tracked["providerIds"].is_object() {
+        tracked["providerIds"] = json!({});
+    }
+    for (provider, id) in &details.ids {
+        tracked["providerIds"][provider] = json!(id);
+    }
+    store::put(tx, &format!("wanted:{}", group.key), &tracked.to_string())?;
+    Ok(true)
+}
+
+// Called only after a complete provider listing. Incomplete responses leave
+// virtual records and their watch marks untouched.
+fn reconcile(
+    tx: &Connection,
+    p: &Providers,
+    group: &Snapshot,
+    t: &Title,
+    entries: &[MediaItem],
+) -> Result<usize> {
+    let Some(first) = entries.first() else {
+        return Ok(0);
+    };
+    if t.tv && (t.seasons.is_empty() || t.seasons.values().all(|s| s.episodes.is_empty())) {
+        return Ok(0);
+    }
+    let poster = first
+        .series_poster
+        .as_ref()
+        .or(first.poster.as_ref())
+        .map(PathBuf::from);
+    let mut add = Add::new(t.clone(), poster, p.options.clone());
+    let wanted = update_tracking(tx, group, t, &mut add)?;
+    if !t.tv || first.series.is_none() {
+        return Ok(0);
+    }
+    // A just-identified release may still have its pre-match show key.
+    // The wanted show already owns the placeholders for these episodes.
+    if !wanted && store::setting(tx, &format!("wanted:{}", t.wanted_id()))?.is_some() {
+        return Ok(0);
+    }
+    let key = first.show_key();
+    let files = entries.iter().filter(|i| !i.is_virtual).collect::<Vec<_>>();
+    let regular = files.iter().filter(|i| i.season != Some(0)).count();
+    let mut have = HashMap::<(i32, i32), Vec<&str>>::new();
+    let mut aired = HashSet::new();
+    let mut misfits = 0;
+    for file in files {
+        if file.season != Some(0)
+            && (file.episode.is_none()
+                || file.numbering_conflict.is_some()
+                || coverage(file).any(|(s, e)| {
+                    !t.seasons
+                        .get(&s)
+                        .is_some_and(|season| season.episodes.contains_key(&e))
+                }))
+        {
+            misfits += 1
+        }
+        for number in coverage(file) {
+            have.entry(number).or_default().push(&file.id);
+        }
+        if let (Some(date), Some(name)) = (&file.air_date, &file.episode_title) {
+            aired.insert((date, name));
+        }
+    }
+    if !wanted
+        && (misfits > (regular / 20).max(1)
+            || entries.iter().any(|i| {
+                i.metadata_provider
+                    .as_deref()
+                    .is_some_and(|v| v != t.provider)
+            }))
+    {
+        return Ok(0);
+    }
+    let mut keep = HashSet::new();
+    let mut added = 0;
+    let virtuals = entries
+        .iter()
+        .filter(|i| i.is_virtual)
+        .map(|i| (i.id.as_str(), i))
+        .collect::<HashMap<_, _>>();
+    for (&s, season) in &t.seasons {
+        if !add.tracked.contains(&s) {
+            continue;
+        }
+        for (&e, ep) in &season.episodes {
+            p.net.stop.check()?;
+            if day(ep.air_date.as_deref()).is_none() || have.contains_key(&(s, e)) {
+                continue;
+            }
+            if !wanted
+                && (!(if upcoming(ep.air_date.as_deref()) {
+                    p.options.import_upcoming
+                } else {
+                    p.options.import_missing
+                }) || ep
+                    .air_date
+                    .as_ref()
+                    .zip(ep.title.as_ref())
+                    .is_some_and(|pair| aired.contains(&pair)))
+            {
+                continue;
+            }
+            let id = format!("missing-{}", hash(&format!("{key}:{s}:{e}")));
+            keep.insert(id.clone());
+            if virtuals.contains_key(id.as_str()) {
+                continue;
+            }
+            ensure!(
+                store::raw_item(tx, &id)?.is_none(),
+                "Cannot replace a library file with a missing episode."
+            );
+            let mut item = add.placeholder(&p.net.root, Some((s, e)));
+            item.show_id = Some(key.clone());
+            item.kind = first.kind.clone();
+            item.series = first.series.clone();
+            item.numbering_order = first.numbering_order.clone();
+            item.id = id;
+            item.path = p
+                .net
+                .root
+                .join(".missing")
+                .join(&item.id)
+                .to_string_lossy()
+                .into_owned();
+            store::write(tx, item, None)?;
+            added += 1;
+        }
+    }
+    for (id, item) in virtuals {
+        if item.metadata_locked || keep.contains(id) {
+            continue;
+        }
+        // Retain a title-only card until dated episodes or a physical file arrive.
+        if item.episode.is_none() && keep.is_empty() && have.is_empty() {
+            continue;
+        }
+        if item.episode.is_some() && !id.starts_with("missing-") {
+            continue;
+        }
+        if store::setting(tx, &format!("watched:{id}"))?.as_deref() == Some("true") {
+            for target in coverage(item).filter_map(|n| have.get(&n)).flatten() {
+                store::put(tx, &format!("watched:{target}"), "true")?;
+            }
+        }
+        store::remove(tx, id, true)?;
+    }
+    Ok(added)
+}
+
+const DAY: i64 = 86_400_000;
+
+fn retry_key(group: &Snapshot) -> String {
+    format!("metadata-retry-gpui:{}", group.key)
+}
+fn fingerprint(p: &Providers, entries: &[MediaItem]) -> Result<String> {
+    // Canonical JSON sorts dictionary keys. Do not store credentials or file names.
+    let mut value = serde_json::to_value(entries)?;
+    value.sort_all_objects();
+    Ok(hash(&format!(
+        "{}|{}|{}|{}|{value}",
+        p.net.retry_scope(),
+        p.options.refresh_days,
+        p.options.import_missing,
+        p.options.import_upcoming
+    )))
+}
+fn deferred(db: &Connection, p: &Providers, group: &Snapshot) -> Result<bool> {
+    let Some(raw) = store::setting(db, &retry_key(group))? else {
+        return Ok(false);
+    };
+    let Ok((deadline, signature)) = serde_json::from_str::<(i64, String)>(&raw) else {
+        return Ok(false);
+    };
+    Ok(deadline > now() && signature == fingerprint(p, &group.entries)?)
+}
+fn retry(
+    tx: &Connection,
+    p: &Providers,
+    group: &Snapshot,
+    entries: &[MediaItem],
+    delay: i64,
+) -> Result<()> {
+    if delay > 0 {
+        store::put(
+            tx,
+            &retry_key(group),
+            &json!([now() + delay, fingerprint(p, entries)?]).to_string(),
+        )?;
+    } else {
+        tx.execute("DELETE FROM settings WHERE key=?1", [retry_key(group)])?;
+    }
+    Ok(())
+}
+
+fn complete(i: &MediaItem) -> bool {
+    i.metadata_locked
+        || !i.available && !i.is_virtual
+        || i.metadata_fetched_at > 0
+            && (locked(i, "Poster") || usable(&i.poster) || usable(&i.series_poster))
+            && (locked(i, "Overview") || i.overview.as_ref().is_some_and(|s| !s.trim().is_empty()))
+            && (i.episode.is_none()
+                || (locked(i, "EpisodeTitle") || i.episode_title.is_some())
+                    && (locked(i, "EpisodePoster") || usable(&i.episode_poster)))
+}
+
+pub(in crate::lookup) fn refresh(
+    providers: &Providers,
+    library: &Library,
+    request: usize,
+    report: impl Fn(String),
+) -> Result<String> {
+    let automatic = request == 4;
+    if automatic && library.setting("artwork")?.as_deref() == Some("false") {
+        return Ok(String::new());
+    }
+    let options = &providers.options;
+    let order = options.order();
+    ensure!(
+        !order.is_empty(),
+        "No providers enabled. Choose one in Settings › Metadata."
+    );
+    let keyless = order.contains(&"tmdb") && !providers.net.has_tmdb();
+    let locale = format!("{}|{}", options.language, options.country);
+    let relocalize = matches!(request, 0 | 4)
+        && !keyless
+        && library
+            .setting("metadata-fetched-locale")?
+            .as_deref()
+            .unwrap_or("en-US|US")
+            != locale;
+    let mut db = library.connect()?;
+    let groups = Snapshot::all(library, options, None)?;
+    let mut updated = 0;
+    let mut unresolved = 0;
+    let mut failed = 0;
+    let mut warning = None;
+    let mut missing = 0;
+    let mut art_errors = 0;
+    let mut skipped = 0;
+    let max_age = i64::from(options.refresh_days) * DAY;
+    let total = groups.len();
+    let stop = &providers.net.stop;
+    for (index, group) in groups.into_iter().enumerate() {
+        stop.check()?;
+        let entries = &group.entries;
+        let Some(first) = matching::primary(entries) else {
+            continue;
+        };
+        if keyless
+            && entries.iter().any(|i| {
+                i.metadata_provider.as_deref() == Some("tmdb")
+                    || i.provider_id("tmdb").is_some()
+                    || matching::legacy(i).is_some_and(|(p, _, _)| p == "tmdb")
+            })
+        {
+            continue;
+        }
+        let expired = max_age > 0
+            && entries.iter().any(|i| {
+                !i.metadata_locked
+                    && i.metadata_fetched_at > 0
+                    && now().saturating_sub(i.metadata_fetched_at) > max_age
+            });
+        let mode = match request {
+            1 => Mode::Text,
+            2 => Mode::Replace,
+            3 => Mode::Retry,
+            _ if relocalize || automatic && expired => Mode::Text,
+            _ => Mode::Fill,
+        };
+        if mode == Mode::Retry
+            && (entries
+                .iter()
+                .all(|i| i.metadata_id.is_none() && i.provider_ids.is_empty())
+                || entries.iter().all(|i| {
+                    i.metadata_locked
+                        || (usable(&i.poster) || usable(&i.series_poster))
+                            && (i.episode.is_none()
+                                || usable(&i.episode_poster) && usable(&i.season_poster))
+                }))
+        {
+            continue;
+        }
+        if mode == Mode::Fill && entries.iter().all(complete) {
+            continue;
+        }
+        if automatic && !relocalize && deferred(&db, providers, &group)? {
+            continue;
+        }
+        report(format!(
+            "Fetching metadata · {} of {total} · {}",
+            index + 1,
+            first.shown_title()
+        ));
+        let mut details = match matching::automatic(
+            providers,
+            entries,
+            mode == Mode::Retry,
+            &group.rejected()?,
+        ) {
+            Ok(Some(t)) => t,
+            result => {
+                let delay = if let Err(e) = result {
+                    failed += 1;
+                    warning = Some(e.to_string());
+                    DAY / 24
+                } else {
+                    unresolved += 1;
+                    DAY
+                };
+                if mode != Mode::Retry {
+                    group.write(&mut db, stop, automatic, |tx| {
+                        retry(tx, providers, &group, entries, delay)
+                    })?;
+                }
+                continue;
+            }
+        };
+        let episode_error =
+            details.tv && numbering::listing(providers, &mut details, entries).is_err();
+        if episode_error {
+            failed += 1;
+            // Do not map absolutes or drop placeholders against a partial list.
+            details.seasons.clear();
+            if group.wanted().is_some() {
+                group.write(&mut db, stop, automatic, |tx| {
+                    retry(tx, providers, &group, entries, DAY / 24)
+                })?;
+                continue;
+            }
+        }
+        let art = load_art(providers, &details, entries, mode);
+        let result = group.write(&mut db, stop, automatic, |tx| {
+            let mut current = Vec::with_capacity(entries.len());
+            let mut count = 0;
+            for item in entries {
+                stop.check()?;
+                let mut new = if item.available || item.is_virtual {
+                    apply(item, &details, &art, mode, group.wanted().is_some())
+                } else {
+                    item.clone()
+                };
+                if episode_error || art.failed > 0 {
+                    new.metadata_fetched_at = item.metadata_fetched_at;
+                }
+                if new != *item {
+                    store::write(tx, new.clone(), Some(item))?;
+                    count += 1;
+                }
+                current.push(new);
+            }
+            let mut added = 0;
+            if mode != Mode::Retry {
+                if !episode_error {
+                    added = reconcile(tx, providers, &group, &details, &current)?;
+                }
+                let delay = if episode_error || art.failed > 0 {
+                    DAY / 24
+                } else if current.iter().all(complete) {
+                    0
+                } else if max_age > 0 {
+                    max_age
+                } else {
+                    7 * DAY
+                };
+                retry(tx, providers, &group, &current, delay)?;
+            }
+            Ok((count, added))
+        })?;
+        if let Some((count, added)) = result {
+            updated += count;
+            missing += added;
+            art_errors += art.failed;
+        } else {
+            skipped += 1;
+        }
+    }
+    stop.check()?;
+    if request != 3 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            Options::read(&tx)? == *options,
+            "Metadata settings changed. Refresh stopped."
+        );
+        if !keyless && skipped == 0 && failed == 0 && (relocalize || matches!(request, 1 | 2)) {
+            store::put(&tx, "metadata-fetched-locale", &locale)?;
+        }
+        if updated > 0 || missing > 0 {
+            store::clean_hierarchy(&tx)?;
+        }
+        stop.check()?;
+        tx.commit()?;
+        if updated > 0 || missing > 0 {
+            library.reconcile_wanted()?;
+        }
+    }
+    let plural = |count| if count == 1 { "" } else { "s" };
+    let mut status = format!(
+        "Metadata · {updated} file{} updated · {unresolved} unmatched",
+        plural(updated)
+    );
+    if skipped > 0 {
+        status += &format!(" · {skipped} changed title{} skipped", plural(skipped));
+    }
+    if missing > 0 {
+        status += &format!(" · {missing} missing episode{} added", plural(missing));
+    }
+    if art_errors > 0 {
+        status += &format!(" · {art_errors} image{} unavailable", plural(art_errors));
+    }
+    if failed > 0 {
+        status += &format!(" · {failed} provider failure{}", plural(failed));
+    }
+    if let Some(w) = warning {
+        status += &format!(" · {w}");
+    }
+    if keyless {
+        status.push_str(" · TMDB unavailable without a key. Existing TMDB matches were preserved.");
+    }
+    Ok(status)
+}

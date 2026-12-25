@@ -1,0 +1,471 @@
+//! Installed acquisition plugins use a single JSON request on stdin and a
+//! private temporary file. Only the last nonempty line of stdout is a reply.
+use super::{
+    rank,
+    request::{Choice, Options, Request},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub dir: PathBuf,
+    pub schema: Option<PathBuf>,
+    pub interactive: bool,
+    types: HashSet<&'static str>,
+    command: String,
+    arguments: Vec<String>,
+    pub timeout: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    content_types: Vec<String>,
+    command: String,
+    arguments: Option<Vec<String>>,
+    timeout_seconds: Option<i64>,
+    #[serde(default)]
+    interactive: bool,
+    settings_schema: Option<String>,
+}
+
+fn normalized_type(kind: &str) -> Option<&'static str> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "anime" => Some("anime"),
+        "show" | "shows" | "tv" | "series" => Some("show"),
+        "movie" | "movies" | "film" | "films" => Some("movie"),
+        _ => None,
+    }
+}
+
+pub(crate) fn discover(root: &Path) -> Vec<Plugin> {
+    let plugins = root.join("plugins");
+    let Ok(entries) = fs::read_dir(&plugins) else {
+        return Vec::new();
+    };
+    if plugins.is_symlink() {
+        return Vec::new();
+    }
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort_by_key(|d| d.to_string_lossy().to_lowercase());
+    let mut seen = HashSet::new();
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let file = dir.join("plugin.json");
+            if file.is_symlink() {
+                return None;
+            }
+            let json = fs::read_to_string(file).ok()?;
+            let m: Manifest = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+            let types: HashSet<_> = m
+                .content_types
+                .iter()
+                .map(|k| normalized_type(k))
+                .collect::<Option<_>>()?;
+            let folder = dir.file_name()?.to_str()?;
+            let value = |s: Option<String>| {
+                s.as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(folder)
+                    .to_owned()
+            };
+            let id = value(m.id);
+            let name = value(m.name);
+            if m.command.trim().is_empty() || types.is_empty() || !seen.insert(id.to_lowercase()) {
+                return None;
+            }
+            let schema = m.settings_schema.map(|s| dir.join(s)).filter(|p| {
+                p.canonicalize()
+                    .is_ok_and(|x| plugins.canonicalize().is_ok_and(|d| x.starts_with(d)))
+            });
+            Some(Plugin {
+                id,
+                name,
+                description: m.description,
+                dir,
+                schema,
+                interactive: m.interactive,
+                types,
+                command: m.command.trim().to_owned(),
+                arguments: m.arguments.unwrap_or_default(),
+                timeout: m.timeout_seconds.unwrap_or(120).clamp(5, 3600) as u64,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Stop(Arc<AtomicBool>);
+impl Stop {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release)
+    }
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled(), "Cancelled.");
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Response {
+    success: Option<bool>,
+    status: Option<String>,
+    message: Option<String>,
+    stage: Option<String>,
+    choices: Option<Vec<Choice>>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Reply {
+    pub success: bool,
+    pub message: String,
+    pub stage: Option<String>,
+    pub choices: Vec<Choice>,
+}
+
+impl Reply {
+    pub fn text(&self, r: &Request) -> String {
+        let text = self.message.to_lowercase();
+        if !self.success {
+            format!("{} · not acquired · {}", r.name, self.message)
+        } else if text.contains(&r.name.to_lowercase()) || text.contains(&r.title.to_lowercase()) {
+            self.message.clone()
+        } else {
+            format!("{} · {}", r.name, self.message)
+        }
+    }
+}
+
+// Drain progress lines as the process runs. Avoid retaining unbounded logs
+// or waiting indefinitely on a downloader that inherited an output handle.
+fn output(mut pipe: impl Read + Send + 'static, limit: usize) -> mpsc::Receiver<Result<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let read = || -> Result<String> {
+            let mut buf = [0; 8192];
+            let mut last = String::new();
+            let mut line = Vec::new();
+            loop {
+                let n = pipe.read(&mut buf)?;
+                for piece in buf[..n].split_inclusive(|c| *c == b'\n') {
+                    ensure!(
+                        line.len() + piece.len() <= limit,
+                        "A plugin output line was too large."
+                    );
+                    line.extend_from_slice(piece);
+                    if piece.ends_with(b"\n") {
+                        let s = String::from_utf8_lossy(&line);
+                        if !s.trim().is_empty() {
+                            last = s.trim().trim_start_matches('\u{feff}').to_owned()
+                        }
+                        line.clear();
+                    }
+                }
+                if n == 0 {
+                    let s = String::from_utf8_lossy(&line);
+                    if !s.trim().is_empty() {
+                        last = s.trim().trim_start_matches('\u{feff}').to_owned()
+                    }
+                    return Ok(last);
+                }
+            }
+        };
+        let mut read = read;
+        let _ = tx.send(read());
+    });
+    rx
+}
+
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill.exe")
+            .creation_flags(0x08000000)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Plugin {
+    pub fn supports(&self, kind: &str) -> bool {
+        self.types.contains(kind)
+    }
+    pub fn defaults(&self, r: &Request) -> Option<Options> {
+        let path = self.dir.join("settings.json");
+        if path.is_symlink() {
+            return None;
+        }
+        let json = fs::read_to_string(path).ok()?;
+        let v: serde_json::Value =
+            serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+        let title = &v["titles"][&r.title];
+        // Choice fields save strings, while number fields save JSON numbers.
+        let number = |x: &serde_json::Value| {
+            x.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| x.as_str()?.trim().parse::<i32>().ok())
+        };
+        Some(Options {
+            query: Some(title["title"].as_str().unwrap_or(&r.title).to_owned()),
+            source_url: title["url"].as_str().map(str::to_owned),
+            resolution: number(&title["resolution"]).or_else(|| number(&v["resolution"])),
+            filter: title["filter"].as_str().map(str::to_owned),
+            episode_offset: number(&title["episodeOffset"]),
+            provider_season: number(&title["season"]),
+        })
+    }
+
+    fn response(&self, exit: i32, last: String, errors: String) -> Result<Reply> {
+        let ok = exit == 0;
+        let fallback = |success| {
+            if success {
+                format!("{} is getting it.", self.name)
+            } else {
+                format!("{} failed (exit code {exit}).", self.name)
+            }
+        };
+        if last.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Response>(&last)
+        {
+            let success = value.success.unwrap_or_else(|| {
+                value
+                    .status
+                    .as_deref()
+                    .map(|s| {
+                        matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "queued" | "ok" | "success" | "started"
+                        )
+                    })
+                    .unwrap_or(ok)
+            });
+            let message = value
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| match (success, value.stage.as_deref()) {
+                    (true, Some("shows"))
+                        if value.choices.as_ref().is_some_and(|c| !c.is_empty()) =>
+                    {
+                        "Choose a title to see its releases.".into()
+                    }
+                    (true, Some("shows")) => String::new(),
+                    (true, Some("releases")) => String::new(),
+                    _ => fallback(success),
+                });
+            let choices = value.choices.unwrap_or_default();
+            ensure!(
+                choices.iter().all(|c| !c.id.trim().is_empty()),
+                "The plugin returned a choice without an ID."
+            );
+            return Ok(Reply {
+                success,
+                message,
+                stage: value.stage,
+                choices,
+            });
+        }
+        let text = if !ok && !errors.is_empty() {
+            errors
+        } else {
+            last
+        };
+        Ok(Reply {
+            success: ok,
+            message: if text.is_empty() { fallback(ok) } else { text },
+            ..Default::default()
+        })
+    }
+
+    pub fn run(&self, r: &Request, stop: &Stop) -> Result<Reply> {
+        stop.check()?;
+        if self.interactive {
+            ensure!(
+                matches!(r.action, Some("search" | "releases" | "acquire")),
+                "Choose releases before downloading."
+            );
+            if r.action == Some("acquire") {
+                ensure!(
+                    r.selected_releases.as_ref().is_some_and(
+                        |ids| !ids.is_empty() && ids.iter().all(|x| !x.trim().is_empty())
+                    ),
+                    "Choose at least one release."
+                );
+            }
+        }
+        let data = serde_json::to_vec(r)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("blackpearl-acquire-")
+            .suffix(".json")
+            .tempfile()?;
+        file.write_all(&data)?;
+        let file = file.into_temp_path();
+        let folder = std::path::absolute(&self.dir)?;
+        let path = folder.join(&self.command);
+        let path = if path.is_file() {
+            path
+        } else {
+            PathBuf::from(&self.command)
+        };
+        let mut command = if self.command.to_ascii_lowercase().ends_with(".ps1") {
+            let mut ps = Command::new(if cfg!(windows) {
+                "powershell.exe"
+            } else {
+                "pwsh"
+            });
+            ps.args(["-NoProfile", "-NonInteractive"]);
+            #[cfg(windows)]
+            ps.args(["-ExecutionPolicy", "Bypass"]);
+            ps.arg("-File").arg(path);
+            ps
+        } else {
+            Command::new(path)
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        for arg in &self.arguments {
+            command.arg(arg.replace("{request}", &file.to_string_lossy()));
+        }
+        for prefix in ["BLACKPEARL", "WATCHROOM"] {
+            command
+                .env(format!("{prefix}_REQUEST_FILE"), file.as_os_str())
+                .env(format!("{prefix}_PLUGIN_DIR"), &folder);
+        }
+        let mut child = command
+            .current_dir(&folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("{} couldn't start. {e}", self.name))?;
+        let out = output(child.stdout.take().unwrap(), 32 << 20);
+        let err = output(child.stderr.take().unwrap(), 1 << 20);
+        let mut input = child.stdin.take().unwrap();
+        thread::spawn(move || {
+            let _ = input.write_all(&data);
+        });
+        let started = Instant::now();
+        let exit = loop {
+            if stop.cancelled() || started.elapsed() >= Duration::from_secs(self.timeout) {
+                terminate(&mut child);
+                stop.check()?;
+                bail!(
+                    "{} didn't finish within {} seconds.",
+                    self.name,
+                    self.timeout
+                )
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => thread::sleep(Duration::from_millis(40)),
+                Err(e) => {
+                    terminate(&mut child);
+                    return Err(e.into());
+                }
+            }
+        };
+        let wait = Duration::from_secs(2);
+        let last = out
+            .recv_timeout(wait)
+            .context("The plugin didn't finish writing its reply.")??;
+        let errors = err
+            .recv_timeout(wait)
+            .unwrap_or_else(|_| Ok(String::new()))?;
+        stop.check()?;
+        self.response(exit, last, errors)
+    }
+
+    // One automatic jump is allowed. A manual search always exposes the
+    // provider's list, so an incorrect automatic pick can be changed.
+    pub fn browse(
+        &self,
+        r: &mut Request,
+        automatic: bool,
+        existing: &[String],
+        stop: &Stop,
+    ) -> Result<Reply> {
+        ensure!(
+            matches!(r.action, Some("search" | "releases")) && self.interactive,
+            "This plugin doesn't list releases."
+        );
+        let mut reply = self.run(r, stop)?;
+        if automatic
+            && reply.success
+            && reply.stage.as_deref() == Some("shows")
+            && let Some(title) = rank::best_title(
+                &reply.choices,
+                r,
+                r.options
+                    .as_ref()
+                    .and_then(|o| o.query.as_deref())
+                    .unwrap_or_default(),
+            )
+        {
+            let options = r.options.get_or_insert_default();
+            options.query = Some(title.title.clone());
+            options.source_url = Some(title.id.clone());
+            r.action = Some("releases");
+            reply = self.run(r, stop)?;
+        }
+        if reply.success && reply.stage.as_deref() == Some("releases") {
+            rank::rank(
+                &mut reply.choices,
+                r.options
+                    .as_ref()
+                    .and_then(|o| o.query.as_deref())
+                    .unwrap_or_default(),
+                existing,
+            );
+        }
+        Ok(reply)
+    }
+}

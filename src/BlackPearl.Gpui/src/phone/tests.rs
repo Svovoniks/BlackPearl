@@ -1,0 +1,584 @@
+//! No sockets or discovery. All input here is synthetic or from the public
+//! protocol's test vectors, and every database is created in a tempdir.
+use super::{protocol::*, *};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    host: Host,
+    events: ui::Receiver<PhoneEvent>,
+}
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let db = Library::open(root.path())?;
+        db.set_setting("phoneRemote", "on")?;
+        db.set_setting("server", "https://rooms.example.com/path")?;
+        let (tx, events) = ui::sync_channel(64);
+        let host = Host::load(db, root.path().to_path_buf(), tx)?;
+        Ok(Self { root, host, events })
+    }
+    fn save(&self, id: &str, episode: Option<i32>, release: &str) -> Result<()> {
+        let path = self.root.path().join(format!("Test {id} {release}.mkv"));
+        std::fs::write(&path, [11, 22, 33, 44])?;
+        self.host.db.save(&MediaItem {
+            id: id.into(),
+            path: path.to_string_lossy().into_owned(),
+            title: "Local Movie".into(),
+            kind: if episode.is_some() { "Show" } else { "Movie" }.into(),
+            series: episode.map(|_| "Night Signal".into()),
+            season: episode.map(|_| 1),
+            episode,
+            episode_title: episode.map(|n| format!("Title {n}")),
+            duration_seconds: Some(1200),
+            ..Default::default()
+        })
+    }
+    fn ask(&self, msg: Value) -> Value {
+        catalog::request(&self.host, "device", &msg).unwrap_or_default()
+    }
+}
+
+#[test]
+fn off_creates_no_identity_or_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Library::open(dir.path())?;
+    for value in ["", "true", "off", "ON"] {
+        db.set_setting("phoneRemote", value)?;
+        let phone = Phone::new(db.clone(), dir.path().to_path_buf());
+        assert!(!phone.active());
+        assert!(phone.pair().is_err());
+        assert!(db.setting("phoneRemoteHostKey")?.is_none());
+        assert!(!dir.path().join("phone-remote.lock").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn server_and_pairing_uri() {
+    assert_eq!(
+        server(" https://example.com/room/ ").unwrap(),
+        "https://example.com/room"
+    );
+    assert_eq!(server("http://[::1]:8000").unwrap(), "http://[::1]:8000");
+    for invalid in [
+        "http://example.com",
+        "file:///tmp",
+        "https://user@example.com",
+        "https://example.com/?key=2",
+        "https://example.com/#code",
+    ] {
+        assert!(server(invalid).is_err());
+    }
+    let link = link("pc", "123", "https://example.com/room", "Café & Co.");
+    assert_eq!(
+        link,
+        "blackpearl://pair?v=1&pc=pc&code=123&server=https%3A%2F%2Fexample.com%2Froom&name=Caf%C3%A9%20%26%20Co."
+    );
+    let code = image::load_from_memory(&qr_png(&link).unwrap())
+        .unwrap()
+        .into_luma8();
+    assert_eq!(code.width(), code.height());
+    assert_eq!(code[(0, 0)][0], 255);
+    assert!(code.as_raw().contains(&0));
+}
+
+#[test]
+fn wire_vectors_match_both_paths() {
+    let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let mut offer = Signal {
+        phone: "a1b2c3d4e5f60718a1b2c3d4e5f60718".into(),
+        session: "0123456789abcdef0123456789abcdef".into(),
+        kind: "sdp".into(),
+        payload: r#"{"type":"offer","sdp":"v=0"}"#.into(),
+        auth: "AHCUPPyOcWPNmRtEBJ6D5PQUJwF9CV5-GHlhUpfTkX8".into(),
+    };
+    assert!(offer.verify(key, false));
+    assert!(!offer.verify(key, true));
+    offer.session = "0011223344556677d1e4a9c03b5f7e28".into();
+    offer.auth = "GdkJyJCxBUGJpiHHL2urH73n_M2RuZIlVaNTYTYwyhU".into();
+    assert!(offer.verify(key, true));
+    assert!(!offer.verify(key, false));
+    let lan = lan_session(key);
+    offer.session = lan.clone();
+    assert!(offer.appropriate(key, Some(&lan)));
+    assert!(!offer.appropriate(key, None));
+    assert!(!offer.appropriate(key, Some(&lan_session(key))));
+    assert_eq!(pc_id("abc"), "BA7816BF8F01CFEA414140DE5DAE2223");
+    offer.phone = "pair".into();
+    offer.session = "0123456789abcdef0123456789abcdef".into();
+    let answer=offer.answer("ffeeddccbbaa99887766554433221100",false,"ice",json!({"candidate":"candidate:1 1 UDP 2122317823 192.168.1.20 50000 typ host","mid":"0"})).unwrap();
+    assert_eq!(answer.auth, "bIGb4K6s3ztFQAOUL2Q3Oof397tsk3TiGq_W2ZB3I_I");
+}
+
+#[test]
+fn only_one_pairing_and_no_revival_after_removal() -> Result<()> {
+    let f = Fixture::new()?;
+    let h = &f.host;
+    let original = h.pair();
+    let code = h.code().unwrap();
+    assert!(original.contains(&code));
+    assert!(!original.contains(&h.key));
+    h.pair();
+    assert!(h.greet("pair", &code, "Phone").is_err());
+    let live = h.code().unwrap();
+    let device = h.greet("pair", &live, "  My phone ")?;
+    assert_eq!(device.name, "My phone");
+    assert_eq!(h.secret(&device.id).unwrap(), device.secret);
+    assert!(h.greet("pair", &live, "Phone").is_err());
+    assert!(h.greet(&device.id, &device.secret, "").is_ok());
+    h.db.set_setting("phoneRemotePhones", "[]")?;
+    assert!(h.greet(&device.id, &device.secret, "").is_err());
+    assert!(h.secret(&device.id).is_none());
+    *h.pairing.lock().unwrap() = Some((code.clone(), Instant::now()));
+    assert!(h.code().is_none());
+    assert!(h.greet("pair", &code, "Phone").is_err());
+    assert_eq!(h.db.setting("phoneRemotePhones")?.as_deref(), Some("[]"));
+    Ok(())
+}
+
+#[test]
+fn controls_use_live_permissions_and_seek_limits() {
+    let state = json!({"media":true,"canControl":false,"canChangeTracks":false});
+    for action in [
+        "play",
+        "pause",
+        "toggle",
+        "stop",
+        "loop",
+        "shuffle",
+        "previous",
+        "next",
+        "seek-to",
+        "seek-by",
+        "audio-track",
+        "subtitle-track",
+    ] {
+        assert!(
+            matches!(command(&state,&json!({"action":action,"value":1})),Err(v) if v["code"]=="not-allowed")
+        );
+    }
+    for action in ["mute", "volume", "fullscreen"] {
+        assert!(matches!(
+            command(&state, &json!({"action":action,"value":1})),
+            Ok(Some(_))
+        ));
+    }
+    assert!(
+        matches!(command(&json!({"media":false}),&json!({"action":"pause"})),Err(v) if v["code"]=="nothing-playing")
+    );
+    let state = json!({"media":true,"canControl":true,"durationMs":1234,"canChangeTracks":true,"audioTracks":[{"id":7}]});
+    assert!(matches!(
+        command(&state, &json!({"action":"seek-to","value":99999})),
+        Ok(Some(PhoneEvent::Command {
+            value: Some(1234),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        command(&state, &json!({"action":"audio-track","value":5})),
+        Ok(None)
+    ));
+    assert!(matches!(
+        command(&state, &json!({"action":"audio-track","value":7})),
+        Ok(Some(_))
+    ));
+    let mut state = json!({"positionMs":1000,"playing":true});
+    let old = state.clone();
+    state["positionMs"] = json!(2000);
+    assert!(!peer::state_changed(&old, &state, Duration::from_secs(1)));
+    assert!(peer::state_changed(&old, &state, Duration::from_secs(5)));
+    state["positionMs"] = json!(8000);
+    assert!(peer::state_changed(&old, &state, Duration::from_secs(1)));
+}
+
+#[test]
+fn room_state_does_not_expose_a_local_handoff_target() {
+    let mut local = json!({"shown":false, "mediaId":"m", "queue":{"id":"q", "index":3}});
+    assert_eq!(phone_state(local.clone()), local);
+    local["room"] = json!({"name":"Movie night","people":2});
+    let shared = phone_state(local);
+    assert!(shared["mediaId"].is_null());
+    assert!(shared["queue"].is_null());
+    assert_eq!(shared["shown"], false);
+}
+
+#[test]
+fn queues_preserve_duplicate_places_and_hide_paths() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("movie", None, "")?;
+    f.save("ep1", Some(1), "")?;
+    f.save("ep2", Some(2), "")?;
+    f.host.db.set_queues(&[SavedQueue {
+        id: "q".into(),
+        name: "Tonight".into(),
+        media_ids: ["gone", "ep2", "movie", "ep2"].map(String::from).to_vec(),
+    }])?;
+    let card = f.ask(json!({"type":"queues","request":41}));
+    assert_eq!(card["queues"][0]["count"], 3);
+    assert_eq!(card["queues"][0]["upNext"], 1);
+    let list = f.ask(json!({"type":"browse","queue":"q","page":99}));
+    assert_eq!(list["page"], 0);
+    assert_eq!(list["entries"][2]["index"], 3);
+    let stream =
+        f.ask(json!({"type":"watch","queue":"q","queueIndex":3,"id":"ep2","network":"home"}));
+    assert_eq!(stream["previous"]["id"], "movie");
+    assert_eq!(stream["first"]["queueIndex"], 1);
+    assert!(stream["next"].is_null());
+    assert_eq!(stream["length"], 4);
+    assert_eq!(stream["extension"], ".mkv");
+    assert!(!list.to_string().contains(f.root.path().to_str().unwrap()));
+    assert!(!stream.to_string().contains(f.root.path().to_str().unwrap()));
+    let response =
+        f.ask(json!({"type":"play","id":"ep2","queue":"q","queueIndex":3,"positionMs":13000}));
+    assert_eq!(response["type"], "done");
+    assert!(matches!(
+        f.events.try_recv(),
+        Ok(PhoneEvent::Play {
+            queue: Some((queue_id, 3)),
+            position_ms: 13000,
+            ..
+        }) if queue_id == "q"
+    ));
+    assert!(f.host.media.read("device", "file/ep2", 0, 1).is_none());
+    Ok(())
+}
+
+#[test]
+fn only_active_resource_is_readable_and_frames_match_wire() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("a", None, "")?;
+    f.save("b", None, "")?;
+    let resources = &f.host.media;
+    assert!(resources.read("device", "file/a", 0, 4).is_none());
+    f.ask(json!({"type":"watch","id":"a"}));
+    assert_eq!(
+        resources.read("device", "file/a", 1, 1000),
+        Some((4, vec![22, 33, 44]))
+    );
+    assert_eq!(resources.read("device", "file/a", 99, 4), Some((4, vec![])));
+    assert!(resources.read("someone", "file/a", 0, 4).is_none());
+    assert!(resources.read("device", "file/a", 0, 262145).is_none());
+    assert!(resources.read("device", "file/b", 0, 4).is_none());
+    assert!(resources.read("device", "file/a/../b", 0, 4).is_none());
+    f.ask(json!({"type":"watch","id":"b"}));
+    assert!(resources.read("device", "file/a", 0, 4).is_none());
+    f.ask(json!({"type":"stream-stop"}));
+    assert!(resources.read("device", "file/b", 0, 4).is_none());
+    let bytes = vec![42; 16385];
+    let frame = media::frame(123, 16384, 10_000_000_000, &bytes);
+    assert_eq!(
+        &frame[..16],
+        &[123, 0, 0, 0, 0, 64, 0, 0, 1, 64, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(&frame[16..24], &10_000_000_000u64.to_le_bytes());
+    assert_eq!(&frame[24..], &[42]);
+    assert_eq!(media::frame(7, 0, 0, &[]).len(), 24);
+    let picture = f.root.path().join("synthetic.png");
+    image::RgbImage::new(192, 96).save(&picture)?;
+    let token = resources.artwork(picture.to_str()).unwrap();
+    let (_, jpeg) = resources
+        .read("device", &format!("art/{token}/64"), 0, 262144)
+        .unwrap();
+    assert_eq!(image::load_from_memory(&jpeg)?.width(), 64);
+    Ok(())
+}
+
+#[test]
+fn pages_watched_progress_and_takeover() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.save("first", Some(1), "")?;
+    f.save("second", Some(2), "")?;
+    let shows = f.ask(json!({"type":"browse","category":2}));
+    assert_eq!(shows["entries"][0]["level"], "series");
+    let seasons = f.ask(json!({"type":"browse","parentId":"first"}));
+    assert_eq!(seasons["entries"][0]["level"], "season");
+    let entries = f.ask(json!({"type":"browse","parentId":"first","season":1}));
+    assert_eq!(entries["entries"][1]["id"], "second");
+    f.host
+        .state
+        .send_replace(json!({"media":true,"mediaId":"first","positionMs":64000,"playing":true}));
+    let stream = f.ask(json!({"type":"watch","id":"first","takeOver":true}));
+    assert_eq!(stream["positionMs"], 64000);
+    assert!(matches!(
+        f.events.try_recv(),
+        Ok(PhoneEvent::TakeOver { .. })
+    ));
+    let report = json!({"type":"progress","positionMs":100000,"durationMs":1200000,"ended":true,"id":"first"});
+    f.ask(report.clone());
+    assert!(f.host.db.setting("position:first")?.is_none());
+    f.host.state.send_replace(json!({"media":false}));
+    f.ask(report);
+    assert_eq!(
+        f.host.db.setting("position:first")?.as_deref(),
+        Some("100000")
+    );
+    let home = f.ask(json!({"type":"browse","home":true}));
+    assert_eq!(home["entries"][0]["homeSection"], "continue");
+    f.ask(json!({"type":"hide-continue","id":"first"}));
+    assert_eq!(f.ask(json!({"type":"browse","unwatched":true}))["total"], 1);
+    f.ask(json!({"type":"progress","id":"first","positionMs":1100000,"durationMs":1200000,"final":true}));
+    assert_eq!(f.host.db.setting("watched:first")?.as_deref(), Some("true"));
+    f.ask(json!({"type":"mark-watched","id":"second","level":"season","season":1,"watched":true}));
+    assert_eq!(
+        f.ask(json!({"type":"browse"}))["entries"][0]["watched"],
+        true
+    );
+    f.host.state.send_replace(json!({"room":{"name":"Room"}}));
+    assert_eq!(
+        f.ask(json!({"type":"play","id":"first"}))["code"],
+        "in-room"
+    );
+    f.host.can_start = false;
+    assert_eq!(
+        f.ask(json!({"type":"play","id":"second"}))["code"],
+        "not-allowed"
+    );
+    Ok(())
+}
+
+#[test]
+fn subtitles_off_works_when_player_has_no_explicit_off_track() {
+    let state =
+        json!({"media":true,"canChangeTracks":true,"subtitleTracks":[{"id":4,"name":"English"}]});
+    let off = json!({"action":"subtitle-track","value":-1});
+    assert!(matches!(
+        command(&state, &off),
+        Ok(Some(PhoneEvent::Command {
+            value: Some(-1),
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn converted_media_and_subtitles_when_ffmpeg_is_present() -> Result<()> {
+    use std::process::Command;
+    if ["ffmpeg", "ffprobe"]
+        .iter()
+        .any(|name| Command::new(name).arg("-version").output().is_err())
+    {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let video = f.root.path().join("silent.mkv");
+    let sub = f.root.path().join("text.srt");
+    std::fs::write(&sub, "1\n00:00:00,000 --> 00:00:02,000\nNight Signal\n\n")?;
+    let output = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=320x180:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=cl=stereo:r=48000",
+            "-i",
+        ])
+        .arg(sub)
+        .args([
+            "-t",
+            "6",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "language=fra",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+        ])
+        .arg(&video)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Could not create the silent test video"
+    );
+    f.host.db.save(&MediaItem {
+        id: "silent".into(),
+        path: video.to_string_lossy().to_string(),
+        title: "Local".into(),
+        ..Default::default()
+    })?;
+    f.host.db.set_setting("subtitleLanguages", "fr")?;
+    let original = f.ask(json!({"type":"watch","id":"silent","quality":"auto","network":"away"}));
+    assert_eq!(original["kind"], "file");
+    if original["convertible"] != true {
+        let encoders = Command::new("ffmpeg")
+            .args(["-v", "error", "-encoders"])
+            .output()?;
+        assert!(
+            !String::from_utf8_lossy(&encoders.stdout)
+                .split_whitespace()
+                .any(|s| s == "libx264")
+        );
+        return Ok(());
+    }
+    let stream = f.ask(json!({"type":"watch","id":"silent","quality":"720p","convertAnyway":true}));
+    assert_eq!(stream["kind"], "hls");
+    assert_eq!(stream["quality"], "480p");
+    assert_eq!(stream["segments"], 2);
+    assert_eq!(stream["audioTrack"], 0);
+    assert_eq!(stream["subtitleTrack"], 0);
+    let id = stream["streamId"].as_str().unwrap();
+    let resources = &f.host.media;
+    assert!(resources.read("device", "file/silent", 0, 10).is_none());
+    assert!(
+        resources
+            .read("device", &format!("stream/{id}/2"), 0, 10)
+            .is_none()
+    );
+    assert!(
+        resources
+            .read("different", &format!("stream/{id}/0"), 0, 10)
+            .is_none()
+    );
+    for i in 0..=1 {
+        let (length, bytes) = resources
+            .read("device", &format!("stream/{id}/{i}"), 0, 262144)
+            .unwrap();
+        assert_eq!(length as usize, bytes.len());
+        assert_eq!(bytes.len() % 188, 0);
+        let path = f.root.path().join(format!("part-{i}.ts"));
+        std::fs::write(&path, bytes)?;
+        let result = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,start_time,width,height",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path)
+            .output()?;
+        let probe: Value = serde_json::from_slice(&result.stdout)?;
+        let video = &probe["streams"][0];
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 320);
+        assert_eq!(video["height"], 180);
+        assert_eq!(probe["streams"][1]["codec_name"], "aac");
+        let timestamp = video["start_time"].as_str().unwrap().parse::<f64>()?;
+        assert!(
+            (timestamp - (10. + 4. * i as f64)).abs() < 0.05,
+            "Unexpected start time {timestamp}"
+        );
+    }
+    let (_, bytes) = resources
+        .read("device", &format!("subtitle/{id}/0"), 0, 262144)
+        .unwrap();
+    assert!(String::from_utf8(bytes)?.contains("Night Signal"));
+    Ok(())
+}
+
+#[test]
+fn settings_changes_are_checked_before_takeover() -> Result<()> {
+    let f = Fixture::new()?;
+    assert!(f.host.current_phones()?.is_empty());
+    assert_eq!(host_key(&f.host.db)?, f.host.key);
+    f.host.db.set_setting("phoneRemoteCanStart", "off")?;
+    assert!(f.host.current_phones().is_err());
+    f.host.db.set_setting("phoneRemoteCanStart", "on")?;
+    f.host
+        .db
+        .set_setting("server", "https://rooms.example.com/other")?;
+    assert!(f.host.current_phones().is_err());
+    f.host.db.set_setting("server", &f.host.server)?;
+    assert!(f.host.current_phones().is_ok());
+    f.host.db.set_setting("phoneRemote", "off")?;
+    assert!(f.host.current_phones().is_err());
+    assert!(host_key(&f.host.db).is_err());
+    Ok(())
+}
+
+#[test]
+fn versions_and_placeholder_cards_follow_the_catalog() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("copyA", Some(1), "1080p")?;
+    f.save("copyB", Some(1), "720p")?;
+    f.host.db.save(&MediaItem {
+        id: "future".into(),
+        path: "virtual:future".into(),
+        title: "Local Movie".into(),
+        kind: "Show".into(),
+        series: Some("Night Signal".into()),
+        season: Some(1),
+        episode: Some(2),
+        is_virtual: true,
+        available: false,
+        air_date: Some("2100-01-01".into()),
+        ..Default::default()
+    })?;
+    let releases = f.ask(json!({"type":"versions","id":"copyA","season":1}));
+    let options = releases["versions"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    let hd = options
+        .iter()
+        .find(|x| x.as_str().unwrap().contains("720p"))
+        .unwrap();
+    let result = f.ask(json!({"type":"choose-version","id":"copyA","version":hd}));
+    assert_eq!(result["type"], "done");
+    assert_eq!(
+        f.ask(json!({"type":"choose-version","id":"copyA","version":"removed"}))["code"],
+        "gone"
+    );
+    let list = f.ask(json!({"type":"browse","parentId":"copyA","season":1}));
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["entries"][0]["id"], "copyB");
+    let full = f.ask(json!({"type":"browse","parentId":"copyA","season":1,"missing":true}));
+    assert_eq!(full["total"], 2);
+    assert_eq!(full["entries"][1]["placeholder"], true);
+    assert_eq!(full["entries"][1]["playable"], false);
+    assert_eq!(f.ask(json!({"type":"watch","id":"future"}))["code"], "gone");
+    Ok(())
+}
+
+#[test]
+fn pages_stay_bounded_with_long_unicode_summaries() -> Result<()> {
+    let f = Fixture::new()?;
+    for n in 0..41 {
+        let id = format!("title-{n:02}");
+        f.host.db.save(&MediaItem {
+            id: id.clone(),
+            title: format!("Title {n:02} {}", "夜".repeat(90)),
+            overview: Some("🌕".repeat(700)),
+            path: f
+                .root
+                .path()
+                .join(format!("{id}.mkv"))
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        })?;
+    }
+    let first = f.ask(json!({"type":"browse","page":0}));
+    assert!(first.to_string().len() < 60000);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 40);
+    let last = f.ask(json!({"type":"browse","page":80}));
+    assert_eq!(last["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["page"], 1);
+    assert_eq!(last["total"], 41);
+    assert_eq!(
+        f.ask(json!({"type":"browse","query":"TITLE 34"}))["total"],
+        1
+    );
+    assert_eq!(
+        f.ask(json!({"type":"browse","query":"a".repeat(101)}))["code"],
+        "browse"
+    );
+    Ok(())
+}

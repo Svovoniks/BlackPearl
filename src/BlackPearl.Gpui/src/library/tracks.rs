@@ -1,0 +1,353 @@
+use super::names::{extension, stem};
+use super::*;
+use std::process::Stdio;
+
+pub(crate) fn language(s: &str) -> Option<&'static str> {
+    use isolang::Language;
+    let input = s.trim().split(['-', '_']).next()?.to_lowercase();
+    let canonical = match input.as_str() {
+        "fre" => "fra",
+        "ger" => "deu",
+        "arm" => "hye",
+        "chi" => "zho",
+        "cze" => "ces",
+        "dut" => "nld",
+        "gre" => "ell",
+        "rum" => "ron",
+        "slo" => "slk",
+        "wel" => "cym",
+        "alb" => "sqi",
+        "baq" => "eus",
+        "bur" => "mya",
+        "geo" => "kat",
+        "ice" => "isl",
+        "mac" => "mkd",
+        "may" => "msa",
+        "per" => "fas",
+        "tib" => "bod",
+        "nob" | "nb" => "no",
+        "und" | "zxx" | "mul" | "mis" => return None,
+        other => other,
+    };
+    let lang = if canonical.len() == 2 {
+        Language::from_639_1(canonical)
+    } else if canonical.len() == 3 {
+        Language::from_639_3(canonical)
+    } else {
+        {
+            let mut english = canonical.to_owned();
+            english.get_mut(..1)?.make_ascii_uppercase();
+            Language::from_name(&english)
+        }
+    }?;
+    Some(lang.to_639_1().unwrap_or_else(|| lang.to_639_3()))
+}
+
+fn subtitle_language(file: &Path) -> Option<&'static str> {
+    for token in stem(file)
+        .split(['.', '_'])
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let word = token.trim().to_lowercase();
+        if word.chars().all(|c| c.is_ascii_digit())
+            || matches!(
+                word.as_str(),
+                "forced"
+                    | "sdh"
+                    | "cc"
+                    | "hi"
+                    | "default"
+                    | "full"
+                    | "signs"
+                    | "songs"
+                    | "sub"
+                    | "subs"
+                    | "subtitle"
+                    | "subtitles"
+                    | "dialog"
+                    | "dialogue"
+                    | "commentary"
+                    | "foreign"
+            )
+        {
+            continue;
+        }
+        return language(&word);
+    }
+    None
+}
+
+#[derive(Default)]
+pub(super) struct Sidecars(HashMap<PathBuf, Vec<(String, Option<&'static str>)>>);
+
+impl Sidecars {
+    pub(super) fn list(&mut self, file: &Path, files: &mut local::Files) -> String {
+        let Some(dir) = file.parent() else {
+            return String::new();
+        };
+        let names = self.0.entry(dir.to_owned()).or_insert_with(|| {
+            let mut names = Vec::new();
+            for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
+                for path in files.entries(&folder) {
+                    if matches!(
+                        extension(path).as_str(),
+                        "idx"
+                            | "sub"
+                            | "srt"
+                            | "ssa"
+                            | "ass"
+                            | "smi"
+                            | "utf"
+                            | "utf8"
+                            | "utf-8"
+                            | "rt"
+                            | "aqt"
+                            | "txt"
+                            | "usf"
+                            | "jss"
+                            | "cdg"
+                            | "psb"
+                            | "mpsub"
+                            | "mpl2"
+                            | "pjs"
+                            | "dks"
+                            | "stl"
+                            | "vtt"
+                            | "sbv"
+                            | "ttml"
+                    ) {
+                        names.push((normalized(stem(path)), subtitle_language(path)));
+                    }
+                }
+            }
+            names.sort_unstable();
+            names
+        });
+        let prefix = normalized(stem(file));
+        let start = names.partition_point(|(key, _)| key < &prefix);
+        let mut result = Vec::new();
+        for (_, language) in names[start..]
+            .iter()
+            .take_while(|(key, _)| key.starts_with(&prefix))
+        {
+            let code = language.unwrap_or("und");
+            if !result.contains(&code) {
+                result.push(code);
+            }
+        }
+        result.join(";")
+    }
+}
+
+fn key_for(path: &str, size: i64, ticks: i64) -> String {
+    hash(&format!("{}|{size}|{ticks}|5", path.to_uppercase()))[..24].to_owned()
+}
+
+pub(super) fn file_key(item: &MediaItem) -> Option<String> {
+    Some(key_for(&item.path, item.file_size?, item.file_write_time?))
+}
+
+fn current_file(path: &Path) -> Result<String> {
+    let metadata = path.metadata()?;
+    Ok(key_for(
+        &path.to_string_lossy(),
+        metadata.len() as i64,
+        scan::ticks(metadata.modified()?),
+    ))
+}
+
+// The player numbers audio and subtitles separately from one. The desktop
+// database uses zero-based stream indexes in the whole container. Never guess
+// a stream ID when a media header has not been read yet.
+fn embedded_track(list: &str, prefix: char, ordinal: i64) -> Option<(&str, &str)> {
+    let index = usize::try_from(ordinal.checked_sub(1)?).ok()?;
+    list.split(';')
+        .filter_map(|s| s.split_once('='))
+        .filter(|(id, _)| id.starts_with(prefix))
+        .nth(index)
+}
+
+impl Library {
+    pub fn cache_track_language(
+        &self,
+        path: &Path,
+        audio: bool,
+        ordinal: i64,
+        detected: Option<&str>,
+    ) -> Result<()> {
+        ensure!(ordinal > 0, "Embedded track positions start at 1");
+        let key = current_file(path)?;
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prefix = if audio { 'a' } else { 's' };
+        let list = store::setting(&tx, &format!("trackList:{key}"))?.unwrap_or_default();
+        let value = detected.and_then(language).unwrap_or_default();
+        if let Some((id, _)) = embedded_track(&list, prefix, ordinal) {
+            store::put(&tx, &format!("trackLanguage:{key}:{id}"), value)?;
+        } else {
+            let field = format!("trackOrdinals:{key}");
+            let mut saved = store::get_json::<BTreeMap<String, String>>(&tx, &field)?;
+            saved.insert(format!("{prefix}{ordinal}"), value.to_owned());
+            store::put(&tx, &field, &serde_json::to_string(&saved)?)?;
+        }
+        store::put(
+            &tx,
+            &format!("trackLanguageFile:{key}"),
+            &path.to_string_lossy(),
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn track_language(&self, path: &Path, audio: bool, ordinal: i64) -> Result<Option<String>> {
+        ensure!(ordinal > 0, "Embedded track positions start at 1");
+        let key = current_file(path)?;
+        let db = self.connect()?;
+        let prefix = if audio { 'a' } else { 's' };
+        if let Some(list) = store::setting(&db, &format!("trackList:{key}"))?
+            && let Some((id, tag)) = embedded_track(&list, prefix, ordinal)
+        {
+            if !tag.is_empty() {
+                return Ok(Some(tag.to_owned()));
+            }
+            if let Some(detected) = store::setting(&db, &format!("trackLanguage:{key}:{id}"))? {
+                return Ok(Some(detected));
+            }
+        }
+        let saved =
+            store::get_json::<BTreeMap<String, String>>(&db, &format!("trackOrdinals:{key}"))?;
+        Ok(saved.get(&format!("{prefix}{ordinal}")).cloned())
+    }
+}
+
+pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) {
+    if item.is_music() || item.is_virtual {
+        return;
+    }
+    let append = |list: &mut Vec<String>, lang: &str| {
+        if !lang.is_empty() && lang != "und" && !list.iter().any(|v| v == lang) {
+            list.push(lang.to_owned());
+        }
+    };
+    if let Some(key) = file_key(item).or_else(|| {
+        settings
+            .get(&format!("trackFileByPath:{}", item.path))
+            .filter(|s| !s.is_empty())
+            .cloned()
+    }) {
+        if let Some(known) = settings.get(&format!("trackOrdinals:{key}"))
+            && let Ok(entries) = serde_json::from_str::<BTreeMap<String, String>>(known)
+        {
+            for (id, value) in entries {
+                if id.starts_with('a') {
+                    append(&mut item.audio_languages, &value);
+                }
+                if id.starts_with('s') {
+                    item.has_subtitles = true;
+                    append(&mut item.subtitle_languages, &value);
+                }
+            }
+        }
+
+        if let Some(tracks) = settings.get(&format!("trackList:{key}")) {
+            item.tracks_known = true;
+            for entry in tracks.split(';') {
+                let Some((track, tag)) = entry.split_once('=') else {
+                    continue;
+                };
+                let value = if tag.is_empty() {
+                    settings
+                        .get(&format!("trackLanguage:{key}:{track}"))
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                } else {
+                    tag
+                };
+                if track.starts_with('a') {
+                    append(&mut item.audio_languages, value);
+                }
+                if track.starts_with('s') {
+                    item.has_subtitles = true;
+                    append(&mut item.subtitle_languages, value);
+                }
+            }
+        }
+    }
+    if let Some(sidecars) = settings
+        .get(&format!("sidecars:{}", item.id))
+        .filter(|v| !v.is_empty())
+    {
+        item.has_subtitles = true;
+        for language in sidecars.split(';') {
+            append(&mut item.subtitle_languages, language);
+        }
+    }
+}
+
+/// Probe newly discovered media on the scan thread only. Restrict ffprobe to
+/// local containers and files, never playlist URLs or network protocols.
+pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
+    if item.file_size.unwrap_or_default() < 512 {
+        return None;
+    }
+    let mut command = crate::media_tools::command("ffprobe");
+    let output = command
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,flv,avi,mpeg,mpegts,asf,ogg",
+            "-probesize",
+            "3000000",
+            "-analyzeduration",
+            "3000000",
+            "-of",
+            "json",
+            "-show_entries",
+            "format=duration:stream=index,codec_type,width,height:stream_tags=language",
+            "-i",
+        ])
+        .arg(&item.path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let duration = data["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.);
+    item.file_runtime_minutes = Some(duration.map_or(0, |s| (s / 60.).round().max(1.) as i32));
+    if let Some(seconds) = duration {
+        item.duration_seconds = Some(seconds.round().max(1.) as i32);
+    }
+    let mut encoded = Vec::new();
+    for stream in data["streams"].as_array()? {
+        let prefix = match stream["codec_type"].as_str() {
+            Some("video") => {
+                if item.file_video_width.is_none() {
+                    item.file_video_width = stream["width"].as_i64().map(|n| n as i32);
+                    item.file_video_height = stream["height"].as_i64().map(|n| n as i32);
+                }
+                continue;
+            }
+            Some("audio") => 'a',
+            Some("subtitle") => 's',
+            _ => continue,
+        };
+        let lang = stream["tags"]["language"]
+            .as_str()
+            .and_then(language)
+            .unwrap_or_default();
+        let id = stream["index"].as_i64()?;
+        encoded.push(format!("{prefix}{id}={lang}"));
+    }
+    Some(encoded.join(";"))
+}

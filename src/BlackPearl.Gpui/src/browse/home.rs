@@ -1,0 +1,993 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
+
+pub(super) const MYSTERY: [&[&str]; 3] = [
+    &["anything", "a movie", "a show", "an anime"],
+    &[
+        "of any length",
+        "under 30 minutes long",
+        "under 2 hours long",
+        "for a long night",
+    ],
+    &["haven't started", "watched before"],
+];
+const KINDS: [&str; 3] = ["Anime", "Show", "Movie"];
+
+#[derive(Default)]
+pub(super) struct Home {
+    continuing: Vec<usize>,
+    unseen: Vec<usize>,
+    seen: Vec<usize>,
+    unwatched: Vec<usize>,
+    removed: bool,
+    rows: [Vec<usize>; 3],
+    seeds: [u32; 3],
+    expanded: bool,
+    shelves: [ScrollHandle; 4],
+    pub choice: [usize; 3],
+    pub fixed: bool,
+    pick: Option<String>,
+    can_draw: bool,
+}
+
+impl Home {
+    pub fn rebuild(&mut self, db: &Catalog) {
+        self.continuing.clear();
+        self.seen.clear();
+        self.unseen.clear();
+        self.unwatched.clear();
+        self.removed = false;
+        for (i, c) in db.titles.iter().enumerate() {
+            let m = &db.items[c.main];
+            if !m.available || m.is_music() || m.is_virtual {
+                continue;
+            }
+            if c.started {
+                self.seen.push(i);
+                if c.next.is_some() {
+                    if !c.hidden {
+                        self.continuing.push(i);
+                    } else {
+                        self.removed = true;
+                        if !c.watched {
+                            self.unwatched.push(i);
+                        }
+                    }
+                }
+            } else {
+                self.unseen.push(i);
+            }
+        }
+        self.continuing
+            .sort_by_key(|&i| Reverse(db.titles[i].last_played));
+        self.continuing.truncate(20);
+        let newest = |&i: &usize| {
+            let c = &db.titles[i];
+            (Reverse(c.added), db.items[c.main].title_key())
+        };
+        self.unseen.sort_by_cached_key(newest);
+        self.unwatched.extend(self.unseen.iter().take(30));
+        self.unwatched.sort_by_cached_key(newest);
+        for i in 0..3 {
+            if self.seeds[i] == 0 {
+                self.seeds[i] = rand::random();
+            }
+            self.suggest(db, i);
+        }
+        self.draw(db, false);
+    }
+    fn suggest(&mut self, db: &Catalog, row: usize) {
+        let seed = self.seeds[row];
+        self.rows[row] = self
+            .unseen
+            .iter()
+            .copied()
+            .filter(|&i| db.items[db.titles[i].main].kind == KINDS[row])
+            .collect();
+        self.rows[row].sort_by_cached_key(|&i| {
+            let key = db.items[db.titles[i].main].title_key();
+            Sha256::digest(format!("{seed}:suggestions:{key}"))
+        });
+        self.rows[row].truncate(7);
+    }
+    fn matches(db: &Catalog, i: usize, [kind, length, seen]: [usize; 3]) -> bool {
+        let c = &db.titles[i];
+        let m = &db.items[c.main];
+        if usize::from(c.started) != seen
+            || kind > 0 && m.kind != ["", "Movie", "Show", "Anime"][kind]
+        {
+            return false;
+        }
+        let minutes = c
+            .files
+            .iter()
+            .map(|&i| &db.items[i])
+            .filter(|m| m.available && !m.is_virtual)
+            .map(runtime)
+            .find(|&min| min > 0)
+            .unwrap_or(0);
+        match length {
+            1 => matches!(minutes, 1..=30),
+            2 => matches!(minutes, 1..=120),
+            3 if m.series.is_some() => db.playable(c).len() >= 6,
+            3 => minutes > 120,
+            _ => true,
+        }
+    }
+    pub fn draw(&mut self, db: &Catalog, redraw: bool) {
+        let pool = || self.unseen.iter().chain(&self.seen).copied();
+        let current = self
+            .pick
+            .as_deref()
+            .and_then(|s| db.by_id.get(s))
+            .and_then(|i| db.title_for.get(i))
+            .copied();
+        if !self.fixed
+            && (redraw || current.is_none() || !pool().any(|i| Self::matches(db, i, self.choice)))
+        {
+            let mut options = vec![];
+            for seen in 0..2 {
+                for kind in 0..4 {
+                    for len in 0..4 {
+                        let choice = [kind, len, seen];
+                        if pool().any(|i| {
+                            (!redraw
+                                || Some(i) != current
+                                || self.unseen.len() + self.seen.len() == 1)
+                                && Self::matches(db, i, choice)
+                        }) {
+                            options.push(choice);
+                        }
+                    }
+                }
+            }
+            if !options.is_empty() {
+                self.choice = options[rand::random_range(0..options.len())];
+            }
+        }
+        let mut matches: Vec<_> = pool()
+            .filter(|&i| Self::matches(db, i, self.choice))
+            .collect();
+        self.can_draw = if self.fixed {
+            matches.len() > 1
+        } else {
+            self.unseen.len() + self.seen.len() > 1
+        };
+        if !redraw && current.is_some_and(|i| matches.contains(&i)) {
+            return;
+        }
+        if redraw && matches.len() > 1 {
+            matches.retain(|i| Some(*i) != current);
+        }
+        self.pick = if matches.is_empty() {
+            None
+        } else {
+            let i = matches[rand::random_range(0..matches.len())];
+            Some(db.items[db.titles[i].main].id.clone())
+        };
+    }
+}
+/// The brightest point of HeroFade in WPF is 38% across the entire slab.
+fn hero_fade(t: Theme, radius: f32) -> Div {
+    row()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .h_full()
+                .w(relative(0.38))
+                .rounded_l(px(radius))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(t.surface.opacity(0.), 0.),
+                    linear_color_stop(t.surface.opacity(0.9), 1.),
+                )),
+        )
+        .child(div().h_full().w(relative(0.42)).bg(linear_gradient(
+            90.,
+            linear_color_stop(t.surface.opacity(0.9), 0.),
+            linear_color_stop(t.surface.opacity(0.), 1.),
+        )))
+}
+
+fn duration(minutes: i32) -> String {
+    if minutes >= 60 {
+        format!("{} h {:02} m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} min")
+    }
+}
+fn left(m: &MediaItem) -> Option<String> {
+    if m.position_ms < 10_000 || runtime(m) <= 0 {
+        return None;
+    }
+    let remaining = i64::from(runtime(m)) * 60_000 - m.position_ms;
+    Some(duration(
+        ((remaining.max(0) + 59_999) / 60_000).max(1) as i32
+    ))
+}
+fn continue_detail(m: &MediaItem) -> String {
+    let mut detail = String::new();
+    if let Some(ep) = m.episode {
+        if let Some(s) = m.season {
+            detail.push_str(&format!("S{s} E{ep} · "));
+        } else {
+            detail.push_str(&format!("Episode {ep} · "));
+        }
+    }
+    if let Some(d) = left(m) {
+        detail.push_str(&format!("{d} left"));
+    } else if m.position_ms >= 10_000 {
+        detail.push_str("In progress");
+    } else if m.episode.is_some() {
+        detail.push_str("Up next");
+    } else {
+        detail.push_str("Not started");
+    }
+    detail
+}
+
+impl Browse {
+    fn facts(&self, c: &Card) -> String {
+        let m = &self.db.items[c.main];
+        let mut facts = Vec::new();
+        if m.series.is_some() {
+            facts.push(count(self.db.playable(c).len(), "episode"));
+        } else if runtime(m) > 0 {
+            facts.push(duration(runtime(m)));
+        }
+        if let Some(y) = m.year {
+            facts.push(y.to_string());
+        }
+        facts.join(" · ")
+    }
+    fn play_pick(&self, c: &Card) -> BrowseEvent {
+        let files = self.db.playable(c);
+        if self.db.items[c.main].series.is_some() {
+            let start = c
+                .next
+                .and_then(|next| files.iter().position(|&i| i == next))
+                .unwrap_or(0);
+            BrowseEvent::PlayAll(
+                files[start..]
+                    .iter()
+                    .map(|&i| self.db.items[i].id.clone())
+                    .collect(),
+            )
+        } else {
+            BrowseEvent::Play(self.db.items[c.main].id.clone())
+        }
+    }
+    pub(super) fn home_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let mut page = col().w_full().pr(px(8.)).pb(px(16.));
+        if self.db.items.is_empty() {
+            page = page
+                .child(text("Add a folder to find something to watch.", 14., t.muted).mb(px(14.)));
+        }
+        if let Some(&i) = self.home.continuing.first() {
+            page = page.child(self.hero(i, window, cx));
+        } else {
+            let intro = if self.home.removed {
+                "You removed everything from Continue watching. A title comes back here once you play it."
+            } else {
+                "Your unfinished movies and shows will appear here once you start watching."
+            };
+            page = page.child(text(intro, 14., t.muted).mb(px(22.)));
+        }
+        if self.home.continuing.len() > 1 {
+            page = page.child(self.strip(cx));
+        }
+        if !self.home.unwatched.is_empty() {
+            page = page
+                .child(
+                    row()
+                        .mb(px(14.))
+                        .child(semibold("Unwatched", 22., t.ink))
+                        .child(space())
+                        .child(
+                            quiet("see-unwatched", t)
+                                .child("See all")
+                                .child(icon(0xe76c, 10., t.muted))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut loc = Location::new(BrowsePage::Search);
+                                    loc.search.filters[6] = "Unwatched".into();
+                                    this.push(loc, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    self.shelf(
+                        0,
+                        self.home.unwatched.len() as f32 * 154. - 14.,
+                        row()
+                            .id("unwatched-row")
+                            .items_start()
+                            .gap(px(14.))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .pb(px(22.))
+                            .mb(px(8.))
+                            .children(
+                                self.home
+                                    .unwatched
+                                    .iter()
+                                    .map(|&i| self.home_tile(i, 0, cx)),
+                            ),
+                        cx,
+                    ),
+                );
+        }
+        page = page.child(self.mystery(cx)).child(
+            row()
+                .mb(px(16.))
+                .flex_wrap()
+                .child(semibold("Recommended for you", 22., t.ink))
+                .child(space())
+                .child(text("From your library, not started yet", 12., t.muted)),
+        );
+        if self.home.rows.iter().all(Vec::is_empty) {
+            page = page.child(text(
+                "Everything here has been started. Try a mystery pick or browse your library.",
+                14.,
+                t.muted,
+            ));
+        }
+        for (n, indices) in self.home.rows.iter().enumerate() {
+            let Some(&spot) = indices.first() else {
+                continue;
+            };
+            let category = Category::for_kind(KINDS[n]);
+            let mut section = col().relative().flex_none();
+            if let Some(path) = self.db.titles[spot].art.as_ref()
+                && let Some(backdrop) = artwork::home_backdrop(path, true, window, cx)
+            {
+                section = section.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(-40.))
+                        .w(px(720.))
+                        .h(px(380.))
+                        .child(backdrop),
+                );
+            }
+            section = section
+                .child(
+                    row()
+                        .mb(px(12.))
+                        .flex_wrap()
+                        .child(semibold(category.label(), 19., t.ink))
+                        .child(space())
+                        .child(
+                            quiet(("suggest", n), t)
+                                .child(icon(0xe72c, 12., t.muted))
+                                .child("New suggestions")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.home.seeds[n] = rand::random();
+                                    this.home.suggest(&this.db, n);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            quiet(("open-kind", n), t)
+                                .child("Open in library")
+                                .child(icon(0xe76c, 10., t.muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut loc = Location::new(BrowsePage::Library);
+                                    loc.category = category;
+                                    this.push(loc, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    self.shelf(
+                        n + 1,
+                        400. + (indices.len() - 1) as f32 * 154.,
+                        row()
+                            .id(("suggestions", n))
+                            .items_start()
+                            .gap(px(14.))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .pb(px(30.))
+                            .child(self.spotlight(spot, window, cx))
+                            .children(
+                                indices
+                                    .iter()
+                                    .skip(1)
+                                    .map(|&i| self.home_tile(i, n + 1, cx)),
+                            ),
+                        cx,
+                    ),
+                );
+            page = page.child(section);
+        }
+        div()
+            .id("home-scroll")
+            .size_full()
+            .track_scroll(&self.route.page)
+            .overflow_y_scroll()
+            .child(page)
+            .into_any_element()
+    }
+    fn shelf(
+        &self,
+        n: usize,
+        content_width: f32,
+        content: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let handle = &self.home.shelves[n];
+        let viewport = (self.width - 8.).max(1.);
+        let position = -f32::from(handle.offset().x);
+        let mut frame = div()
+            .relative()
+            .w_full()
+            .group("shelf")
+            .child(content.track_scroll(handle));
+        if content_width > viewport {
+            for right in [false, true] {
+                if !right && position <= 0. || right && position + viewport + 1. >= content_width {
+                    continue;
+                }
+                let target = if right {
+                    position + viewport * 0.8
+                } else {
+                    position - viewport * 0.8
+                };
+                let offset = target.clamp(0., content_width - viewport);
+                frame = frame.child(
+                    center()
+                        .id(("shelf-scroll", n * 2 + usize::from(right)))
+                        .absolute()
+                        .top(px(87.))
+                        .when(right, |s| s.right(px(4.)))
+                        .when(!right, |s| s.left(px(4.)))
+                        .size(px(36.))
+                        .rounded_full()
+                        .bg(t.elevated)
+                        .shadow_md()
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover("shelf", |s| s.opacity(1.))
+                        .hover(move |s| s.bg(t.hover))
+                        .child(icon(if right { 0xe76c } else { 0xe76b }, 14., t.ink))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.home.shelves[n].set_offset(point(px(-offset), px(0.)));
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        frame
+    }
+
+    fn home_tile(&self, i: usize, section: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = self.theme;
+        let c = &self.db.titles[i];
+        col()
+            .id(("home-title", self.db.titles.len() * section + i))
+            .cursor_pointer()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(140.))
+            .text_color(t.ink)
+            .hover(move |s| s.text_color(t.accent))
+            .child(self.frame(c.art.as_deref(), &c.title, 140., 210., false))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .truncate()
+                    .mt(px(9.))
+                    .child(c.title.clone()),
+            )
+            .child(text(self.facts(c), 11.5, t.muted).truncate().mt(px(2.)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate(this.db.titles[i].main, Level::Title, cx)
+            }))
+    }
+    fn hero(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let c = &self.db.titles[i];
+        let m = &self.db.items[c.next.unwrap_or(c.main)];
+        let id = m.id.clone();
+        let mut hero = row()
+            .relative()
+            .w_full()
+            .h(px(340.))
+            .shadow(t.slab())
+            .flex_none()
+            .rounded(px(20.))
+            .bg(t.surface)
+            .overflow_hidden()
+            .mb(px(22.));
+        if let Some(path) = episode_art(m).or(c.art.as_deref()) {
+            if let Some(bg) = artwork::home_backdrop(path, false, window, cx) {
+                hero = hero.child(div().absolute().inset_0().flex().child(bg.rounded(px(20.))));
+            }
+            hero = hero
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(620.))
+                        .max_w_full()
+                        .flex()
+                        .child(picture(path, ObjectFit::Cover).rounded_r(px(20.))),
+                )
+                .child(hero_fade(t, 20.));
+        }
+        let label = if m.position_ms >= 10_000 {
+            "Resume"
+        } else if m.series.is_some() {
+            "Play next episode"
+        } else {
+            "Play"
+        };
+        let play = control("hero-play", t)
+            .relative()
+            .h(px(44.))
+            .min_w(px(178.))
+            .pl(px(20.))
+            .pr(px(22.))
+            .gap(px(10.))
+            .when(m.duration_ms > 0 && m.position_ms >= 10_000, |s| {
+                let progress = (m.position_ms as f32 / m.duration_ms as f32).clamp(0., 1.);
+                // The watched tint has the silhouette of the whole button,
+                // even when only a sliver of it has been watched.
+                s.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let fade_end = progress + 28. / f32::from(bounds.size.width).max(1.);
+                            let light = linear_gradient(
+                                90.,
+                                linear_color_stop(t.accent.opacity(0.18), progress),
+                                linear_color_stop(t.accent.opacity(0.), fade_end),
+                            );
+                            window.paint_quad(gpui::fill(bounds, light).corner_radii(px(16.)));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .child(icon(0xf5b0, 12., t.accent))
+            .child(semibold(label, 14., t.ink))
+            .when_some(left(m), |s, left| {
+                s.child(text(left, 12.5, t.muted).ml(px(10.)))
+            })
+            .on_click(self.emit(self.play_pick(c), cx));
+        let actions = row()
+            .mt(px(22.))
+            .gap(px(10.))
+            .child(play)
+            .child(
+                control("hero-details", t)
+                    .h(px(44.))
+                    .px(px(18.))
+                    .child("Details")
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_details(id.clone(), cx))),
+            )
+            .child(
+                control("hero-hide", t)
+                    .size(px(44.))
+                    .px_0()
+                    .child(icon(0xe711, 13., t.ink))
+                    .on_click(self.emit(BrowseEvent::HideContinue(m.id.clone()), cx)),
+            );
+        hero.child(
+            col()
+                .relative()
+                .ml(px(34.))
+                .w(px((self.width * 0.58).clamp(380., 500.)))
+                .child(
+                    semibold(
+                        format!("Continue watching · {}", continue_detail(m)),
+                        13.,
+                        t.accent,
+                    )
+                    .truncate()
+                    .mb(px(8.)),
+                )
+                .child(
+                    serif(c.title.clone(), 46., t.ink)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(50.))
+                        .line_clamp(2),
+                )
+                .when_some(m.detail_overview(), |s, o| {
+                    s.child(
+                        text(o.to_string(), 14., t.muted)
+                            .mt(px(10.))
+                            .line_height(px(21.))
+                            .line_clamp(3),
+                    )
+                })
+                .child(actions),
+        )
+    }
+    fn strip(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let total = self.home.continuing.len() - 1;
+        let columns = ((self.width - 150.) / 210.).floor().clamp(1., 4.) as usize;
+        let visible = if self.home.expanded { total } else { columns };
+        let slot = ((self.width - 8. - 106. - if total > columns { 96. } else { 0. })
+            / columns as f32
+            - 12.)
+            .max(100.);
+        let tiles = row().flex_1().flex_wrap().gap(px(12.)).children(
+            self.home.continuing.iter().skip(1).take(visible).map(|&i| {
+                let c = &self.db.titles[i];
+                let m = &self.db.items[c.next.unwrap_or(c.main)];
+                let id = m.id.clone();
+                row()
+                    .id(("continue", i))
+                    .group("continue")
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .w(px(slot))
+                    .p(px(6.))
+                    .gap(px(10.))
+                    .rounded(px(12.))
+                    .bg(t.elevated)
+                    .hover(move |s| s.bg(t.hover))
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .h(px(52.))
+                            .bg(t.well)
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .flex_none()
+                            .when_some(episode_art(m), |s, p| {
+                                s.child(picture(p, ObjectFit::Cover).rounded(px(8.)))
+                            }),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(semibold(c.title.clone(), 13., t.ink).truncate())
+                            .child(text(continue_detail(m), 11.5, t.muted).truncate()),
+                    )
+                    .child(
+                        center()
+                            .id(("hide", i))
+                            .size(px(16.))
+                            .opacity(0.)
+                            .group_hover("continue", |s| s.opacity(1.))
+                            .child(icon(0xe711, 10., t.muted))
+                            .on_click(self.emit(BrowseEvent::HideContinue(id.clone()), cx)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_details(id.clone(), cx)))
+            }),
+        );
+        row()
+            .w_full()
+            .pt(px(4.))
+            .pb(px(8.))
+            .mb(px(18.))
+            .child(
+                col()
+                    .w(px(106.))
+                    .child(semibold("Not finished", 13., t.ink))
+                    .child(text(count(total, "title"), 12., t.muted)),
+            )
+            .child(tiles)
+            .when(total > columns, |s| {
+                s.child(
+                    quiet("more-continue", t)
+                        .text_color(t.accent)
+                        .child(if self.home.expanded {
+                            "Show less".into()
+                        } else {
+                            format!("All {total}")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.home.expanded = !this.home.expanded;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn mystery(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let pick = self.home.pick.as_deref().and_then(|id| self.db.title(id));
+        let populated = !self.home.seen.is_empty() || !self.home.unseen.is_empty();
+        let mut prompt = col()
+            .flex_1()
+            .min_w_0()
+            .child(serif("Can't decide?", 30., t.ink).font_weight(FontWeight::SEMIBOLD));
+        if populated {
+            let size = if self.width < 700. { 21. } else { 25. };
+            let blank = |i: usize| {
+                let chosen = MYSTERY[i][self.home.choice[i]];
+                row()
+                    .id(("blank", i))
+                    .cursor_pointer()
+                    .tab_stop(true)
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(t.accent)
+                    .hover(move |s| s.bg(t.accent_soft))
+                    .child(serif(chosen, size, t.accent))
+                    .child(icon(0xe70d, 10., t.accent))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        this.show_menu(
+                            Menu::Mystery(i),
+                            point(e.position().x - px(36.), e.position().y + px(20.)),
+                            window,
+                            cx,
+                        );
+                    }))
+            };
+            prompt = prompt
+                .child(
+                    row()
+                        .mt(px(14.))
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(
+                            row()
+                                .gap(px(7.))
+                                .child(serif("Pick", size, t.ink))
+                                .child(blank(0)),
+                        )
+                        .child(blank(1)),
+                )
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .mt(px(4.))
+                        .child(serif("that I", size, t.ink))
+                        .child(blank(2))
+                        .child(serif(".", size, t.ink)),
+                );
+        }
+        let buttons = row()
+            .flex_wrap()
+            .gap(px(8.))
+            .mt(px(18.))
+            .child(
+                primary("mystery-play", t)
+                    .px(px(20.))
+                    .child(icon(0xf5b0, 14., t.accent))
+                    .child("Play")
+                    .when_some(pick, |s, pick| {
+                        s.on_click(self.emit(self.play_pick(pick), cx))
+                    })
+                    .when(pick.is_none(), |s| {
+                        s.opacity(0.45).cursor(gpui::CursorStyle::Arrow)
+                    }),
+            )
+            .child(
+                control("redraw", t)
+                    .child(icon(0xe72c, 14., t.ink))
+                    .child("Draw another")
+                    .when(self.home.can_draw, |s| {
+                        s.on_click(cx.listener(|this, _, _, cx| {
+                            this.home.draw(&this.db, true);
+                            cx.notify();
+                        }))
+                    })
+                    .when(!self.home.can_draw, |s| {
+                        s.opacity(0.45).cursor(gpui::CursorStyle::Arrow)
+                    }),
+            )
+            .when(self.home.fixed, |s| {
+                s.child(
+                    quiet("random-again", t)
+                        .text_color(t.accent)
+                        .child(icon(0xe72c, 13., t.accent))
+                        .child("Random again")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.home.fixed = false;
+                            this.home.draw(&this.db, true);
+                            cx.notify();
+                        })),
+                )
+            });
+        prompt = prompt.child(buttons);
+        let mut cards = center()
+            .relative()
+            .w(px(300.))
+            .h(px(214.))
+            .flex_none()
+            .mt(px(6.))
+            .items_start();
+        // Draw the two backs in the same 300 × 214 deck as the poster. The
+        // pivot is the middle of each card's bottom edge, not its centre.
+        for sign in [-1., 1.] {
+            let angle = sign * 11.;
+            let shift = sign * 78.;
+            let transform = format!("translate({shift} 8) rotate({angle} 150 190)");
+            let layer = |body: &str, color: Hsla| {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="376" height="222" viewBox="-38 -4 376 222"><g transform="{transform}">{body}</g></svg>"#
+                );
+                gpui::svg()
+                    .data(svg.as_bytes())
+                    .absolute()
+                    .left(px(-38.))
+                    .top(px(-4.))
+                    .w(px(376.))
+                    .h(px(222.))
+                    .text_color(color)
+            };
+            let fill = r#"<rect x="86" y="0" width="128" height="190" rx="11"/>"#;
+            let edges = r#"<rect x="86.5" y="0.5" width="127" height="189" rx="11" fill="none" stroke="black"/><rect x="93" y="7" width="114" height="176" rx="7" fill="none" stroke="black"/>"#;
+            let mark = r#"<path d="M131 80 C131 56 170 55 170 79 C170 96 150 95 150 111" fill="none" stroke="black" stroke-width="6" stroke-linecap="round"/><circle cx="150" cy="127" r="4.5"/>"#;
+            cards = cards
+                .child(layer(fill, t.accent_soft))
+                .child(layer(edges, t.accent.opacity(0.38)))
+                .child(layer(mark, t.accent.opacity(0.74)));
+        }
+        let mut title = String::new();
+        let mut caption = String::new();
+        if let Some(c) = pick {
+            let main = c.main;
+            let m = &self.db.items[main];
+            cards = cards.child(
+                div()
+                    .id("picked")
+                    .cursor_pointer()
+                    .tab_stop(true)
+                    .child(self.frame(c.art.as_deref(), &c.title, 128., 190., false))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.activate(main, Level::Title, cx)),
+                    ),
+            );
+            title = c.title.clone();
+            let state = if !c.started {
+                "Not started yet"
+            } else if c.watched {
+                "Watched"
+            } else {
+                "In progress"
+            };
+            caption = [m.kind.clone(), self.facts(c), state.to_string()]
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+        } else if populated {
+            title = "Nothing matches".into();
+            caption = if self.home.choice[2] == 1 && self.home.seen.is_empty() {
+                "You haven't watched anything yet."
+            } else if self.home.choice[2] == 0 && self.home.unseen.is_empty() {
+                "You've started everything. Try Watched."
+            } else {
+                "Try another type or length."
+            }
+            .into();
+        }
+        let deck = col()
+            .w(px(300.))
+            .h(px(262.))
+            .flex_none()
+            .items_center()
+            .child(cards)
+            .child(semibold(title, 14., t.ink).max_w(px(300.)).truncate())
+            .child(
+                text(caption, 12., t.muted)
+                    .mt(px(2.))
+                    .max_w(px(300.))
+                    .truncate(),
+            );
+        row()
+            .relative()
+            .w_full()
+            .min_h(px(312.))
+            .flex_none()
+            .rounded(px(20.))
+            .bg(t.surface)
+            .pl(px(30.))
+            .pt(px(26.))
+            .pr(px(40.))
+            .pb(px(24.))
+            .mb(px(34.))
+            .when(self.width < 640., |s| {
+                s.flex_col().items_center().gap(px(20.))
+            })
+            .child(prompt)
+            .child(deck)
+    }
+    fn spotlight(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let c = &self.db.titles[i];
+        let m = &self.db.items[c.main];
+        let t = self.theme;
+        let mut view = row()
+            .id(("spotlight", i))
+            .relative()
+            .cursor_pointer()
+            .w(px(400.))
+            .h(px(210.))
+            .flex_none()
+            .bg(t.surface)
+            .rounded(px(16.))
+            .overflow_hidden();
+        if let Some(path) = c.art.as_deref() {
+            if let Some(bg) = artwork::home_backdrop(path, false, window, cx) {
+                view = view.child(div().absolute().inset_0().flex().child(bg.rounded(px(12.))));
+            }
+            view = view
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(250.))
+                        .flex()
+                        .child(picture(path, ObjectFit::Cover).rounded_r(px(12.))),
+                )
+                .child(hero_fade(t, 12.));
+        }
+        let open =
+            move |this: &mut Browse, _: &ClickEvent, _: &mut Window, cx: &mut Context<Browse>| {
+                cx.stop_propagation();
+                this.activate(this.db.titles[i].main, Level::Title, cx);
+            };
+        view.child(
+            col()
+                .relative()
+                .w(px(250.))
+                .h(px(178.))
+                .items_start()
+                .ml(px(18.))
+                .when_some(m.genres.first(), |s, genre| {
+                    s.child(
+                        semibold(genre.clone(), 11., t.accent)
+                            .px(px(8.))
+                            .py(px(2.))
+                            .bg(t.accent_soft)
+                            .rounded(px(9.))
+                            .truncate()
+                            .mb(px(8.)),
+                    )
+                })
+                .child(
+                    semibold(c.title.clone(), 22., t.ink)
+                        .font_weight(FontWeight::BOLD)
+                        .truncate()
+                        .max_w_full(),
+                )
+                .child(text(self.facts(c), 12., t.muted).mt(px(3.)).truncate())
+                .when_some(m.detail_overview(), |s, d| {
+                    s.child(
+                        text(d.to_string(), 12., t.muted)
+                            .line_height(px(17.))
+                            .line_clamp(2)
+                            .mt(px(7.)),
+                    )
+                })
+                .child(space())
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            primary(("spot-play", i), t)
+                                .h(px(36.))
+                                .child(icon(0xf5b0, 12., t.accent))
+                                .child("Play")
+                                .on_click(self.emit(self.play_pick(c), cx)),
+                        )
+                        .child(
+                            quiet(("spot-info", i), t)
+                                .child(icon(0xe946, 16., t.ink))
+                                .on_click(cx.listener(open)),
+                        ),
+                ),
+        )
+        .on_click(cx.listener(open))
+    }
+}

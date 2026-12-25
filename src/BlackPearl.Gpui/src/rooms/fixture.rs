@@ -1,0 +1,667 @@
+//! Local protocol fixture. The test-only ICE configuration limits candidates
+//! to loopback, and no STUN, relay or persistent application data is used.
+use super::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_tungstenite::accept_async;
+const CODE: &str = "123456789ABCDEF012345678";
+const ALICE: &str = "00000000000000000000000000000001";
+const BOB: &str = "00000000000000000000000000000002";
+type ServerSocket = WebSocketStream<TcpStream>;
+
+async fn write(socket: &mut ServerSocket, wire: Wire) {
+    socket
+        .send(Message::Text(wire.encode().unwrap().into()))
+        .await
+        .unwrap();
+}
+const KEY: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+async fn welcome(listener: &TcpListener, id: &str) -> ServerSocket {
+    let (mut socket, request) = enter(listener).await;
+    if id == ALICE {
+        assert!(request["room"].is_null());
+    } else {
+        assert_eq!(request["room"], CODE);
+    }
+    write(
+        &mut socket,
+        Wire::new("welcome").with(
+            &json!({"room":CODE,"peer":id,"host":id==ALICE,"owner":id==ALICE,
+        "iceServers":[],"forceRelay":false,"hostKey":if id==ALICE{Some(KEY)}else{None},"guestKey":KEY}),
+        ),
+    )
+    .await;
+    socket
+}
+async fn enter(listener: &TcpListener) -> (ServerSocket, Value) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buf = [0; 8192];
+    let len = stream.read(&mut buf).await.unwrap();
+    assert!(buf[..len].starts_with(b"GET /health "));
+    let health = r#"{"protocol":2}"#;
+    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health}",health.len()).as_bytes()).await.unwrap();
+    drop(stream);
+    let mut socket = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let wire: Wire =
+        serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(wire.kind, "enter");
+    let request: Value = wire.read().unwrap();
+    assert_eq!(request["protocol"], 2);
+    assert_eq!(request["temporary"], false);
+    (socket, request)
+}
+fn people(host: &str, epoch: i64) -> Wire {
+    Wire::new("snapshot").with(&json!({"people":[{"id":ALICE,"name":"Alice","isHost":host==ALICE,"approved":true,"guestId":"alice-id"},
+        {"id":BOB,"name":"Bob","isHost":host==BOB,"approved":true,"guestId":"bob-id"}],
+        "epoch":epoch,"name":"Test room","media":null,"playback":null,"queue":null,"admittedGuests":null,"voice":null}))
+}
+async fn service(listener: TcpListener) {
+    let mut alice = welcome(&listener, ALICE).await;
+    let mut bob = welcome(&listener, BOB).await;
+    write(&mut alice, people(ALICE, 1)).await;
+    write(&mut bob, people(ALICE, 1)).await;
+    let mut epoch = 1;
+    loop {
+        let (sender, data) = tokio::select! {
+            data=alice.next()=>(ALICE,data),
+            data=bob.next()=>(BOB,data),
+        };
+        let Some(Ok(Message::Text(text))) = data else {
+            return;
+        };
+        let mut wire: Wire = serde_json::from_str(&text).unwrap();
+        match wire.kind.as_str() {
+            "signal" => {
+                let (target, to) = if sender == ALICE {
+                    (BOB, &mut bob)
+                } else {
+                    (ALICE, &mut alice)
+                };
+                assert_eq!(wire.target.as_deref(), Some(target));
+                assert!(wire.number > 0);
+                let s: Value = wire.read().unwrap();
+                if wire.text.as_deref() == Some("sdp") {
+                    assert_eq!(s["type"], if sender == ALICE { 0 } else { 1 });
+                } else {
+                    assert!(s["content"].as_str().unwrap().starts_with("a=candidate:"));
+                }
+                wire.sender = Some(sender.into());
+                write(to, wire).await;
+            }
+            "claim" => {
+                epoch += 1;
+                write(&mut alice, people(sender, epoch)).await;
+                write(&mut bob, people(sender, epoch)).await;
+            }
+            "ping" => {}
+            "reconnect" => {
+                write(
+                    if sender == ALICE {
+                        &mut bob
+                    } else {
+                        &mut alice
+                    },
+                    Wire::new("connect").to(sender),
+                )
+                .await
+            }
+            other => panic!("Unexpected traffic on discovery: {other}"),
+        }
+    }
+}
+struct Client {
+    request: mpsc::Sender<Command>,
+    updates: async_channel::Receiver<Update>,
+}
+impl Client {
+    async fn new(address: &str, host: bool) -> Self {
+        let (tx, updates) = async_channel::bounded(128);
+        let request = start(
+            Entry {
+                address: address.into(),
+                room: (!host).then(|| CODE.to_owned()),
+                key: None,
+                room_name: None,
+                name: if host { "Alice" } else { "Bob" }.to_owned(),
+                quality: "original",
+                controls: true,
+                last: None,
+            },
+            tx,
+        );
+        let client = Self { request, updates };
+        assert!(matches!(client.next().await, Update::Joined(_)));
+        client
+    }
+    async fn next(&self) -> Update {
+        match timeout(Duration::from_secs(14), self.updates.recv())
+            .await
+            .expect("room update timed out")
+            .unwrap()
+        {
+            Update::Ended(reason) => panic!("room closed: {reason}"),
+            Update::Status(reason) => panic!("room error: {reason}"),
+            update => update,
+        }
+    }
+    async fn until(&self, f: impl Fn(&Snapshot) -> bool) -> Box<Snapshot> {
+        loop {
+            if let Update::State(_, state, _) = self.next().await
+                && f(&state)
+            {
+                return state;
+            }
+        }
+    }
+    async fn opened(&self) -> String {
+        loop {
+            if let Update::Open(source, _, _, _) = self.next().await {
+                return source;
+            }
+        }
+    }
+    async fn send(&self, cmd: Command) {
+        self.request.send(cmd).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_clients_stream_seek_and_change_roles() {
+    timeout(Duration::from_secs(35), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(service(listener));
+        let alice = Client::new(&address, true).await;
+        let bob = Client::new(&address, false).await;
+        let state = bob.until(|s| s.host() == Some(ALICE)).await;
+        assert!(state.people.iter().all(|p| p.guest_id.is_none()));
+        alice
+            .send(Command::Queues(queues::Request::Share(
+                json!({"queues":[{"id":"q","name":"Films","mediaIds":["v"]}],"media":[]}),
+            )))
+            .await;
+        loop {
+            if let Update::Queues(q) = bob.next().await {
+                assert_eq!(q["queues"][0]["name"], "Films");
+                break;
+            }
+        }
+        bob.send(Command::Queues(queues::Request::Edit(
+            ALICE.into(),
+            json!({"action":"add","queueId":"q","mediaIds":["v"]}),
+        )))
+        .await;
+        loop {
+            if let Update::QueueEdit(id, name, edit) = alice.next().await {
+                assert_eq!(id, BOB);
+                assert_eq!(name, "Bob");
+                assert_eq!(edit["action"], "add");
+                break;
+            }
+        }
+        let reason = "The queue changed before your change arrived. Try again.";
+        alice
+            .send(Command::Queues(queues::Request::Reject(
+                BOB.into(),
+                reason.into(),
+            )))
+            .await;
+        loop {
+            match bob.next().await {
+                Update::QueueRefused(s) => {
+                    assert_eq!(s, reason);
+                    break;
+                }
+                Update::Queues(_) => panic!("a refusal must precede the refreshed queues"),
+                _ => {}
+            }
+        }
+        loop {
+            if let Update::Queues(q) = bob.next().await {
+                assert_eq!(q["queues"][0]["mediaIds"], json!(["v"]));
+                break;
+            }
+        }
+        bob.send(Command::Queues(queues::Request::Edit(
+            ALICE.into(),
+            json!({"action":"delete","queueId":"q"}),
+        )))
+        .await;
+        loop {
+            if let Update::QueueRefused(s) = bob.next().await {
+                assert!(s.contains("no longer valid"));
+                break;
+            }
+        }
+        let file = tempfile::NamedTempFile::with_suffix(".mkv").unwrap();
+        let bytes: Vec<_> = (0..230_157).map(|i| (i % 251) as u8).collect();
+        std::fs::write(file.path(), &bytes).unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        use super::super::catalog::{Browse, Card, Offer, Page};
+        let offered = Offer {
+            path: path.clone(),
+            card: Card {
+                id: "video-id".into(),
+                title: "Test video".into(),
+                level: "movie".into(),
+                kind: "Movie".into(),
+                caption: String::new(),
+                overview: String::new(),
+                season: None,
+                episode: None,
+                year: None,
+            },
+        };
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-browse")
+                .number(1)
+                .with(&Browse::default()),
+        ))
+        .await;
+        loop {
+            if let Update::Catalog(_, response) = bob.next().await {
+                assert_eq!(response.kind, "catalog-error");
+                break;
+            }
+        }
+        alice.send(Command::Share(Some(vec![offered]))).await;
+        loop {
+            if let Update::Sharing(id, true) = bob.next().await {
+                assert_eq!(id, ALICE);
+                break;
+            }
+        }
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-browse")
+                .number(2)
+                .with(&Browse::default()),
+        ))
+        .await;
+        loop {
+            if let Update::Catalog(_, response) = bob.next().await {
+                assert_eq!(response.kind, "catalog-page");
+                assert!(!response.data.as_ref().unwrap().contains(&path));
+                let page: Page = response.read().unwrap();
+                assert_eq!(page.total, 1);
+                assert_eq!(page.entries[0].title, "Test video");
+                assert_eq!(page.entries[0].id, "video-id");
+                break;
+            }
+        }
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-watch").number(3).to("video-id"),
+        ))
+        .await;
+        assert_eq!(alice.opened().await, path);
+        let source = bob.opened().await;
+        alice.send(Command::Share(None)).await;
+        loop {
+            if let Update::Sharing(id, false) = bob.next().await {
+                assert_eq!(id, ALICE);
+                break;
+            }
+        }
+        assert!(source.starts_with("http://127.0.0.1:"));
+        let client = http().unwrap();
+        let resp = client
+            .get(&source)
+            .header("Range", "bytes=333-215555")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 206);
+        assert_eq!(&resp.bytes().await.unwrap()[..], &bytes[333..=215555]);
+        let snapshot = bob.until(|s| s.media.is_some()).await;
+        let playback = snapshot.playback.unwrap();
+        assert!(!playback.playing && playback.wants_playback());
+        alice
+            .send(Command::Send(Wire::new("tracks").with(
+                &json!({"mediaId":playback.media_id, "audio":{"index":2}}),
+            )))
+            .await;
+        bob.until(|s| s.tracks.is_some()).await;
+        bob.send(Command::Send(Wire::new("tracks").with(
+            &json!({"mediaId":playback.media_id, "subtitles":{"index":-1}}),
+        )))
+        .await;
+        let tracks = alice
+            .until(|s| s.tracks.as_ref().is_some_and(|t| t.revision == 2))
+            .await
+            .tracks
+            .unwrap();
+        assert_eq!(tracks.audio.unwrap().index, 2);
+        assert_eq!(tracks.subtitles.unwrap().index, -1);
+        alice
+            .send(Command::Send(Wire::new("queue").with(&["First", "Second"])))
+            .await;
+        assert_eq!(
+            bob.until(|s| s.queue.as_ref().is_some_and(|q| q.len() == 2))
+                .await
+                .queue
+                .unwrap(),
+            ["First", "Second"]
+        );
+        let subtitle = tempfile::NamedTempFile::with_suffix(".srt").unwrap();
+        let data = b"1\n00:00:00,000 --> 00:00:01,000\nA subtitle.\n";
+        std::fs::write(subtitle.path(), data).unwrap();
+        alice
+            .send(Command::Subtitle(
+                playback.media_id.clone(),
+                subtitle.path().to_owned(),
+            ))
+            .await;
+        let (url, asset_id) = loop {
+            if let Update::Assets(assets) = bob.next().await
+                && let Some((asset_id, _, url)) = assets.first()
+            {
+                break (url.clone(), asset_id.clone());
+            }
+        };
+        assert!(url.starts_with("http://127.0.0.1:"));
+        assert_eq!(
+            &client.get(url).send().await.unwrap().bytes().await.unwrap()[..],
+            data
+        );
+        assert_eq!(
+            bob.until(|s| s.tracks.as_ref().is_some_and(|t| t.revision == 3))
+                .await
+                .tracks
+                .unwrap()
+                .subtitles
+                .unwrap()
+                .asset_id,
+            Some(asset_id)
+        );
+        alice.send(Command::Send(playback.ready(true))).await;
+        bob.send(Command::Send(playback.ready(true))).await;
+        bob.until(|s| s.playback.as_ref().is_some_and(|p| p.playing))
+            .await;
+        bob.send(Command::Send(Wire::new("playback").with(&Playback {
+            media_id: playback.media_id,
+            position_ms: 3500,
+            playing: false,
+            seek: true,
+            ..Default::default()
+        })))
+        .await;
+        alice
+            .until(|s| {
+                s.playback
+                    .as_ref()
+                    .is_some_and(|p| !p.wants_playback() && p.position_ms == 3500 && p.seek)
+            })
+            .await;
+        bob.send(Command::Start(path.clone(), "From Bob".into(), 0))
+            .await;
+        assert_eq!(bob.opened().await, path);
+        let second = alice.opened().await;
+        let response = client
+            .get(&second)
+            .header("Range", "bytes=-117")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            &response.bytes().await.unwrap()[..],
+            &bytes[bytes.len() - 117..]
+        );
+        assert!(client.get(&source).send().await.is_err());
+        fixture.abort();
+        for client in [&alice, &bob] {
+            loop {
+                match client.updates.recv().await.unwrap() {
+                    Update::Status(s) if s.starts_with("Room service is offline.") => break,
+                    Update::Ended(reason) => {
+                        panic!("Lost established peer after discovery stopped: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let bytes_after = client
+            .get(&second)
+            .header("Range", "bytes=99-499")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&bytes_after[..], &bytes[99..=499]);
+    })
+    .await
+    .expect("two-client test timed out");
+}
+
+#[tokio::test]
+async fn reconnect_reuses_membership_and_paused_media_then_stops_on_rejection() {
+    timeout(Duration::from_secs(14), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (client, mut old) = tokio::join!(Client::new(&address,true),welcome(&listener,ALICE));
+        let roster = |id:&str| Wire::new("snapshot").with(&json!({"people":[{"id":id,"name":"Alice","isHost":true,"approved":true}],"epoch":1,"name":"Test room"}));
+        write(&mut old,roster(ALICE)).await;
+        let file = tempfile::NamedTempFile::with_suffix(".mkv").unwrap();
+        std::fs::write(file.path(), b"offline").unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        client.send(Command::Start(path.clone(), "Offline".into(), 500)).await;
+        assert_eq!(client.opened().await,path);
+        let mut state = client.until(|s|s.media.is_some()).await.playback.unwrap();
+        state.playing=false;
+        state.position_ms=4700;
+        client.send(Command::Send(Wire::new("playback").with(&state))).await;
+        client.until(|s|s.playback.as_ref().is_some_and(|p| !p.wants_playback())).await;
+        drop(old);
+        let (mut new, request) = enter(&listener).await;
+        assert_eq!(request["room"],CODE);
+        assert_eq!(request["key"],KEY);
+        assert_eq!(request["roomName"],"Test room");
+        write(&mut new,Wire::new("welcome").with(&json!({"room":CODE,"peer":BOB,"host":true,"owner":true,"iceServers":[],"forceRelay":false,"hostKey":KEY}))).await;
+        write(&mut new,roster(BOB)).await;
+        loop {
+            match client.updates.recv().await.unwrap() {
+                Update::State(_,s,_) if s.host()==Some(BOB) => {
+                    let p=s.playback.unwrap();
+                    assert_eq!(p.media_id,state.media_id);
+                    assert_eq!(p.position_ms,4700);
+                    assert!(!p.playing && !p.wants_playback());
+                    break;
+                }
+                Update::Ended(reason) =>panic!("{reason}"),
+                Update::Stop|Update::Open(..)=>panic!("reopened the same video"),
+                _=>{}
+            }
+        }
+        drop(new);
+        let (mut gone, _) = enter(&listener).await;
+        write(&mut gone, Wire::new("closed").with_text("Room removed")).await;
+        while let Ok(update)=client.updates.recv().await{
+            if let Update::Ended(reason)=update {assert_eq!(reason,"Room removed"); return;}
+        }
+        panic!("no final refusal")
+    }).await.expect("failed to rejoin");
+}
+
+#[tokio::test]
+async fn converted_video_and_sidecar_over_loopback() {
+    // Smaller FFmpeg distributions may lack libass or a software encoder.
+    let Ok(tool) = conversion::ffmpeg() else {
+        return;
+    };
+    for (flag, feature) in [("-filters", " subtitles "), ("-encoders", " libx264 ")] {
+        let listing = std::process::Command::new(&tool)
+            .args(["-hide_banner", flag])
+            .output()
+            .unwrap();
+        if !String::from_utf8_lossy(&listing.stdout).contains(feature) {
+            return;
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("A [sample], 映画.avi");
+    let subtitle = video.with_extension("en.srt");
+    let text = b"1\n00:00:04,000 --> 00:00:05,000\nTest subtitle\n";
+    std::fs::write(&subtitle, text).unwrap();
+    let status = std::process::Command::new(&tool)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=320x180:rate=24",
+            "-t",
+            "5.25",
+            "-c:v",
+            "rawvideo",
+            "-threads",
+            "1",
+        ])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    timeout(Duration::from_secs(40), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(service(listener));
+        let alice = Client::new(&address, true).await;
+        let bob = Client::new(&address, false).await;
+        bob.until(|s| s.host() == Some(ALICE)).await;
+        alice
+            .send(Command::Start(
+                video.to_str().unwrap().into(),
+                "Sample".into(),
+                0,
+            ))
+            .await;
+        let assets = loop {
+            if let Update::Assets(assets) = alice.next().await {
+                break assets;
+            }
+        };
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].2, subtitle.to_str().unwrap());
+        let original = bob.opened().await;
+        let media = bob.until(|s| s.media.is_some()).await.media.unwrap();
+        assert!(
+            !serde_json::to_string(&media)
+                .unwrap()
+                .contains(dir.path().file_name().unwrap().to_str().unwrap())
+        );
+        alice.send(Command::Subtitle(media.id, subtitle)).await;
+        let selected = bob.until(|s| s.tracks.is_some()).await;
+        assert_eq!(selected.media.unwrap().subtitles.unwrap().len(), 1);
+        assert_eq!(
+            selected
+                .tracks
+                .unwrap()
+                .subtitles
+                .unwrap()
+                .asset_id
+                .as_deref(),
+            Some(assets[0].0.as_str())
+        );
+        alice.send(Command::Quality("480p")).await;
+        let playlist = bob.opened().await;
+        assert!(
+            playlist.ends_with("video.m3u8"),
+            "conversion fell back to the original"
+        );
+        let client = http().unwrap();
+        let list = client
+            .get(&playlist)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            list.ends_with("#EXTINF:4.000,\n0.ts\n#EXTINF:1.250,\n1.ts\n#EXT-X-ENDLIST\n"),
+            "{list}"
+        );
+        let base = playlist.strip_suffix("video.m3u8").unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}2.ts"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        for n in [1, 0] {
+            let url = format!("{base}{n}.ts");
+            let bytes = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert!(!bytes.is_empty() && bytes.len().is_multiple_of(188));
+            assert!(bytes.chunks(188).all(|p| p[0] == 0x47));
+            // A black video has no bright pixels until the sidecar starts
+            // at t=4. Decode each piece independently, in seek order.
+            let piece = dir.path().join(format!("{n}.ts"));
+            std::fs::write(&piece, &bytes).unwrap();
+            let frame = std::process::Command::new(&tool)
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(piece)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-pix_fmt",
+                    "gray",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(frame.status.success());
+            assert_eq!(frame.stdout.len(), 320 * 180);
+            assert_eq!(frame.stdout.iter().any(|pixel| *pixel > 100), n == 1);
+            let partial = client
+                .get(&url)
+                .header("Range", "bytes=180-198")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(partial.status(), 206);
+            assert_eq!(&partial.bytes().await.unwrap()[..], &bytes[180..199]);
+        }
+        assert!(client.get(original).send().await.is_err());
+        alice.send(Command::Quality("original")).await;
+        let sidecars = loop {
+            if let Update::Assets(assets) = bob.next().await {
+                break assets;
+            }
+        };
+        assert_eq!(
+            &client
+                .get(&sidecars[0].2)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()[..],
+            text
+        );
+        assert!(bob.opened().await.ends_with("video.avi"));
+        fixture.abort();
+    })
+    .await
+    .expect("converted video timed out");
+}
