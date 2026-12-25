@@ -69,7 +69,7 @@ impl Engine {
             providers.extend(["tmdb", "tvmaze"])
         }
         let key = if key.trim().is_empty() {
-            option_env!("BLACKPEARL_TMDB_API_KEY").unwrap_or("")
+            crate::bundled_tmdb().unwrap_or("")
         } else {
             key
         }

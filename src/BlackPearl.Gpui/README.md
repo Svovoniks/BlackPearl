@@ -8,6 +8,17 @@ Extract the entire archive to a writable folder and open `blackpearl.exe`. Leave
 
 A regular Linux launch uses `$XDG_DATA_HOME/BlackPearl-GPUI-preview`, defaulting to `~/.local/share/BlackPearl-GPUI-preview`. A media path can be supplied as the sole positional argument. The executable accepts `--data-dir DIRECTORY` or `BLACKPEARL_GPUI_DATA` to select a separate profile. Never use an installed app's live directory for migration tests. Development launches use their own location as described below.
 
+## Copy a Windows library
+
+Close the original app and work from a backup of its data directory. The import command creates a new profile, copies the media database and artwork, then exits without opening a window. The destination must be new and its parent directory must already exist. This example maps a Windows drive folder to its Linux mount.
+
+```sh
+./blackpearl --import-library "/mnt/backup/BlackPearl" --data-dir "$HOME/BlackPearl-test" --map-folder 'D:\Movies' '/mnt/videos'
+./blackpearl --data-dir "$HOME/BlackPearl-test"
+```
+
+Repeat `--map-folder OLD NEW` for each moved media folder or custom Windows profile path. The longest matching folder wins. Unmapped Windows drives remain offline on Linux. Watch positions, queues and item IDs travel with the database. Plug-in programs, credentials, device identities, background registrations and diagnostics remain on the original machine. The import copies neither videos nor subtitle files. After opening the new profile, commands such as Export NFO write beside the mapped video. For tests use a separate media directory with generated videos.
+
 ## Background features
 
 The normal preview profile can check followed shows while the window is closed. Enabling auto-download or following a show sets up an hourly task for the current user. Windows uses Task Scheduler and a preview-specific notification identity and link scheme. Linux uses a systemd user timer, `notify-send` with action support and the configured XDG desktop folder. Review pauses the countdown for those episodes and opens Downloads. Turn off the feature in Downloads before moving or removing the portable build.
@@ -46,6 +57,18 @@ The portable packaging helpers accept x64 media binaries and license notices for
 bash scripts/package-gpui-linux.sh src/BlackPearl.Gpui/target/debug/blackpearl <media-folder>
 ```
 
+## Language and voice components
+
+Run `python3 scripts/prepare-gpui-language.py linux <media-folder>` or use `windows` for Windows x64. The helper verifies the desktop project's CLD3 and Tesseract packages and the twelve script models before removing each model's LSTM word list. It caches the downloads in `.tools/language`. The Windows package includes the Tesseract command and its DLLs. Linux needs the system Tesseract command. With no pinned CLD3 library next to the executable, development builds use whatlang. Set `BLACKPEARL_TEST_CLD3` to the absolute path of the pinned library for native detector tests.
+
+The packagers also recognize `rnnoise.dll` and `deepfilter.dll` on Windows, or `librnnoise.so` and `libdeepfilter.so` on Linux. Build the desktop project's pinned RNNoise 0.2 sources with `src/native/rnnoise/build.cmd` on Windows or the upstream shared-library build on Linux. For DeepFilterNet use `cargo build --release --locked --manifest-path src/native/deepfilter/Cargo.toml`. Copy the resulting libraries into the media folder before packaging. The app uses portable processing if the native filters are unavailable.
+
+## Installers and diagnostics
+
+The installer builders use the version from `Directory.Build.props`. Use `scripts/installer-gpui-windows.ps1 -MediaDirectory <media-folder> -Compiler <path-to-ISCC.exe>` with Inno Setup 7, or `bash scripts/installer-gpui-linux.sh <executable> <media-folder>`. The install paths are `%LOCALAPPDATA%\Programs\BlackPearl-GPUI` and `~/.local/opt/BlackPearl-GPUI`. The Linux installer accepts `--no-launch`. The installed release build checks for matching GPUI installers, prompts before installation and verifies the published file size and SHA-256. Development, portable and custom-profile launches leave updates disabled. The WPF installer cannot update this app.
+
+The app rotates local event logs under `logs/diagnostics.jsonl` in the active profile. Local builds have no default reporting endpoint. A release can set `BLACKPEARL_DESKTOP_SENTRY_DSN` at build time or a test environment can set `BLACKPEARL_SENTRY_DSN` at launch. Updates & about controls reporting, recent activity and optional unmatched filenames. Filenames require explicit opt-in. When testing on a scratch profile, leave both variables unset. For builds with provider credentials, `BLACKPEARL_TMDB_KEY_FILE` and `BLACKPEARL_OPENSUBTITLES_KEY_FILE` point to key files at compile time.
+
 ## Verification
 
 Run the normal Cargo tests plus the opt-in decoder test with libmpv and FFmpeg installed.
@@ -69,5 +92,5 @@ dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --render-scree
 
 - Windows testing at 100% scaling includes empty and synthetic libraries and a silent H.264 clip. Welcome, Home, Library, Queues, Folders and Playback have WPF reference captures. Real collections, other scales and themes still need direct comparison. Both platforms use the WPF font families when available. Fallback fonts and icons, animated artwork, button shading, motion, menus and player chrome can differ from WPF.
 - The library supports the desktop database format. Historical repairs, provider matching, metadata expiry and real library round trips still need comparison. A keyless preview cannot reproduce the shipped app's TMDB and OpenSubtitles results. Avoid refreshing a copied collection without the intended credentials.
-- The port includes local playback, queues, watch rooms, voice, phone control and plugin workflows. Shared browsing, stream caching, subtitle language identification and voice processing still differ from the Windows app. Speech recognition uses the same Tiny model through whisper.cpp. Subtitle language voting uses whatlang in place of CLD3. Real WPF peers, network traversal, phone devices, audio hardware, cloud provider logins and downloads still need end-to-end testing.
-- Background phone hosting, hourly checks, desktop shortcuts and notification actions need verification on a live Windows and Linux desktop. Crash uploads, automatic installer updates and macOS support remain outside the preview.
+- The port includes local playback, queues, watch rooms, voice, phone control and plug-in workflows. Speech recognition uses the same Tiny model through whisper.cpp. Picture subtitle extraction and voice processing still have platform differences. Real WPF peers, network traversal, phone devices, audio hardware, cloud provider logins and downloads still need end-to-end testing.
+- Background phone hosting, hourly checks, notification actions, production crash reporting and updates from a published GPUI release still need live verification. The current targets are Windows and Linux x64.

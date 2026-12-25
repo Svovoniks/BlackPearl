@@ -80,7 +80,7 @@ impl Controls {
 impl Player {
     pub(super) fn intends_playback(&self) -> bool {
         if self.countdown.is_some() {
-            self.countdown_paused.is_none()
+            !self.countdown_paused
         } else {
             !self.paused()
         }
@@ -133,10 +133,13 @@ impl Player {
                         let action = match request {
                             Request::Play(playing) => {
                                 this.system_button = Some(Instant::now());
-                                if playing == this.intends_playback() {
+                                if playing && this.countdown.is_some() && !this.countdown_paused {
+                                    Action::PlayNow
+                                } else if playing == this.intends_playback() {
                                     return;
+                                } else {
+                                    Action::Play
                                 }
-                                Action::Play
                             }
                             Request::Next => Action::Next,
                             Request::Previous => Action::Previous,

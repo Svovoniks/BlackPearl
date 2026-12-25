@@ -79,6 +79,42 @@ pub fn label(track: &Track) -> String {
     format!("{title} · {name}")
 }
 
+/// The desktop controls lead with the language and display track metadata
+/// in a muted second field. Keep full labels for the detector and its logs.
+pub fn parts(track: &Track) -> (String, String) {
+    use isolang::Language;
+    let label = label(track);
+    let (name, title) =
+        if let Some((title, name)) = label.strip_suffix(']').and_then(|s| s.rsplit_once(" - [")) {
+            (name.trim(), title.trim())
+        } else if let Some(language) = code(&track.language)
+            .and_then(|s| Language::from_639_1(s).or_else(|| Language::from_639_3(s)))
+        {
+            let name = language.to_name();
+            let title = label
+                .strip_suffix(&format!(" · {name}"))
+                .or_else(|| label.strip_prefix(name).and_then(|s| s.strip_prefix(' ')))
+                .unwrap_or(&label);
+            (name, title.trim_start_matches("· "))
+        } else {
+            return (label, String::new());
+        };
+    let generic = title.eq_ignore_ascii_case(name)
+        || title.eq_ignore_ascii_case("track")
+        || title
+            .to_ascii_lowercase()
+            .strip_prefix("track ")
+            .is_some_and(|s| s.parse::<u32>().is_ok());
+    (
+        name.to_owned(),
+        if generic {
+            String::new()
+        } else {
+            title.to_owned()
+        },
+    )
+}
+
 fn matches(track: &Track, preferred: &str) -> bool {
     if let Some(language) = code(&track.language) {
         return language == preferred;
@@ -148,6 +184,20 @@ mod tests {
             language: language.into(),
             label: label.into(),
             selected: false,
+        }
+    }
+    #[test]
+    fn pills_lead_with_the_language_and_omit_repeated_titles() {
+        for (language, title, expected) in [
+            ("eng", "English · eng", ("English", "")),
+            ("en", "English 5.1", ("English", "5.1")),
+            ("eng", "Commentary · eng", ("English", "Commentary")),
+            ("und", "Track 1 - [French]", ("French", "")),
+            ("und", "Commentary - [French]", ("French", "Commentary")),
+            ("", "Track 2", ("Track 2", "")),
+        ] {
+            let (name, detail) = parts(&track(1, language, title));
+            assert_eq!((name.as_str(), detail.as_str()), expected);
         }
     }
     #[test]

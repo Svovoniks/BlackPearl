@@ -255,6 +255,7 @@ pub(super) struct Prepared {
     pub class: u32,
     pub offer: Option<Arc<Converter>>,
     pub notice: Option<String>,
+    pub failed: bool,
 }
 pub(super) struct Job {
     pub selection: Selection,
@@ -283,10 +284,12 @@ impl Job {
                     class: u32::MAX,
                     offer: None,
                     notice: None,
+                    failed: false,
                 };
                 if let Err(e) = prepared.prepare(&file, &wanted, flag)
                     && wanted.quality != "original"
                 {
+                    prepared.failed = true;
                     prepared.notice = Some(format!("{e} Streaming the original file."));
                 }
                 prepared
@@ -295,6 +298,7 @@ impl Job {
             .unwrap_or(Prepared {
                 class: u32::MAX,
                 offer: None,
+                failed: true,
                 notice: Some("Could not prepare the video. Streaming the original file.".into()),
             })
         });
@@ -544,10 +548,175 @@ impl Converter {
     }
 }
 
+// Match StreamQuality.Suggest, including its 20% margin for bursts.
+// Before conversion starts, use the conservative H.264 limits.
+pub(super) fn advice(
+    state: &super::protocol::Snapshot,
+    duration: i64,
+    class: u32,
+    rate: i64,
+) -> Option<Advice> {
+    let media = state.media.as_ref().filter(|_| duration > 0 && rate > 0)?;
+    let file = media.length.saturating_mul(8) / (duration as u64);
+    let stream = state.stream.as_ref().filter(|s| !s.preparing);
+    let hevc = stream.is_some_and(|s| {
+        PRESETS
+            .iter()
+            .any(|q| q.0 == s.quality && q.3 == s.video_kbps)
+    });
+    let needed = stream.map_or(file, |s| u64::from(s.video_kbps + 160));
+    let fits = |kbps: u64| kbps.saturating_mul(6) <= rate as u64 * 5;
+    if fits(needed) {
+        return None;
+    }
+    let candidates: Vec<_> = PRESETS
+        .iter()
+        .filter(|(_, height, _, _)| *height - 8 <= class.max(480))
+        .map(|(name, _, avc, hvc)| (*name, u64::from(if hevc { *hvc } else { *avc }) + 160))
+        .filter(|(_, kbps)| *kbps < needed && *kbps < file)
+        .collect();
+    let (name, kbps) = candidates
+        .iter()
+        .find(|(_, kbps)| fits(*kbps))
+        .or_else(|| candidates.last())?;
+    let reason = if fits(*kbps) {
+        "would keep up"
+    } else {
+        "is the smallest available"
+    };
+    Some(Advice {
+        name,
+        kbps: *kbps,
+        needed,
+        reason,
+    })
+}
+
+pub(super) struct Advice {
+    pub name: &'static str,
+    kbps: u64,
+    needed: u64,
+    reason: &'static str,
+}
+impl Advice {
+    pub fn hint(&self) -> String {
+        format!(
+            " The current stream needs about {:.1} Mbps. {} {}.",
+            self.needed as f64 / 1000.,
+            self.name,
+            self.reason
+        )
+    }
+    pub fn offer(&self, guest: &str, rate: i64) -> (&'static str, String) {
+        (
+            self.name,
+            format!(
+                "{guest} is receiving about {:.1} Mbps. The current stream needs about {:.1} Mbps. {} (up to {:.1} Mbps) {}.",
+                rate as f64 / 1000.,
+                self.needed as f64 / 1000.,
+                self.name,
+                self.kbps as f64 / 1000.,
+                self.reason
+            ),
+        )
+    }
+}
+
+// A short slowdown should not interrupt playback. Show only one offer per
+// title, with a short grace period if a rate report arrives late.
+#[derive(Default)]
+pub(super) struct Offer {
+    slow: Option<Instant>,
+    fine: Option<Instant>,
+    since: Option<Instant>,
+    answered: bool,
+    pub shown: Option<(&'static str, String)>,
+}
+impl Offer {
+    pub fn observe(&mut self, now: Instant, suggestion: Option<(&'static str, String)>) {
+        if self.answered {
+            return;
+        }
+        if let Some(suggestion) = suggestion {
+            self.fine = None;
+            let slow = *self.slow.get_or_insert(now);
+            if self.shown.is_some() || now.duration_since(slow) >= Duration::from_secs(10) {
+                let since = *self.since.get_or_insert(now);
+                if now.duration_since(since) > Duration::from_secs(45) {
+                    self.answer();
+                } else {
+                    self.shown = Some(suggestion);
+                }
+            }
+        } else {
+            self.slow = None;
+            let fine = *self.fine.get_or_insert(now);
+            if now.duration_since(fine) >= Duration::from_secs(5) {
+                self.shown = None;
+                self.since = None;
+            }
+        }
+    }
+    pub fn answer(&mut self) -> Option<&'static str> {
+        let (target, _) = self.shown.take()?;
+        self.answered = true;
+        Some(target)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn brief_slowdowns_do_not_offer_and_answering_or_expiry_suppresses_repeats() {
+        let mut state = Offer::default();
+        let tick = Instant::now();
+        let now = |n| tick + Duration::from_secs(n);
+        let suggestion = || Some(("720p", "Test".to_owned()));
+        state.observe(now(0), suggestion());
+        state.observe(now(9), None);
+        state.observe(now(10), suggestion());
+        assert!(state.shown.is_none());
+        state.observe(now(20), suggestion());
+        state.observe(now(21), None);
+        state.observe(now(25), None);
+        assert!(state.shown.is_some());
+        state.observe(now(26), None);
+        assert!(state.shown.is_none());
+        state.observe(now(27), suggestion());
+        state.observe(now(37), suggestion());
+        assert_eq!(state.answer(), Some("720p"));
+        state.observe(now(80), suggestion());
+        assert!(state.shown.is_none());
+        let mut timeout = Offer::default();
+        for n in [0, 10, 56, 78, 160] {
+            timeout.observe(now(n), suggestion());
+        }
+        assert!(timeout.shown.is_none() && timeout.answered);
+    }
+    #[test]
+    fn advice_reserves_headroom_and_only_offers_a_smaller_supported_resolution() {
+        let state = super::super::protocol::Snapshot {
+            media: Some(Media {
+                id: "sample".into(),
+                title: "Test".into(),
+                extension: ".mkv".into(),
+                length: 5_000_000_000,
+                subtitles: None,
+            }),
+            ..Default::default()
+        };
+        let quality_advice = |state, duration, class, rate| {
+            advice(state, duration, class, rate)
+                .map(|a| a.hint())
+                .unwrap_or_default()
+        };
+        assert_eq!(quality_advice(&state, 5_000_000, 1080, 9600), "");
+        assert!(quality_advice(&state, 5_000_000, 1080, 4050).contains("720p would keep up"));
+        assert!(quality_advice(&state, 5_000_000, 480, 4050).contains("480p would keep up"));
+        assert!(quality_advice(&state, 5_000_000, 1080, 500).contains("480p is the smallest"));
+    }
     #[test]
     fn cropped_hdr_movie_uses_picture_class_and_skips_larger_encodes() {
         let probe = Probe::parse(

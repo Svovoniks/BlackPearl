@@ -14,6 +14,9 @@ pub(in crate::rooms) struct Control {
     attempted: bool,
     auto_join: Option<bool>,
     ducking: bool,
+    meter: u16,
+    pub(in crate::rooms) dragging: bool,
+    saved_volume: Option<u16>,
     reduction: u8,
     talking: HashSet<u8>,
     roster: HashMap<u8, String>,
@@ -63,6 +66,9 @@ impl Control {
         } else {
             before.saturating_sub(1)
         };
+        let meter = self.shared.peak.swap(0, Ordering::Relaxed);
+        changed |= meter != self.meter;
+        self.meter = meter;
         changed || before != self.reduction
     }
 
@@ -89,6 +95,8 @@ impl Rooms {
         }
         if self.voice_control.handle_key(down, repeated) {
             self.toggle_mic(cx);
+        } else if !repeated {
+            cx.notify();
         }
         true
     }
@@ -99,12 +107,72 @@ impl Rooms {
         } else if self.muted {
             "Microphone muted."
         } else if self.voice_control.shared.transmit().ptt {
-            "In voice chat. Hold V to talk."
+            if self.voice_control.shared.transmit().held {
+                "Sending your voice…"
+            } else {
+                "Hold V to talk."
+            }
         } else {
             "In voice chat. Press V to mute or unmute."
         }
     }
 
+    pub(in crate::rooms) fn cancel_voice_pending(&mut self, cx: &mut Context<Self>) {
+        self.voice_pending = false;
+        self.voice_control.attempted = true;
+        cx.notify();
+    }
+    pub(in crate::rooms) fn voice_input_meter(&self) -> Option<f32> {
+        let control = &self.voice_control;
+        (self.voice_active && !self.muted && !control.shared.no_input.load(Ordering::Acquire))
+            .then_some(f32::from(control.meter) / 100.)
+    }
+    pub(in crate::rooms) fn voice_output_volume(&self) -> u16 {
+        self.voice_control.shared.volume.load(Ordering::Relaxed)
+    }
+    pub(in crate::rooms) fn adjust_voice_volume(
+        &mut self,
+        volume: u16,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let volume = volume.min(200);
+        self.voice_control
+            .shared
+            .volume
+            .store(volume, Ordering::Relaxed);
+        self.voice_control.dragging = !commit;
+        if commit {
+            if self
+                .library
+                .set_setting("voiceVolume", &volume.to_string())
+                .is_ok()
+            {
+                self.voice_control.saved_volume = Some(volume);
+            } else {
+                self.error = Some("Could not save voice volume.".into());
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn take_voice_volume(&mut self) -> Option<u16> {
+        self.voice_control.saved_volume.take()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::rooms) fn fixture_voice(&mut self, no_input: bool, ptt: bool) {
+        self.voice_active = true;
+        self.muted = no_input;
+        self.voice_control.meter = 62;
+        self.voice_control
+            .shared
+            .no_input
+            .store(no_input, Ordering::Relaxed);
+        self.voice_control.shared.update(|s| {
+            s.ptt = ptt;
+            s.muted = no_input;
+        });
+    }
     fn voice_volume(&self) -> u16 {
         self.setting("voiceVolume")
             .parse::<i32>()
@@ -112,7 +180,22 @@ impl Rooms {
             .clamp(0, 200) as u16
     }
 
+    pub(in crate::rooms) fn save_voice_level(&mut self) {
+        let saved = self
+            .voice_control
+            .shared
+            .calibration
+            .lock()
+            .unwrap()
+            .saved();
+        if let Some(saved) = saved
+            && self.setting("voiceLevel") != saved
+        {
+            self.write("voiceLevel", &saved);
+        }
+    }
     pub(in crate::rooms) fn voice_devices(&mut self, _cx: &mut Context<Self>) -> Devices {
+        self.save_voice_level();
         let shared = Arc::new(Shared::default());
         let transmit = Transmit {
             ptt: self.setting("voicePushToTalk") == "true",
@@ -129,6 +212,7 @@ impl Rooms {
         self.voice_control.apply_levels();
         Devices {
             input: self.setting("voiceInput"),
+            calibration: self.setting("voiceLevel"),
             output: self.setting("voiceOutput"),
             shared,
         }
@@ -237,16 +321,21 @@ impl Rooms {
         }
         control.roster = roster;
         control.apply_levels();
-        if control.should_join(self.voice_pending, self.voice_active) {
+        if control.should_join(self.voice_pending, self.voice_active || self.voice_joining) {
             self.voice_pending = false;
             self.toggle_voice(cx);
         }
     }
 
     pub(in crate::rooms) fn voice_state(&mut self, joined: bool, cx: &mut Context<Self>) {
+        if !joined {
+            self.save_voice_level();
+        }
         let control = &mut self.voice_control;
         if !joined {
             control.tick = None;
+            control.meter = 0;
+            control.dragging = false;
             control.reduction = 0;
             control.talking.clear();
             control.shared = Default::default();

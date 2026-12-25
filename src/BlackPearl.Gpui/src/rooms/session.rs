@@ -1,7 +1,7 @@
 //! A session has one serialized control loop. WebSocket messages establish
 //! identity and the roster. No file bytes, paths or playback go to discovery.
 use super::catalog::{Catalog, Offers};
-use super::{conversion, queues};
+use super::{cache, conversion, queues};
 use super::{
     media::{Bridge, Local},
     peer::{self, Peer},
@@ -30,6 +30,7 @@ use tokio_tungstenite::{
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Clone)]
 pub(super) struct Entry {
+    pub cache_dir: std::path::PathBuf,
     pub address: String,
     pub name: String,
     pub room: Option<String>,
@@ -263,12 +264,16 @@ pub(super) enum Command {
     Mute(bool),
 }
 pub(super) enum Update {
+    Buffer(Arc<cache::Progress>),
+    ReceiveRate(Option<(String, i64)>, Option<(String, i64)>),
+    GuestRate(Option<i64>),
     Assets(Vec<(String, String, String)>),
-    Quality(u32, Option<String>),
+    Quality(u32, Option<String>, bool),
     Queues(Value),
     QueueEdit(String, String, Value),
     QueueRefused(String),
-    Browser(Option<String>),
+    Browser(Option<super::catalog::Visitor>),
+    Pointer(String, Option<super::catalog::Pointer>),
     Sharing(String, bool),
     CatalogEnded(String),
     Catalog(String, Wire),
@@ -331,9 +336,11 @@ pub(super) async fn run(
         clock: Clock::new(now_ms()),
         sequence: 0,
         received: 0,
+        host_features: 0,
         local: None,
         pending: None,
         bridge: None,
+        buffers: Default::default(),
         microphone,
         audio: None,
         muted: false,
@@ -369,7 +376,7 @@ pub(super) async fn run(
                 if let Some(local)=session.local.as_mut(){
                     session.host.state.stream=prepared.offer.as_ref().map(|offer|offer.stream.clone());
                     Arc::make_mut(local).converter=prepared.offer;
-                    session.update(Update::Quality(prepared.class,prepared.notice)).await?;
+                    session.update(Update::Quality(prepared.class,prepared.notice,prepared.failed)).await?;
                     session.publish().await?;
                 }
             },
@@ -416,9 +423,11 @@ pub(super) struct Session {
     clock: Clock,
     sequence: i64,
     received: i64,
+    host_features: i32,
     local: Option<Arc<Local>>,
     pending: Option<(Arc<Local>, i64, Instant)>,
     bridge: Option<Bridge>,
+    buffers: cache::Buffers,
     microphone: mpsc::Sender<Vec<u8>>,
     audio: Option<Audio>,
     muted: bool,
@@ -539,6 +548,11 @@ impl Session {
                 .await?;
             }
             Command::Quality(quality) => {
+                // Selecting a conversion that failed is an explicit retry.
+                // Keep the saved preference for later videos in the meantime.
+                if self.me.host && quality != "original" && self.host.state.stream.is_none() {
+                    self.conversion = None;
+                }
                 self.entry.quality = quality;
                 if self.me.host {
                     self.publish().await?;
@@ -564,6 +578,12 @@ impl Session {
                 self.publish_catalog().await;
             }
             Command::Catalog(target, msg) => {
+                if msg.kind == "catalog-pointer"
+                    && (!self.catalog.pointers.contains(&target)
+                        || self.catalog.viewing.as_ref() != Some(&target))
+                {
+                    return Ok(());
+                }
                 if msg.kind == "catalog-release" {
                     self.catalog.viewing_active = false;
                     self.catalog.viewing = None;
@@ -717,9 +737,11 @@ impl Session {
                         self.conversion = None;
                     }
                     self.received = 0;
+                    self.host_features = 0;
                     self.spoken = None;
                     self.clock = Clock::new(now_ms());
-                    for p in self.peers.values() {
+                    for p in self.peers.values_mut() {
+                        p.receive_rate = None;
                         if let Some(pipe) = &p.media {
                             pipe.share(None);
                         }
@@ -989,6 +1011,9 @@ impl Session {
                     name if name.starts_with("catalog-") || name == "artwork-ack" => {
                         self.catalog_message(&id, msg).await?
                     }
+                    "receive-rate" if self.me.host && (1..=10_000_000).contains(&msg.number) => {
+                        peer.receive_rate = Some((msg.number, Instant::now()));
+                    }
                     "state-request" if self.me.host => self.publish().await?,
                     "host-state" if !self.me.host && self.roster.host() == Some(&id) => {
                         let state: HostState = msg.read()?;
@@ -997,6 +1022,7 @@ impl Session {
                                 self.clock = Clock::new(state.host_now_ms);
                             }
                             self.received = state.sequence;
+                            self.host_features = state.features;
                             // Wait for the newly appointed streamer before reclaiming
                             // the role. Never replace a video started during the outage.
                             if state.snapshot.media.is_some() {
@@ -1053,7 +1079,7 @@ impl Session {
                     .stream
                     .as_ref()
                     .map(|_| "Preparing the converted video…".to_owned());
-                self.update(Update::Quality(u32::MAX, note)).await?;
+                self.update(Update::Quality(u32::MAX, note, false)).await?;
             }
         }
         self.sequence += 1;
@@ -1062,7 +1088,7 @@ impl Session {
             host_now_ms: self.clock.now(),
             snapshot: self.host.state.clone(),
             epoch: self.roster.epoch,
-            features: 4,
+            features: 1 | 2 | 4, // receive-rate, catalog-draw and per-member sharing
         });
         for peer in self.peers.values().filter(|peer| peer.negotiated) {
             if let Some(pipe) = &peer.media {
@@ -1095,7 +1121,20 @@ impl Session {
                     );
                 } else {
                     let link = self.stream().and_then(|p| p.media.clone());
-                    let bridge = Bridge::new(media.clone(), state.stream.clone(), link).await?;
+                    let store = self
+                        .buffers
+                        .open(&self.entry.cache_dir, media, state.stream.as_ref())
+                        .await;
+                    let progress = Arc::new(cache::Progress::default());
+                    let bridge = Bridge::new(
+                        media.clone(),
+                        state.stream.clone(),
+                        link,
+                        store,
+                        progress.clone(),
+                    )
+                    .await?;
+                    self.update(Update::Buffer(progress)).await?;
                     source = Some(bridge.source.clone());
                     self.bridge = Some(bridge);
                 }
@@ -1201,13 +1240,46 @@ impl Session {
         }
     }
     async fn tick(&mut self, tick: i64) -> Result<()> {
+        self.buffers.expire(self.recovery.is_some());
+        if self.state.media.is_some() {
+            if self.me.host {
+                let slowest = |age| {
+                    self.roster
+                        .people
+                        .iter()
+                        .filter(|p| p.approved)
+                        .filter_map(|p| {
+                            let (kbps, at) = self.peers.get(&p.id)?.receive_rate?;
+                            (at.elapsed() < Duration::from_secs(age))
+                                .then(|| (p.name.clone(), kbps))
+                        })
+                        .min_by_key(|(_, kbps)| *kbps)
+                };
+                let _ = self
+                    .tx
+                    .try_send(Update::ReceiveRate(slowest(60), slowest(10)));
+            } else {
+                let host = self.stream();
+                let pipe = host.and_then(|host| host.media.as_ref());
+                if self.state.stream.is_some() {
+                    let own = pipe.and_then(|p| p.receive_rate(Duration::from_secs(60)));
+                    let _ = self.tx.try_send(Update::GuestRate(own));
+                }
+                if self.host_features & 1 != 0
+                    && let Some(host) = host
+                    && let Some(kbps) = pipe.and_then(|p| p.receive_rate(Duration::from_secs(3)))
+                {
+                    let _ = host.send(&Wire::new("receive-rate").number(kbps)).await;
+                }
+            }
+        }
         if let Some(local) = self.local.as_mut()
             && local.converter.as_ref().is_some_and(|c| c.failed())
         {
             Arc::make_mut(local).converter = None;
             self.host.state.stream = None;
             let warning = "Conversion failed. Streaming the original file.";
-            self.update(Update::Quality(u32::MAX, Some(warning.into())))
+            self.update(Update::Quality(u32::MAX, Some(warning.into()), true))
                 .await?;
             self.status(warning);
             self.publish().await?;
@@ -1274,7 +1346,7 @@ impl Session {
         }
         self.reconcile().await?;
         self.sync_voice().await?;
-        if self.state.playback.as_ref().is_some_and(|p| p.playing) {
+        if self.bridge.is_some() || self.state.playback.as_ref().is_some_and(|p| p.playing) {
             self.report().await?;
         }
         Ok(())

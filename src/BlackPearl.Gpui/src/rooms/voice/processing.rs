@@ -130,11 +130,47 @@ impl Detector {
     }
 }
 
+// WPF stores a single calibration as level;ceiling;device. Keep the actual
+// endpoint name here so switching the default input can't reuse its gain.
+#[derive(Default)]
+pub(super) struct Calibration {
+    microphone: String,
+    pub learned: Option<(f32, f32)>,
+}
+impl Calibration {
+    pub fn load(microphone: String, saved: &str) -> Self {
+        let mut fields = saved.splitn(3, ';');
+        let learned = (|| {
+            let level = fields.next()?.parse::<f32>().ok()?;
+            let ceiling = fields.next()?.parse::<f32>().ok()?;
+            if microphone.is_empty()
+                || fields.next()? != microphone
+                || !(-80.0..=0.).contains(&level)
+                || !ceiling.is_finite()
+            {
+                return None;
+            }
+            Some((level, ceiling.clamp(0., 30.)))
+        })();
+        Self {
+            microphone,
+            learned,
+        }
+    }
+    pub fn saved(&self) -> Option<String> {
+        let (level, ceiling) = self.learned?;
+        (!self.microphone.is_empty())
+            .then(|| format!("{level:.1};{ceiling:.1};{}", self.microphone))
+    }
+}
+
 // Use the speech level over many voiced frames, never the level of a pause.
 // Interpolate changes across the frame. Only boost quiet sources. A limited
 // peak is allowed, but sustained limiting gradually reduces the gain cap.
 struct Level {
     speech: Option<f32>,
+    recent: Option<f32>,
+    louder: usize,
     learned: usize,
     gain_db: f32,
     max_db: f32,
@@ -145,6 +181,8 @@ impl Default for Level {
     fn default() -> Self {
         Self {
             speech: None,
+            recent: None,
+            louder: 0,
             learned: 0,
             gain_db: 0.,
             max_db: 30.,
@@ -157,12 +195,35 @@ impl Level {
     fn apply(&mut self, frame: &mut Frame, confident: bool) {
         if confident {
             let sample = db(power(frame));
-            let avg = self.speech.get_or_insert(sample);
-            if sample > *avg - 20. {
-                self.learned = (self.learned + 1).min(500);
-                *avg += (sample - *avg) / self.learned as f32;
+            if sample >= -80. {
+                self.learn(sample);
             }
         }
+        self.adjust(frame);
+    }
+    fn learn(&mut self, sample: f32) {
+        // A closer microphone has to stay 15 dB louder for two seconds
+        // before replacing the learned level. Never relearn from a pause.
+        let recent = self.recent.get_or_insert(sample);
+        *recent += (sample - *recent) / 25.;
+        self.louder =
+            if self.learned >= 50 && self.speech.is_some_and(|level| *recent - level > 15.) {
+                self.louder + 1
+            } else {
+                0
+            };
+        if self.louder >= 100 {
+            self.speech = None;
+            self.learned = 0;
+            self.louder = 0;
+        }
+        let avg = self.speech.get_or_insert(sample);
+        if sample > *avg - 20. {
+            self.learned = (self.learned + 1).min(500);
+            *avg += (sample - *avg) / self.learned as f32;
+        }
+    }
+    fn adjust(&mut self, frame: &mut Frame) {
         let desired = self
             .speech
             .map_or(0., |db| (-23. - db).clamp(0., self.max_db));
@@ -251,6 +312,9 @@ pub(super) struct Processor {
     detector: Detector,
     level: Level,
     noise: Noise,
+    native: Option<Box<super::native::Denoisers>>,
+    mode: Option<Processing>,
+    clean: Detector,
     tail: u8,
 }
 impl Default for Processor {
@@ -260,29 +324,160 @@ impl Default for Processor {
             detector: Default::default(),
             level: Default::default(),
             noise: Default::default(),
+            native: None,
+            mode: None,
+            clean: Default::default(),
             tail: 0,
         }
     }
 }
 impl Processor {
+    pub fn restore_onset(
+        &self,
+        previous: &mut std::collections::VecDeque<Frame>,
+        latest: &mut Frame,
+    ) {
+        if let Some(native) = &self.native {
+            native.onset.restore(previous, latest);
+        }
+    }
+    pub fn restore(&mut self, calibration: &Calibration) {
+        if let Some((speech, max_db)) = calibration.learned {
+            self.level = Level {
+                speech: Some(speech),
+                max_db,
+                learned: 500,
+                gain_db: (-23. - speech).clamp(0., max_db),
+                ..Default::default()
+            };
+        }
+    }
+    pub fn learned(&self) -> Option<(f32, f32)> {
+        Some((self.level.speech?, self.level.max_db))
+    }
+    pub fn reset(&mut self) {
+        // A quick mute invalidates all samples, but the gain belongs to the
+        // device. Preserve it so push-to-talk doesn't reset every sentence.
+        let level = std::mem::take(&mut self.level);
+        *self = Self {
+            level,
+            ..Default::default()
+        };
+    }
+
     pub fn process(&mut self, frame: &mut Frame, mode: Processing) -> (bool, f32) {
+        if self.mode != Some(mode) {
+            self.mode = Some(mode);
+            self.native = super::native::Denoisers::open(mode);
+        }
         if mode != Processing::Off {
             for x in frame.iter_mut() {
                 *x = self.rumble.run(*x);
             }
         }
-        let (speech, voiced) = self.detector.analyze(frame);
+        let (mut speech, voiced) = self.detector.analyze(frame);
         if mode != Processing::Off {
             if voiced {
                 self.tail = 7;
             } else {
                 self.tail = self.tail.saturating_sub(1);
             }
-            if mode == Processing::Standard {
-                self.noise.process(frame, self.tail != 0);
-            }
+            // Bring quiet speech to the model's working level first. If a
+            // native processor fails, keep this unmodified input and resume
+            // portable processing immediately.
             self.level.apply(frame, speech);
+            let mut processed = *frame;
+            if let Some(rescued) = self
+                .native
+                .as_mut()
+                .and_then(|engine| engine.process(&mut processed, voiced, self.level.gain_db))
+            {
+                *frame = processed;
+                speech = rescued || self.clean.analyze(frame).0;
+            } else {
+                self.native = None;
+                if mode == Processing::Standard {
+                    self.noise.process(frame, self.tail != 0);
+                }
+            }
         }
         (speech, ((db(power(frame)) + 60.) / 50.).clamp(0., 1.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_clears_every_delayed_sample_and_raw_mode_preserves_input() {
+        let mut processor = Processor::default();
+        for mode in [Processing::Standard, Processing::Light, Processing::Off] {
+            for n in 0..16 {
+                let input = std::array::from_fn(|i| 0.2 * ((i + n * FRAME) as f32 * 0.04).sin());
+                let mut output = input;
+                processor.process(&mut output, mode);
+                if mode == Processing::Off {
+                    assert_eq!(input, output);
+                }
+                assert!(output.iter().all(|x| x.is_finite() && x.abs() <= 1.));
+            }
+            let dir = std::env::current_exe().unwrap();
+            let packaged = |name: &str| {
+                dir.parent()
+                    .unwrap()
+                    .join(libloading::library_filename(name))
+                    .is_file()
+            };
+            let available = mode != Processing::Off
+                && (packaged("rnnoise")
+                    || (mode == Processing::Standard && packaged("deepfilter")));
+            assert_eq!(processor.native.is_some(), available);
+            processor.reset();
+            for _ in 0..10 {
+                let mut output = [0.; FRAME];
+                let (speech, _) = processor.process(&mut output, mode);
+                assert!(!speech && power(&output) < 1e-9);
+            }
+        }
+    }
+    #[test]
+    fn voice_level_stays_with_the_input_and_respects_the_learned_ceiling() {
+        let mic = "Desk; Mic";
+        let saved = "-45.0;12.5;Desk; Mic";
+        let valid = Calibration::load(mic.into(), saved);
+        assert_eq!(valid.saved().as_deref(), Some(saved));
+        assert!(Calibration::load("Other".into(), saved).learned.is_none());
+        for malformed in [
+            "NaN;12.5;Desk; Mic",
+            "-40;inf;Desk; Mic",
+            "-90;10;Desk; Mic",
+        ] {
+            assert!(Calibration::load(mic.into(), malformed).learned.is_none());
+        }
+        let mut processor = Processor::default();
+        processor.restore(&valid);
+        processor.reset();
+        assert_eq!(processor.level.gain_db, 12.5);
+        assert_eq!(processor.learned(), Some((-45., 12.5)));
+    }
+
+    #[test]
+    fn quiet_pauses_and_short_peaks_do_not_trigger_recalibration() {
+        let mut level = Level::default();
+        for _ in 0..600 {
+            level.learn(-55.);
+        }
+        for _ in 0..20 {
+            level.learn(-24.);
+        }
+        for _ in 0..200 {
+            level.learn(-79.);
+        }
+        assert!(level.speech.unwrap() < -53.);
+        for _ in 0..210 {
+            level.learn(-24.);
+        }
+        assert!((level.speech.unwrap() + 24.).abs() < 0.01);
     }
 }

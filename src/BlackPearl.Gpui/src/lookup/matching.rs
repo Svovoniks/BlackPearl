@@ -9,7 +9,7 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-fn normalize(value: &str, article: bool) -> String {
+pub(crate) fn normalize(value: &str, article: bool) -> String {
     static NEIGHBOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bneighbours\b").unwrap());
     let lower = value.trim().to_lowercase();
     let s = if article {
@@ -374,11 +374,12 @@ pub(super) fn legacy(item: &MediaItem) -> Option<(&'static str, bool, i32)> {
     })
 }
 
-fn search_name(item: &MediaItem) -> String {
+mod anime;
+mod evidence;
+fn search_name(name: &str) -> String {
     static PACKAGING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\[[^\]]*\]|\([^)]*(?:dual.audio|multi.?sub|ddp|aac|web|1080|720|hevc)[^)]*\)|\b(?:collection|dvdrip|hddvdrip|hdtvrip|webrip|web.dl|bluray|bdrip)\b.*$").unwrap()
     });
-    let name = item.series.as_ref().unwrap_or(&item.title);
     PACKAGING
         .replace_all(name, " ")
         .replace(['.', '_'], " ")
@@ -394,6 +395,8 @@ fn resolve(
     provider: &str,
     item: &MediaItem,
     retry_only: bool,
+    entries: &[MediaItem],
+    rejected: &BTreeSet<String>,
 ) -> Result<Option<Title>> {
     let tv = expected_type(item);
     if (provider == "tvmaze" && tv == Some(false)) || (provider == "wikipedia" && tv == Some(true))
@@ -452,52 +455,7 @@ fn resolve(
     {
         return Ok(None);
     }
-    let name = search_name(item);
-    // Never submit an absolute file path as an automatic title query.
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name.as_bytes().get(1..3) == Some(b":/")
-    {
-        return Ok(None);
-    }
-    let name = name.as_str();
-    if provider == "tmdb" && item.year.is_some() && !item.season.is_some_and(|n| n > 1) {
-        let candidates = providers.search_year(provider, name, tv, item.year)?;
-        if let Some(found) = choose(&candidates, item, name, false) {
-            return Ok(Some(found.clone()));
-        }
-    }
-    let mut candidates = providers.search(provider, name, tv)?;
-    if provider == "tmdb" && item.season.is_some_and(|n| n > 1) {
-        for t in candidates.iter_mut().filter(|t| {
-            t.tv && item
-                .year
-                .zip(t.year)
-                .is_some_and(|(file, start)| file.saturating_sub(start) > 1)
-                && score(name, None, t, true).0 >= 6
-        }) {
-            t.ended = providers.details(t)?.ended;
-        }
-    }
-    if let Some(found) = choose(&candidates, item, name, false) {
-        return Ok(Some(found.clone()));
-    }
-    if provider == "wikipedia" {
-        return Ok(None);
-    }
-    candidates.retain(|t| {
-        item.year
-            .zip(t.year)
-            .is_none_or(|(a, b)| a.abs_diff(b) <= 1 || item.season.is_some_and(|s| s > 1) && b < a)
-    });
-    if candidates.len() > 4 {
-        return Ok(None);
-    }
-    for candidate in &mut candidates {
-        candidate.aliases = providers.aliases(candidate)?;
-    }
-    Ok(choose(&candidates, item, name, true).cloned())
+    evidence::identify(providers, provider, item, entries, rejected)
 }
 fn compatible_ids(item: &MediaItem, t: &Title) -> bool {
     t.ids
@@ -573,7 +531,7 @@ pub(super) fn automatic(
     }
     for provider in order {
         providers.net.stop.check()?;
-        match resolve(providers, provider, item, retry_only)
+        match resolve(providers, provider, item, retry_only, entries, rejected)
             .and_then(|t| t.map(|title| providers.details(&title)).transpose())
         {
             Ok(Some(details)) => {
@@ -591,7 +549,8 @@ pub(super) fn automatic(
                     && expected_type(item).is_none()
                     && item.metadata_id.is_none()
                     && providers.options.order().contains(&"wikipedia")
-                    && resolve(providers, "wikipedia", item, retry_only)?.is_some()
+                    && resolve(providers, "wikipedia", item, retry_only, entries, rejected)?
+                        .is_some()
                 {
                     return Ok(None);
                 }

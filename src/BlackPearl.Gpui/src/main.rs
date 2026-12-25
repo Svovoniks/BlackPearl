@@ -2,6 +2,7 @@
 
 mod acquisition;
 mod browse;
+mod diagnostics;
 mod handoff;
 mod input;
 mod library;
@@ -15,6 +16,7 @@ mod scrollbar;
 mod settings;
 mod shell;
 mod theme;
+mod updates;
 
 use std::{env, path::PathBuf};
 
@@ -24,6 +26,29 @@ use gpui::{
     size,
 };
 use library::Library;
+const VERSION: &str = env!("BLACKPEARL_VERSION");
+
+fn bundled_tmdb() -> Option<&'static str> {
+    #[cfg(bundled_tmdb_file)]
+    let key = Some(include_str!(env!("BLACKPEARL_TMDB_PATH")));
+    #[cfg(not(bundled_tmdb_file))]
+    let key = option_env!("BLACKPEARL_TMDB_API_KEY");
+    provider_key(key)
+}
+
+fn bundled_subtitles() -> Option<&'static str> {
+    #[cfg(bundled_opensubtitles_file)]
+    let key = Some(include_str!(env!("BLACKPEARL_OPENSUBTITLES_PATH")));
+    #[cfg(not(bundled_opensubtitles_file))]
+    let key = option_env!("BLACKPEARL_OPENSUBTITLES_API_KEY");
+    provider_key(key)
+}
+
+fn provider_key(value: Option<&str>) -> Option<&str> {
+    value
+        .map(|v| v.trim().trim_start_matches('\u{feff}').trim())
+        .filter(|v| !v.is_empty())
+}
 
 fn default_profile() -> Option<PathBuf> {
     let base = if cfg!(windows) {
@@ -172,9 +197,63 @@ impl Options {
     }
 }
 
+struct Import {
+    source: PathBuf,
+    destination: PathBuf,
+    mappings: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Import {
+    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
+        let path = |value: Option<std::ffi::OsString>| {
+            value
+                .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with("--"))
+                .map(PathBuf::from)
+                .context("Expected a folder path.")
+        };
+        let source = path(args.next())?;
+        anyhow::ensure!(
+            args.next().as_deref() == Some(std::ffi::OsStr::new("--data-dir")),
+            "Choose a new library folder with --data-dir DESTINATION."
+        );
+        let destination = path(args.next())?;
+        let mut mappings = Vec::new();
+        while let Some(option) = args.next() {
+            anyhow::ensure!(option == "--map-folder", "Expected --map-folder OLD NEW.");
+            mappings.push((path(args.next())?, path(args.next())?));
+        }
+        Ok(Self {
+            source,
+            destination,
+            mappings,
+        })
+    }
+}
+
 fn main() -> Result<()> {
-    let result = run();
+    // Do this before opening the destination profile or starting any services.
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--import-library")) {
+        let import = Import::parse(args)?;
+        let count = library::import_profile(&import.source, &import.destination, &import.mappings)?;
+        println!(
+            "Imported {count} items into {}",
+            import.destination.display()
+        );
+        return Ok(());
+    }
+    let mut log = None;
+    let result = Options::parse().and_then(|options| {
+        log = diagnostics::start(&options.data);
+        run(options)
+    });
     player::finish_shutdown();
+    if let Some(log) = log {
+        if result.is_err() {
+            diagnostics::record("app.start.failed", &[]);
+        }
+        log.finish();
+    }
     if env::var_os("BLACKPEARL_DEV_LAUNCH").as_deref() == Some(std::ffi::OsStr::new("1"))
         && let Ok(exe) = env::current_exe()
     {
@@ -189,8 +268,7 @@ fn main() -> Result<()> {
     result
 }
 
-fn run() -> Result<()> {
-    let mut options = Options::parse()?;
+fn run(mut options: Options) -> Result<()> {
     if let Some(command) = options.downloads.clone()
         && acquisition::background::dispatch(&options.data, command)?
     {
@@ -263,4 +341,37 @@ fn run() -> Result<()> {
         cx.activate(true);
     });
     startup.replace(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_require_explicit_paths_and_complete_pairs() {
+        let parse = |args: &[&str]| Import::parse(args.iter().map(std::ffi::OsString::from));
+        let options = parse(&[
+            "Old profile",
+            "--data-dir",
+            "New profile",
+            "--map-folder",
+            "D:",
+            "/films",
+            "--map-folder",
+            "E:",
+            "/tv",
+        ])
+        .unwrap();
+        assert_eq!(options.mappings.len(), 2);
+        assert_eq!(options.mappings[1].1, PathBuf::from("/tv"));
+        for bad in [
+            &["", "--data-dir", "dest"][..],
+            &["src"],
+            &["src", "--data-dir", "--map-folder", "D:", "/films"],
+            &["src", "--data-dir", "dest", "--map-folder", "D:"],
+            &["src", "--data-dir", "dest", "--phone-host"],
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
 }

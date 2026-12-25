@@ -64,6 +64,37 @@ if (Test-Path -LiteralPath $cli) {
     $files['media-licenses/LICENSE-whisper.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-whisper.txt'
     $files['media-licenses/LICENSE-whisper-cpp.txt'] = Join-Path $MediaDirectory 'LICENSE-whisper-cpp.txt'
 }
+$nativeHashes = @{
+    'libcld3.dll' = '5ac455cf56b3c1a02018e58ff3b49e05371fac622ce4b4fc91177efed717f742'
+    'tesseract.exe' = '856d2cddf1b7cd5f014aa92445fc26789116b1b733606d31201f5b32035e36b8'
+    'tesseract55.dll' = 'e9903623e901f2d754eb49eea4dbff229f599a8817055a3e3f1c292216670ca9'
+    'leptonica-1.85.0.dll' = '64bb1d584bce83db5e5c3625f1857e4bc12993625699cabd0a9b8b76e393bd01'
+}
+if (Test-Path -LiteralPath (Join-Path $MediaDirectory 'libcld3.dll')) {
+    foreach ($name in $nativeHashes.Keys) {
+        $file = Join-Path $MediaDirectory $name
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $nativeHashes[$name]) {
+            throw "Unexpected $name. Use scripts/prepare-gpui-language.py."
+        }
+        $files[$name] = $file
+    }
+    foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gpui-tessdata.sha256')) {
+        $digest, $name = $line -split '\s+'
+        $file = Join-Path $MediaDirectory "tessdata/$name"
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $digest) { throw "Unexpected OCR model $name." }
+        $files["Models/tessdata/$name"] = $file
+    }
+    $files['media-licenses/LICENSE-CLD3.txt'] = Join-Path $MediaDirectory 'LICENSE-CLD3.txt'
+    $files['media-licenses/LICENSE-tesseract.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-tesseract.txt'
+}
+foreach ($filter in 'rnnoise','deepfilter') {
+    $file = Join-Path $MediaDirectory "$filter.dll"
+    if (Test-Path -LiteralPath $file) {
+        $files["$filter.dll"] = $file
+        $license = if ($filter -eq 'deepfilter') { 'deepfilternet' } else { $filter }
+        $files["media-licenses/LICENSE-$license.txt"] = Join-Path $root "src/BlackPearl.Desktop/Models/LICENSE-$license.txt"
+    }
+}
 foreach ($entry in $files.GetEnumerator()) {
     if (!(Test-Path -LiteralPath $entry.Value -PathType Leaf)) { throw "Missing $($entry.Value)" }
     if ($entry.Key -match '\.(exe|dll)$' -and !(Test-WindowsX64 $entry.Value)) {

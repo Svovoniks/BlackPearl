@@ -151,6 +151,7 @@ pub struct Playback {
     pub ready: bool,
     pub ended: bool,
     pub audio_only: bool,
+    pub aspect: Option<f32>,
     pub artist: String,
     pub album: String,
     pub audio: Vec<Track>,
@@ -546,7 +547,11 @@ impl Client {
                         refresh_tracks = true;
                         dirty = true;
                     }
-                    17 | 18 if loaded => refresh_tracks = true,
+                    17 if loaded => {
+                        state.aspect = None;
+                        refresh_tracks = true;
+                    }
+                    18 if loaded => refresh_tracks = true,
                     21 => dirty = true,
                     _ => {}
                 }
@@ -561,6 +566,13 @@ impl Client {
             }
             if dirty || (loaded && last_update.elapsed() >= Duration::from_millis(120)) {
                 if loaded {
+                    if !state.audio_only && state.aspect.is_none() {
+                        state.aspect = self
+                            .property("video-out-params/aspect")
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|n| n.is_finite() && *n > 0.);
+                    }
                     state.position = self.millis("time-pos");
                     state.duration = self.millis("duration");
                     state.ready = self.property("paused-for-cache") != "yes";
@@ -782,6 +794,7 @@ mod tests {
                     && !v.paused
                     && v.position >= 500
                     && v.duration > 6800
+                    && v.aspect.is_some_and(|n| (n - 16. / 9.).abs() < 0.01)
                     && v.audio.len() == 3
                     && crate::library::language(&v.audio[2].language).is_none()
                     && v.audio[1].selected

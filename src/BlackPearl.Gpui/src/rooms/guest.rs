@@ -7,6 +7,7 @@ use std::ops::Range;
 mod artwork;
 #[cfg(debug_assertions)]
 mod fixture;
+mod follow;
 mod gallery;
 
 struct Route {
@@ -19,6 +20,7 @@ struct Route {
 pub(super) struct Guest {
     focus: FocusHandle,
     width: f32,
+    height: f32,
     history: Vec<Route>,
     scroll: UniformListScrollHandle,
     home_scroll: ScrollHandle,
@@ -29,6 +31,8 @@ pub(super) struct Guest {
     draw: i64,
     notice: Option<String>,
     art: artwork::Artwork,
+    follow: Option<follow::Follow>,
+    motion: follow::Motion,
     #[cfg(debug_assertions)]
     fixture: Option<std::sync::Arc<catalog::Offers>>,
     #[cfg(debug_assertions)]
@@ -39,6 +43,7 @@ impl Guest {
         Self {
             focus: cx.focus_handle(),
             width: 900.,
+            height: 0.,
             history: vec![],
             scroll: UniformListScrollHandle::new(),
             home_scroll: ScrollHandle::new(),
@@ -49,18 +54,26 @@ impl Guest {
             draw: 0,
             notice: None,
             art: Default::default(),
+            follow: None,
+            motion: Default::default(),
             #[cfg(debug_assertions)]
             fixture: fixture::library(),
             #[cfg(debug_assertions)]
             opened: false,
         }
     }
+    #[cfg(debug_assertions)]
+    pub fn offline_fixture(&self) -> bool {
+        self.fixture.is_some()
+    }
     pub fn reset(&mut self) {
         self.history.clear();
+        self.follow = None;
         self.reset_route();
         self.art.reset();
     }
     fn reset_route(&mut self) {
+        self.motion = Default::default();
         self.scroll = UniformListScrollHandle::new();
         self.home_scroll = ScrollHandle::new();
         self.more = false;
@@ -161,6 +174,7 @@ impl Rooms {
             self.location.page = page.page;
             self.page = Some(page);
         }
+        self.schedule_view(cx);
         cx.notify();
     }
     fn activate_card(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,6 +203,7 @@ impl Rooms {
             });
             self.browse_catalog(owner, location, cx);
         } else {
+            self.pointer_move(None, cx);
             self.guest.detail = Some(index);
             self.share_guest_view(cx);
             self.guest.notice = None;
@@ -197,6 +212,10 @@ impl Rooms {
         }
     }
     pub(crate) fn guest_back(&mut self, cx: &mut Context<Self>) {
+        if self.following() {
+            self.close_catalog(cx);
+            return;
+        }
         if self.guest.replacing.take().is_some() {
             cx.notify();
             return;
@@ -224,6 +243,7 @@ impl Rooms {
                 input.set_value(self.location.query.clone(), cx)
             });
             self.page = Some(route.page);
+            self.schedule_view(cx);
             if let Some(id) = self.viewing.clone()
                 && self.sender.is_some()
             {
@@ -240,6 +260,10 @@ impl Rooms {
         }
     }
     pub(super) fn close_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.following() {
+            self.page = None;
+            cx.notify();
+        }
         self.catalog_search = None;
         self.guest.reset();
         if let Some(id) = self.viewing.take() {
@@ -251,7 +275,7 @@ impl Rooms {
         }
     }
     fn visible(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        if self.guest.detail.is_some() || self.guest.watching {
+        if self.following() || self.guest.detail.is_some() || self.guest.watching {
             return;
         }
         let Some(page) = &self.page else { return };
@@ -341,7 +365,7 @@ impl Rooms {
         let fraction = (-f32::from(handle.offset().y) / f32::from(handle.max_offset().y).max(1.))
             .clamp(0., 1.);
         let view = serde_json::json!({"browse":browse,"loadedCount":page.entries.len().min(100000),
-            "scrollFraction":fraction,"hoveredId":null,"selectedId":selected});
+            "scrollFraction":fraction,"hoveredId":self.hovered_card(),"selectedId":selected});
         self.send(
             Command::Catalog(id, Wire::new("catalog-follow").with(&view)),
             cx,

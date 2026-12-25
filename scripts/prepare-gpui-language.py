@@ -1,0 +1,95 @@
+"""Stage the same x64 subtitle components as BlackPearl.Desktop."""
+
+import argparse
+import concurrent.futures
+import hashlib
+import os
+from pathlib import Path
+import struct
+import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DESKTOP = ROOT / "src/BlackPearl.Desktop"
+PROJECT = ET.parse(DESKTOP / "BlackPearl.Desktop.csproj")
+REVISION = PROJECT.findtext(".//TextModelRevision")
+# Complete NuGet downloads, including the signature. Content hashes verified
+# against the desktop packages.lock.json with NuGet.PackageArchiveReader.
+CLD3 = "e752368adbf6a31cd6b8e493c47f58a06fef9b2ec8df762316c6890fe8023ab4"
+TESSERACT = "2d11e0a45f8f5887d91277dd61e4b2b57423be0e06aefba432484ebc33a8a794"
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+    os.replace(tmp.name, path)
+
+
+def fetch(path, url, digest):
+    if not path.is_file():
+        with urllib.request.urlopen(url, timeout=120) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Unexpected SHA-256 for {path.name}")
+        write(path, data)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Unexpected SHA-256 for {path}")
+    return data
+
+
+def strip_word_list(data):
+    # Match the desktop StripTextModels task. Component 19 contains the
+    # language-specific LSTM dictionary, which biases the script comparison.
+    count, = struct.unpack_from("<i", data)
+    offsets = list(struct.unpack_from(f"<{count}q", data, 4))
+    position = 4 + 8 * count
+    pieces = []
+    for i, start in enumerate(offsets):
+        if start < 0 or i == 19:
+            offsets[i] = -1
+            continue
+        end = next((n for n in offsets[i + 1:] if n >= 0), len(data))
+        pieces.append(data[start:end])
+        offsets[i] = position
+        position += end - start
+    return struct.pack(f"<i{count}q", count, *offsets) + b"".join(pieces)
+
+
+def stage(cache, media, windows):
+    system = "win-x64" if windows else "linux-x64"
+    detector = "libcld3.dll" if windows else "libcld3.so"
+    name = "panlingo.languageidentification.cld3.native"
+    url = f"https://api.nuget.org/v3-flatcontainer/{name}/0.8.1/{name}.0.8.1.nupkg"
+    fetch(cache / "native.nupkg", url, CLD3)
+    with zipfile.ZipFile(cache / "native.nupkg") as package:
+        write(media / detector, package.read(f"runtimes/{system}/native/{detector}"))
+        write(media / "LICENSE-CLD3.txt", package.read("LICENSE_CLD3"))
+    if windows:
+        url = "https://api.nuget.org/v3-flatcontainer/tesseractocr/5.5.2/tesseractocr.5.5.2.nupkg"
+        fetch(cache / "tess.nupkg", url, TESSERACT)
+        with zipfile.ZipFile(cache / "tess.nupkg") as package:
+            for file in ("tesseract.exe", "tesseract55.dll", "leptonica-1.85.0.dll"):
+                write(media / file, package.read(f"x64/{file}"))
+
+    def model(item):
+        file = item.attrib["Include"] + ".traineddata"
+        url = f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{REVISION}/script/{file}"
+        data = fetch(cache / file, url, item.attrib["Sha256"])
+        write(media / "tessdata" / file, strip_word_list(data))
+        print(f"Verified and prepared {file}", flush=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(model, PROJECT.findall(".//TextModel")))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=("linux", "windows"))
+    parser.add_argument("media", type=Path)
+    parser.add_argument("--cache", type=Path, default=ROOT / ".tools/language")
+    args = parser.parse_args()
+    stage(args.cache, args.media, args.platform == "windows")

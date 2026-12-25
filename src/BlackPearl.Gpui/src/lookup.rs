@@ -683,7 +683,13 @@ impl Lookup {
             cx.emit(LookupEvent::LibraryChanged);
         }
     }
+    pub fn refresh_numbering(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.start_refresh(1, Some(ids), cx);
+    }
     pub fn refresh(&mut self, mode: usize, cx: &mut Context<Self>) {
+        self.start_refresh(mode, None, cx);
+    }
+    fn start_refresh(&mut self, mode: usize, ids: Option<Vec<String>>, cx: &mut Context<Self>) {
         if let Some(active) = &self.refresh_stop {
             active.cancel();
         }
@@ -720,9 +726,13 @@ impl Lookup {
                         )
                     })?;
                     let providers = Providers::new(&library, root, cancel, key, mode != 4)?;
-                    catalog::refresh(&providers, &library, mode, |s| {
+                    let report = |s| {
                         let _ = tx.try_send(s);
-                    })
+                    };
+                    match ids {
+                        Some(ids) => catalog::refresh_numbering(&providers, &library, &ids, report),
+                        None => catalog::refresh(&providers, &library, mode, report),
+                    }
                 })
                 .await;
             if stop.stopped() {

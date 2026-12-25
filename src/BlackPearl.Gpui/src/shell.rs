@@ -108,9 +108,9 @@ impl Shell {
         let theme = palette(&library);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let browse = cx.new(|cx| Browse::new(theme, window, cx));
-        browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let queues = cx.new(|cx| Queues::new(library.clone(), theme, window, cx));
+        let browse = cx.new(|cx| Browse::new(theme, queues.clone(), window, cx));
+        browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let rooms = cx.new(|cx| Rooms::new(library.clone(), theme, window, cx));
         let settings = cx.new(|cx| Settings::new(library.clone(), theme, window, cx));
         settings.update(cx, |s, cx| s.set_data_directory(options.data.clone(), cx));
@@ -144,6 +144,39 @@ impl Shell {
         cx.subscribe_in(&rooms, window, Self::room_event).detach();
         cx.subscribe_in(&player, window, Self::player_event)
             .detach();
+        cx.subscribe(&player, |_, _, event: &PlayerEvent, _| {
+            use crate::diagnostics::record;
+            match event {
+                PlayerEvent::Ready(true) => record("player.ready", &[]),
+                PlayerEvent::Error(_) => record("player.error", &[]),
+                PlayerEvent::Stopped => record("player.stopped", &[]),
+                PlayerEvent::Ended => record("player.ended", &[]),
+                PlayerEvent::UserPlayback { playing, seek, .. } => record(
+                    "player.control",
+                    &[("playing", *playing as i64), ("seek", *seek as i64)],
+                ),
+                _ => {}
+            }
+        })
+        .detach();
+        cx.subscribe(&rooms, |_, _, event: &RoomEvent, _| {
+            use crate::diagnostics::record;
+            match event {
+                RoomEvent::Play { .. } => record("room.play", &[]),
+                RoomEvent::Stop => record("room.stop", &[]),
+                RoomEvent::BrowseLibrary => record("room.browse", &[]),
+                RoomEvent::QueueRefused(_) => record("room.queue.refused", &[]),
+                _ => {}
+            }
+        })
+        .detach();
+        cx.subscribe(&queues, |_, _, event: &QueueEvent, _| {
+            if let QueueEvent::Changed(items, _) = event {
+                crate::diagnostics::record("queue.changed", &[("count", items.len() as i64)]);
+            }
+        })
+        .detach();
+        window.on_next_frame(|_, _| crate::diagnostics::ready());
         cx.subscribe_in(&settings, window, Self::settings_event)
             .detach();
         cx.subscribe_in(&lookup, window, Self::lookup_event)
@@ -316,6 +349,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SettingsEvent::UpdateChanged => cx.notify(),
+            SettingsEvent::CloseForUpdate => {
+                self.shutdown(cx);
+                window.remove_window();
+            }
             SettingsEvent::ThemeChanged => {
                 let t = palette(&self.library);
                 self.theme = t;

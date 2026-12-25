@@ -38,8 +38,45 @@ fn check_windows_shaders() {
     }
 }
 
+// The Windows release workflow passes file names. Leave their contents out
+// of build-script output, environment directives and generated Rust source.
+fn provider_file(service: &str) {
+    let variable = format!("BLACKPEARL_{service}_KEY_FILE");
+    let flag = format!("bundled_{}_file", service.to_ascii_lowercase());
+    println!("cargo:rustc-check-cfg=cfg({flag})");
+    println!("cargo:rerun-if-env-changed={variable}");
+    let Some(path) = std::env::var_os(&variable).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| panic!("Cannot locate {variable}"));
+    let bytes = std::fs::metadata(&path)
+        .expect("Read provider key file size")
+        .len();
+    assert!(bytes > 0 && bytes <= 16384, "Invalid {variable} file size");
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!(
+        "cargo:rustc-env=BLACKPEARL_{service}_PATH={}",
+        path.display()
+    );
+    println!("cargo:rustc-cfg={flag}");
+}
+
 fn main() {
+    provider_file("TMDB");
+    provider_file("OPENSUBTITLES");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../Directory.Build.props");
+    let props =
+        std::fs::read_to_string("../../Directory.Build.props").expect("Read BlackPearl version");
+    let version = props
+        .split_once("<Version>")
+        .and_then(|(_, tail)| tail.split_once("</Version>"))
+        .expect("Version in Directory.Build.props")
+        .0;
+    assert!(
+        version.split('.').count() == 3 && version.split('.').all(|v| v.parse::<u32>().is_ok())
+    );
+    println!("cargo:rustc-env=BLACKPEARL_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         check_windows_shaders();
         println!("cargo:rerun-if-changed=app.rc");

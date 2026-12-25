@@ -8,6 +8,11 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS shows(id TEXT PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seasons(id TEXT PRIMARY KEY, show_id TEXT NOT NULL, json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS media_show_id ON media(json_extract(json, '$.showId'));
+    INSERT OR IGNORE INTO settings(key,value) SELECT 'gpui-library-import','1' WHERE NOT EXISTS (SELECT 1 FROM media);
+    INSERT OR IGNORE INTO settings(key,value)
+    SELECT 'filename-reader-version', CASE WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key='gpui-library-import')
+      AND EXISTS (SELECT 1 FROM media WHERE coalesce(json_extract(json,'$.isVirtual'),0)=0 AND coalesce(json_extract(json,'$.kind'),'')<>'Music')
+      THEN 'pending' ELSE '1' END WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='filename-reader-version');
 ";
 
 pub(crate) fn setting(db: &Connection, key: &str) -> Result<Option<String>> {

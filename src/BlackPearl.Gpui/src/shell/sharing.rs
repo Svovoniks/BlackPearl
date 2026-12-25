@@ -22,7 +22,13 @@ impl Shell {
         }
         self.queues
             .update(cx, |q, cx| q.set_host_queues(snapshot, cx));
-        let changes = self.rooms.update(cx, |r, _| r.take_queue_edits());
+        let (changes, volume) = self
+            .rooms
+            .update(cx, |r, _| (r.take_queue_edits(), r.take_voice_volume()));
+        if let Some(volume) = volume {
+            self.settings
+                .update(cx, |s, cx| s.sync_voice_volume(volume, cx));
+        }
         if self.rooms.read(cx).streaming() {
             for (peer, name, edit) in changes {
                 if let Err(reason) = self

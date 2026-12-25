@@ -1,5 +1,9 @@
 use super::*;
-use crate::queues;
+use crate::{
+    player::{QueueData, QueueRequest, QueueRow},
+    queues::{self, QueueSelection},
+};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Playback {
@@ -22,7 +26,14 @@ fn playable(item: &MediaItem) -> bool {
 }
 
 fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
-    if item.series.is_none() || item.is_extra || item.is_bonus {
+    if item.series.is_none()
+        || item.is_extra
+        || item.is_bonus
+        || (!item.is_music()
+            && (item.season.is_none()
+                || item.episode.is_none()
+                || item.numbering_conflict.is_some()))
+    {
         return vec![item.id.clone()];
     }
     let key = item.show_key();
@@ -33,6 +44,10 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
             playable(m)
                 && !m.is_extra
                 && !m.is_bonus
+                && (m.is_music()
+                    || (m.season.is_some()
+                        && m.episode.is_some()
+                        && m.numbering_conflict.is_none()))
                 && m.is_music() == item.is_music()
                 && m.show_key() == key
         })
@@ -44,6 +59,69 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
         .into_iter()
         .map(|i| items[i].id.clone())
         .collect()
+}
+
+fn season_queue(item: &MediaItem, items: &[MediaItem]) -> Option<QueueSelection> {
+    let name = if item.is_music() {
+        item.series.clone()?
+    } else {
+        format!("{} · Season {}", item.series.as_ref()?, item.season?)
+    };
+    let by_id: HashMap<_, _> = items.iter().map(|m| (m.id.as_str(), m)).collect();
+    let ids = siblings(item, items)
+        .into_iter()
+        .filter(|id| {
+            item.is_music()
+                || by_id
+                    .get(id.as_str())
+                    .is_some_and(|m| m.season == item.season)
+        })
+        .collect();
+    Some(QueueSelection::Season { name, ids })
+}
+
+impl Playback {
+    fn neighbor(&mut self, direction: i32, by_id: &HashMap<&str, &MediaItem>) -> Option<usize> {
+        let available = |id: &str| by_id.get(id).is_some_and(|m| playable(m));
+        let regular = |id: &str| available(id) && (self.queue || by_id[id].season != Some(0));
+        if self.shuffle
+            && let Some(item) = &self.current
+        {
+            let scope = if self.queue { "queue" } else { "show" };
+            // Specials remain selectable in the episode list. A random round
+            // uses regular episodes from all seasons whenever any are available.
+            let have_regular = !self.queue && self.ids.iter().any(|id| regular(id));
+            let eligible = |id: &str| {
+                if have_regular {
+                    regular(id)
+                } else {
+                    available(id)
+                }
+            };
+            let id = if direction == 1 {
+                self.order
+                    .next(scope, &item.id, &self.ids, self.loop_all, eligible)
+            } else {
+                self.order.previous(scope, &item.id, &self.ids, eligible)
+            }?;
+            return self.ids.iter().position(|s| s == &id);
+        }
+        queues::step(&self.ids, self.index, direction, available).or_else(|| {
+            if !self.loop_all {
+                return None;
+            }
+            let start = if direction > 0 {
+                None
+            } else {
+                Some(self.ids.len())
+            };
+            // Loop all with a single video replays immediately. It must not
+            // offer itself on an up-next card or enable a redundant Next.
+            queues::step(&self.ids, start, direction, regular)
+                .or_else(|| queues::step(&self.ids, start, direction, available))
+                .filter(|&i| Some(i) != self.index)
+        })
+    }
 }
 
 impl Shell {
@@ -250,81 +328,107 @@ impl Shell {
         self.update_controls(cx);
     }
 
-    fn neighbor(&mut self, direction: i32) -> Option<usize> {
-        let state = &mut self.playback;
-        let available = |id: &str| self.items.iter().any(|m| m.id == id && playable(m));
-        if state.shuffle
-            && let Some(item) = &state.current
-        {
-            let scope = if state.queue { "queue" } else { "show" };
-            let id = if direction == 1 {
-                state
-                    .order
-                    .next(scope, &item.id, &state.ids, state.loop_all, available)
-            } else {
-                state.order.previous(scope, &item.id, &state.ids, available)
-            }?;
-            return state.ids.iter().position(|s| s == &id);
-        }
-        queues::step(&state.ids, state.index, direction, available).or_else(|| {
-            if !state.loop_all {
-                return None;
-            }
-            if direction == 1 {
-                queues::step(&state.ids, None, 1, available)
-            } else {
-                queues::step(&state.ids, Some(state.ids.len()), -1, available)
-            }
-        })
-    }
-
     pub(super) fn update_controls(&mut self, cx: &mut Context<Self>) {
         let room = self.playback.room;
         let control = !room || self.rooms.read(cx).can_control();
         let host = room && self.rooms.read(cx).is_host();
         let can_step = !room || self.rooms.read(cx).streaming();
-        let previous = can_step && self.neighbor(-1).is_some();
-        let next = if can_step { self.neighbor(1) } else { None };
+        let by_id: HashMap<_, _> = self.items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let previous = can_step && self.playback.neighbor(-1, &by_id).is_some();
+        let next = if can_step {
+            self.playback.neighbor(1, &by_id)
+        } else {
+            None
+        };
         let upcoming = next
             .and_then(|i| self.item(&self.playback.ids[i]))
             .map(|m| {
                 (
                     m.shown_title().to_owned(),
-                    m.episode_display_title(),
+                    if let Some(season) = m.season {
+                        format!("Season {season} · {}", m.episode_display_title())
+                    } else {
+                        m.episode_display_title()
+                    },
                     m.artwork().map(PathBuf::from),
                 )
             });
         let state = &self.playback;
-        let rows: Vec<(String, bool)> = state
+        let series = state
+            .current
+            .as_ref()
+            .filter(|m| {
+                !m.is_extra
+                    && !m.is_bonus
+                    && (m.is_music() || (m.episode.is_some() && m.season.is_some()))
+            })
+            .and_then(|m| m.series.clone());
+        let current = state
+            .index
+            .filter(|&i| state.ids.get(i) == state.current.as_ref().map(|m| &m.id));
+        let rows: Vec<QueueRow> = state
             .ids
             .iter()
-            .map(|id| {
-                self.item(id)
-                    .map(|m| (m.queue_title(), playable(m)))
-                    .unwrap_or_else(|| ("Unavailable".into(), false))
+            .enumerate()
+            .map(|(i, id)| {
+                let Some(m) = by_id.get(id.as_str()) else {
+                    return QueueRow {
+                        title: "Unavailable".into(),
+                        ..Default::default()
+                    };
+                };
+                let title = if state.queue || series.is_none() {
+                    m.queue_title()
+                } else if m.is_music() {
+                    m.episode_display_title()
+                } else {
+                    format!(
+                        "S{} · {}",
+                        m.season.unwrap_or_default(),
+                        m.episode_display_title()
+                    )
+                };
+                QueueRow {
+                    title,
+                    available: playable(m),
+                    done: if state.queue {
+                        state.index.is_some_and(|cursor| cursor > i)
+                    } else {
+                        m.watched
+                    },
+                    number: if state.queue {
+                        Some(i as i32 + 1)
+                    } else {
+                        m.episode
+                    },
+                    minutes: m.runtime_minutes,
+                }
             })
             .collect();
-        let section = if state.queue {
-            "Queue".to_string()
-        } else {
-            state
-                .current
-                .as_ref()
-                .and_then(|m| m.season)
-                .map(|n| format!("Season {n}"))
-                .unwrap_or_default()
-        };
-        let detail = if let Some(index) = state.index {
-            format!("{section}  {} / {}", index + 1, state.ids.len())
-        } else {
-            section
-        };
         if host {
-            let titles = rows.iter().map(|(title, _)| title.clone()).collect();
+            let titles = rows.iter().map(|row| row.title.clone()).collect();
             self.rooms.update(cx, |r, cx| r.publish_queue(titles, cx));
         }
+        let queues = self.queues.read(cx);
+        let data = QueueData {
+            rows,
+            current,
+            choices: queues.player_choices(),
+            active: if state.queue {
+                queues.active_id()
+            } else {
+                None
+            },
+            series,
+            season: state.current.as_ref().and_then(|m| m.season),
+            music: state.current.as_ref().is_some_and(MediaItem::is_music),
+            playing_in_queue: state
+                .current
+                .as_ref()
+                .is_some_and(|m| state.ids.contains(&m.id)),
+        };
         self.player.update(cx, |p, cx| {
-            p.set_queue(rows, detail, state.index, state.queue, cx);
+            p.set_queue(data, cx);
             p.set_episode_action(
                 state
                     .current
@@ -357,30 +461,47 @@ impl Shell {
             return;
         }
         let room = self.rooms.read(cx);
-        let (members, voice, muted, shared) = (
-            room.members(),
-            room.in_voice(),
-            room.muted(),
-            room.shared_controls_enabled(),
-        );
+        let members = room.members();
+        let shared = room.shared_controls_enabled();
+        let voice = crate::player::VoiceStatus {
+            joined: room.in_voice(),
+            joining: room.joining_voice(),
+            muted: room.muted(),
+            others: room.other_voice_count(),
+        };
         let (control, host) = (room.can_control(), room.is_host());
         let (audio, subtitles) = room.tracks();
         let (assets, active) = (room.subtitle_assets(), room.subtitle_asset());
         let tracks_enabled = room.can_change_tracks();
         let (quality, choices) = (room.quality(), room.quality_choices());
+        let offer = room.quality_offer();
+        let notices = room.notices();
+        let player = self.player.read(cx);
+        let buffered = room.buffered_until_ms(player.position_ms(), player.duration_ms());
         let queue = (!host).then(|| {
             room.queue_titles()
                 .iter()
-                .map(|title| (title.clone(), false))
+                .map(|title| QueueRow {
+                    title: title.clone(),
+                    ..Default::default()
+                })
                 .collect()
         });
         self.player.update(cx, |p, cx| {
             p.set_room_permissions(control, host, cx);
-            p.set_room_status(members, voice, muted, shared, cx);
+            p.set_room_status(members, voice, shared, cx);
+            p.set_room_progress(notices, buffered, cx);
             p.set_room_tracks(audio, subtitles, tracks_enabled, assets, active, cx);
-            p.set_room_quality(quality, choices, cx);
+            p.set_room_quality(quality, choices, offer, cx);
             if let Some(rows) = queue {
-                p.set_queue(rows, "Queue".to_owned(), None, true, cx);
+                p.set_queue(
+                    QueueData {
+                        rows,
+                        active: Some(String::new()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
             }
         });
     }
@@ -389,7 +510,8 @@ impl Shell {
         if self.playback.room && !self.rooms.read(cx).streaming() {
             return false;
         }
-        let Some(index) = self.neighbor(direction) else {
+        let by_id: HashMap<_, _> = self.items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let Some(index) = self.playback.neighbor(direction, &by_id) else {
             return false;
         };
         let Some(item) = self.item(&self.playback.ids[index]).cloned() else {
@@ -446,6 +568,84 @@ impl Shell {
         self.reload(false, None, window, cx);
     }
 
+    fn queue_request(
+        &mut self,
+        request: &QueueRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playback.room && !self.rooms.read(cx).streaming() {
+            return;
+        }
+        let Some(playing) = self.playback.current.as_ref() else {
+            return;
+        };
+        let selection = match request {
+            QueueRequest::Refresh => {
+                let choices = self.queues.read(cx).player_choices();
+                self.player
+                    .update(cx, |p, cx| p.refresh_queue_choices(choices, cx));
+                return;
+            }
+            QueueRequest::Mode(true) => QueueSelection::Last,
+            QueueRequest::Mode(false) => QueueSelection::Off,
+            QueueRequest::Choose(id) => QueueSelection::Saved(id.clone()),
+            QueueRequest::CreateSeason => {
+                let Some(choice) = season_queue(playing, &self.items) else {
+                    return;
+                };
+                choice
+            }
+            QueueRequest::Edit(id, change) => {
+                if self.playback.queue
+                    && !self.queues.update(cx, |q, cx| {
+                        q.edit_player_queue(id, *change, &playing.id, cx)
+                    })
+                {
+                    self.player.update(cx, |p, cx| {
+                        p.queue_error(
+                            "Could not update the queue. Reopen Queues and try again.".into(),
+                            cx,
+                        )
+                    });
+                }
+                return;
+            }
+            QueueRequest::Add(index) => {
+                if let Some(id) = self.playback.ids.get(*index) {
+                    self.queues
+                        .update(cx, |q, cx| q.offer_add(vec![id.clone()], window, cx));
+                }
+                return;
+            }
+        };
+        let off = matches!(selection, QueueSelection::Off);
+        let switched = self.queues.update(cx, |q, cx| {
+            q.switch_player_queue(selection, &playing.id, cx)
+        });
+        match switched {
+            Ok(Some((ids, index))) => {
+                let (ids, index) = if off {
+                    let ids = siblings(playing, &self.items);
+                    let index = ids.iter().position(|id| id == &playing.id);
+                    (ids, index)
+                } else {
+                    (ids, index)
+                };
+                let state = &mut self.playback;
+                state.queue = !off;
+                state.ids = ids;
+                state.index = index;
+                state.order.reset();
+                self.update_controls(cx);
+            }
+            Ok(None) => {}
+            Err(e) => self.player.update(cx, |p, cx| {
+                p.queue_error(format!("Could not switch queues. {e}"), cx)
+            }),
+        }
+    }
+
     pub(super) fn player_event(
         &mut self,
         _: &Entity<Player>,
@@ -465,11 +665,14 @@ impl Shell {
                 self.shutdown(cx);
                 window.remove_window();
             }
+            Completed => self.save_playback(true, cx),
             Ended => {
-                self.save_playback(true, cx);
-                if !self.advance(1, window, cx) {
-                    self.finished(window, cx);
-                }
+                self.advance(1, window, cx);
+            }
+            QueueRequest(request) => self.queue_request(request, window, cx),
+            RoomLibrary => {
+                self.navigate(Page::Rooms, window, cx);
+                self.rooms.update(cx, |r, cx| r.browse_shared(cx));
             }
             PlayIndex(i) => {
                 if (!self.playback.room || self.rooms.read(cx).streaming())
@@ -503,6 +706,9 @@ impl Shell {
                 duration_ms,
                 paused,
             } => {
+                if self.playback.room {
+                    self.rooms.update(cx, |r, _| r.set_duration(*duration_ms));
+                }
                 let changed = self.playback.position != Some((*position_ms, *duration_ms));
                 self.playback.position = Some((*position_ms, *duration_ms));
                 if changed
@@ -563,6 +769,7 @@ impl Shell {
                 .rooms
                 .update(cx, |r, cx| r.add_subtitle(path.clone(), cx)),
             Quality(id) => self.rooms.update(cx, |r, cx| r.set_quality(id, cx)),
+            AnswerQuality(switch) => self.rooms.update(cx, |r, cx| r.answer_quality(*switch, cx)),
             LeaveRoom => self.rooms.update(cx, |r, cx| r.leave(cx)),
             CopyInvite => self.rooms.update(cx, |r, cx| r.copy_invite(cx)),
             SharedControls(shared) => self
@@ -652,7 +859,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaItem, siblings};
+    use super::{MediaItem, Playback, QueueSelection, season_queue, siblings};
     fn episode(id: &str, number: i32) -> MediaItem {
         MediaItem {
             id: id.into(),
@@ -688,5 +895,52 @@ mod tests {
         assert_eq!(siblings(&files[5], &files), ["extra"]);
         let variants = [episode("alt", 1), episode("default", 1), episode("next", 2)];
         assert_eq!(siblings(&variants[1], &variants), ["default", "next"]);
+    }
+
+    #[test]
+    fn season_queue_is_distinct_from_the_whole_show_and_skips_ambiguous_numbers() {
+        let mut second = episode("season2", 1);
+        second.season = Some(2);
+        let mut unknown = episode("conflict", 3);
+        unknown.numbering_conflict = Some("uncertain".into());
+        let items = [episode("first", 1), episode("second", 2), second, unknown];
+        assert_eq!(siblings(&items[0], &items), ["first", "second", "season2"]);
+        let Some(QueueSelection::Season { name, ids }) = season_queue(&items[0], &items) else {
+            panic!("missing season")
+        };
+        assert_eq!(name, "Test · Season 1");
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(siblings(&items[3], &items), ["conflict"]);
+    }
+    #[test]
+    fn random_rounds_and_loop_all_start_with_regular_episodes_except_in_saved_queues() {
+        let mut special = episode("special", 1);
+        special.season = Some(0);
+        let mut later = episode("later", 1);
+        later.season = Some(2);
+        let items = [special, episode("first", 1), later];
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut state = Playback {
+            ids: items.iter().map(|m| m.id.clone()).collect(),
+            current: Some(items[1].clone()),
+            index: Some(1),
+            shuffle: true,
+            ..Default::default()
+        };
+        assert_eq!(state.neighbor(1, &by_id), Some(2));
+        state.current = Some(items[2].clone());
+        state.index = Some(2);
+        assert_eq!(state.neighbor(-1, &by_id), Some(1));
+        assert_eq!(state.neighbor(1, &by_id), None);
+        state.loop_all = true;
+        assert_eq!(state.neighbor(1, &by_id), Some(1));
+        state.shuffle = false;
+        assert_eq!(state.neighbor(1, &by_id), Some(1));
+        state.queue = true;
+        assert_eq!(state.neighbor(1, &by_id), Some(0));
+        state.ids = vec!["later".into()];
+        state.index = Some(0);
+        assert_eq!(state.neighbor(1, &by_id), None);
+        assert_eq!(state.neighbor(-1, &by_id), None);
     }
 }

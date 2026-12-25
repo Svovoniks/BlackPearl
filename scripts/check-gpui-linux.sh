@@ -2,6 +2,7 @@
 # Exercise the real app and capture scaled renders without connecting to a
 # desktop session, library, media server, metadata provider or room service.
 set -euo pipefail
+unset BLACKPEARL_SENTRY_DSN
 cd "$(dirname "$0")/.."
 project=src/BlackPearl.Gpui
 if [[ ${1:-} != --on-display ]]; then
@@ -88,6 +89,7 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     move 64 316; xdotool mousedown 1; move 64 134; sleep 0.25
     xdotool mouseup 1; capture dragged
     click 32 32; click 74 788; capture settings
+    click 314 113; move 215 338; capture about
     click 480 72; capture downloads
     click 282 224; click 282 424; click 430 344; capture countdown
     click 590 72; capture profile
@@ -115,7 +117,10 @@ assert not rows.execute("select value from settings where key='gpui-follow-deskt
 rules = json.loads(rows.execute("select value from settings where key='subtitleLanguageRules'").fetchone()[0])
 assert rules == [dict(audioLanguage=code, languages=[]) for code in ('en', 'fr')], rules
 screens = list(root.glob('*.png'))
-assert len(screens)==18
+assert len(screens)==19
+events = [json.loads(line) for line in (root / 'logs' / 'diagnostics.jsonl').read_text().splitlines()]
+assert any(e["kind"] == "app.ready" for e in events)
+assert all(str(root) not in json.dumps(e) for e in events)
 # WPF paints the brand and page heading on the same 36 DIP baseline.
 # Sample the letters without descenders. Fallback fonts and hinting can
 # move the final row of ink one physical pixel either way.
@@ -308,6 +313,38 @@ drag_thumb() {
 click 74 92; move 222 380; capture shelf
 click 1216 667; move 222 380; capture shelf-next
 click 74 176; move 222 380; capture grid
+# Export one movie, then lock only the two selected cards.
+move 326 355; xdotool click 3; capture movie-menu
+xdotool key --delay 130 End Up Return; sleep 0.5
+xdotool keydown ctrl; click 326 355; click 532 355; xdotool keyup ctrl
+move 327 395; xdotool click 3; capture multi-menu
+xdotool key --delay 130 End Up Up Up Return; sleep 0.7
+python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys, xml.etree.ElementTree as ET
+root = pathlib.Path(sys.argv[1])
+rows = sqlite3.connect(root / 'library.db')
+locked = rows.execute("select id from media where json_extract(json,'$.metadataLocked')=1").fetchall()
+assert sorted(locked) == [('m0',),('m9',)], locked
+nfo = root.parent / 'populated' / 'm0.nfo'
+assert ET.parse(nfo).findtext('title') == 'Harbour 1'
+print('Verified NFO export and two-card lock.')
+PY
+xdotool key Escape; move 222 380
+# A long queue submenu flips up to fit. Select the first item with the
+# mouse, then verify that Left returns to the parent menu with the keyboard.
+move 326 230; xdotool click 3; sleep 0.35
+move 388 315; capture queue-hover
+click 566 28; move 214 212; sleep 0.4
+move 326 228; xdotool click 3; sleep 0.35
+xdotool key --delay 150 Home Down Down Right; capture keyboard-queue
+xdotool key --delay 150 Left Escape; move 222 380; capture closed-queue
+python3 - "$data" <<'PY'
+import json, pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db')
+queues = json.loads(db.execute("select value from settings where key='queues'").fetchone()[0])
+assert queues[0]['mediaIds'] == [f'm{i}' for i in range(24)] + ['m0']
+assert all(len(q['mediaIds']) == 24 for q in queues[1:])
+PY
 drag_thumb 1271 190 810; capture grid-end
 click 74 232; move 222 380; capture queues
 drag_thumb 1243 190 810; capture queues-end

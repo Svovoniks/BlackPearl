@@ -146,6 +146,36 @@ impl Shell {
         .detach();
     }
 
+    fn edit_metadata(
+        &mut self,
+        ids: Vec<String>,
+        edit: crate::browse::MetadataEdit,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let library = self.library.clone();
+        let save = cx
+            .background_executor()
+            .spawn(async move { edit.save(&library, &ids).map(|()| ids) });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = save.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                match saved {
+                    Ok(ids) => {
+                        s.reload(false, None, w, cx);
+                        if matches!(edit, crate::browse::MetadataEdit::Numbering(_)) {
+                            s.lookup
+                                .update(cx, |lookup, cx| lookup.refresh_numbering(ids, cx));
+                        }
+                    }
+                    Err(error) => s.status = format!("Could not save metadata. {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn store_edits(&mut self, changes: Vec<MediaItem>, window: &Window, cx: &mut Context<Self>) {
         let db = self.library.clone();
         let write = cx.background_executor().spawn(async move {
@@ -265,6 +295,7 @@ impl Shell {
             JoinRoom => self.join_from_welcome(window, cx),
             AddTitle(query) => self.add_title(query.clone(), window, cx),
             BackdropChanged => {}
+            EditMetadata(ids, edit) => self.edit_metadata(ids.clone(), *edit, window, cx),
             SaveItems(changes) => self.store_edits(changes.clone(), window, cx),
             Version(key, value) => match self.library.set_setting(key, value) {
                 Ok(()) => self.reload(false, None, window, cx),
@@ -281,6 +312,24 @@ impl Shell {
                 if let Some(item) = self.item(id).cloned() {
                     self.acquisition
                         .update(cx, |a, cx| a.follow(item, window, cx));
+                }
+            }
+            ExportNfo(id) => {
+                if let Some(item) = self.item(id).cloned() {
+                    let write = cx
+                        .background_executor()
+                        .spawn(async move { item.export_nfo() });
+                    cx.spawn(async move |this, cx| {
+                        let result = write.await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.status = match result {
+                                Ok(()) => "NFO metadata saved beside the video.".into(),
+                                Err(e) => format!("Could not save NFO metadata. {e}"),
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
             }
             FixMatch(id) => {
@@ -307,6 +356,10 @@ impl Shell {
                 .update(cx, |r, cx| r.edit_queue(edit.clone(), cx)),
             QueueEvent::OpenFolders => self.folders(window, cx),
             QueueEvent::Status(s) => self.status = s.clone(),
+            QueueEvent::Dismissed if self.page == Page::Player => {
+                self.player
+                    .update(cx, |player, cx| player.focus(window, cx));
+            }
             QueueEvent::Dismissed => window.focus(&self.focus, cx),
             QueueEvent::Play(ids, index) => self.play_list(ids.clone(), *index, true, window, cx),
             QueueEvent::Changed(ids, index) => {

@@ -103,10 +103,24 @@ fn expire(row: &mut Value, cutoff: i64) -> bool {
     true
 }
 
+/// Do not copy downloaded values into permanent files or back into a new match.
+pub(super) fn local_copy(item: &MediaItem) -> Result<MediaItem> {
+    let mut value = serde_json::to_value(item)?;
+    expire(&mut value, i64::MAX);
+    ensure!(
+        value["tmdbFields"].as_object().is_none_or(|m| m.is_empty()),
+        "This title has unrecognized metadata snapshots."
+    );
+    Ok(serde_json::from_value(value)?)
+}
+
 fn sweep_database(db: &mut Connection, now: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let cutoff = now - LIMIT;
     for table in ["media", "shows", "seasons"] {
+        if !tx.table_exists(None, table)? {
+            continue;
+        }
         let mut stmt = tx.prepare(&format!(
             "SELECT id,json FROM {table} WHERE json_type(json,'$.tmdbFields')='object'"
         ))?;
@@ -127,6 +141,9 @@ fn sweep_database(db: &mut Connection, now: i64) -> Result<()> {
         for (id, json) in expired {
             update.execute(params![id, json])?;
         }
+    }
+    if !tx.table_exists(None, "settings")? {
+        return Ok(tx.commit()?);
     }
     let settings = tx.prepare("SELECT key,value FROM settings WHERE key GLOB 'wanted:*' OR key='metadata-outstanding-v2'")?
         .query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -163,6 +180,22 @@ fn sweep_database(db: &mut Connection, now: i64) -> Result<()> {
 fn clean_cache(root: &Path) {
     // Limit deletion to app-owned cache names. Never follow a symlink out of
     // the profile or use an artwork path supplied by a media record or NFO.
+    for name in [
+        "metadata-fetch-report.json",
+        "metadata-identity-repair-v1.json",
+        "grouping-repair-v1.json",
+    ] {
+        let path = root.join(name);
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && metadata.is_file()
+            && metadata.modified().is_ok_and(|t| {
+                t.elapsed()
+                    .is_ok_and(|age| age.as_millis() >= LIMIT as u128)
+            })
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
     static POSTER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"^(?:(?:tv|movie)-\d+(?:-s\d+(?:-e\d+)?)?-w(?:500|780)-[A-Fa-f0-9]{12}(?:-[A-Fa-f0-9]{32})?\.jpg|tmdb-url-[A-Fa-f0-9]{64}(?:-[A-Fa-f0-9]{32})?\.(?:jpg|png)|gpui-[A-Fa-f0-9]{32}\.(?:jpg|png|ref))$").unwrap()
@@ -195,7 +228,7 @@ fn clean_cache(root: &Path) {
 }
 
 impl Library {
-    pub(super) fn expire_metadata(&self, db: &mut Connection) -> Result<()> {
+    pub(crate) fn expire_metadata(&self, db: &mut Connection) -> Result<()> {
         let mut last = self
             .retention_checked
             .lock()
@@ -204,7 +237,26 @@ impl Library {
         if (0..3_600_000).contains(&(now - *last)) {
             return Ok(());
         }
+        if *last == 0 {
+            repair::import(self, db)?;
+        }
         sweep_database(db, now)?;
+        for backup in repair::BACKUPS {
+            let path = self.root.join(backup);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && let Ok(mut copy) = Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+            {
+                // Older backups may predate hierarchy tables. An unavailable
+                // backup should never prevent access to the active library.
+                let _ = copy.busy_timeout(std::time::Duration::ZERO);
+                let _ =
+                    repair::track_legacy(&mut copy).and_then(|()| sweep_database(&mut copy, now));
+            }
+        }
         clean_cache(&self.root);
         *last = now;
         Ok(())

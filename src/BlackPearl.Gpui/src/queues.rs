@@ -18,6 +18,8 @@ mod artwork;
 mod catalog;
 mod menus;
 mod picker;
+mod player;
+pub(crate) use player::{QueueChange, QueueSelection};
 mod playback;
 mod room;
 mod view;
@@ -138,8 +140,11 @@ fn persist(
     );
     if let Some(saved) = updated {
         store::put(&tx, "queues", &serde_json::to_string(saved)?)?;
-    } else {
-        store::put(&tx, "lastQueue", active.unwrap_or_default())?;
+    }
+    // Turning the queue off must preserve the last choice for the player's
+    // two-way switch. Creating and switching to a season is a single write.
+    if let (Some(id), Some(_)) = (active, playback) {
+        store::put(&tx, "lastQueue", id)?;
     }
     store::put(&tx, "activeQueue", active.unwrap_or_default())?;
     if let Some((ids, position)) = playback {
@@ -330,6 +335,33 @@ impl Queues {
             self.open_offer(ids, window, cx);
         } else {
             status(cx, "Close the shared library to add local videos.");
+        }
+    }
+
+    pub fn local_choices(&self) -> Option<&[SavedQueue]> {
+        (self.host.is_none() && self.error.is_none()).then_some(self.saved.as_slice())
+    }
+
+    pub fn add_from_catalog(
+        &mut self,
+        destination: Option<String>,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The available queues may have changed while the submenu was open.
+        if self.local_choices().is_none() || ids.is_empty() {
+            self.offer_add(ids, window, cx);
+        } else if let Some(id) = destination {
+            if !self.saved.iter().any(|queue| queue.id == id) {
+                status(cx, "That queue is no longer available.");
+                return;
+            }
+            self.append(Some(id), String::new(), ids, cx);
+        } else {
+            self.offer = Some(ids);
+            self.prompt(Prompt::WithVideos, window, cx);
+            cx.notify();
         }
     }
 

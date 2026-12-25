@@ -85,6 +85,7 @@ macro_rules! pattern {
     };
 }
 
+pub(super) mod model;
 pattern!(SPACES, r"[\s._]+");
 pattern!(GROUPS, r"\[([^\]]*)\]|\{[^}]*\}");
 pattern!(
@@ -94,19 +95,33 @@ pattern!(
 pattern!(YEAR, r"(?:(?:18[89]|19\d|20\d)\d)");
 pattern!(
     SEASON_DIR,
-    r"(?i)(?:^|[\s._-])(?:(?:season|сезон|s|t)[ ._-]*(\d{1,4})|(\d{1,3})[ ._-]*сезон|(?:specials|спецвыпуски))\b"
+    r"(?i)(?:^|[\s._-])(?:(?:season|сезон|saison|temporada|staffel|stagione|s|t)[ ._-]*(\d{1,4})|(\d{1,3})[ ._-]*(?:сезон|sezon)|(?:specials|спецвыпуски))\b"
 );
 pattern!(
     SEASON_EP,
-    r"(?i)(?:^|[\s._(\[-])(?:s(?:eason)?[ ._-]*(\d{1,4})[ ._-]*(?:e(?:p(?:isode)?)?|серия|x)[ ._-]*|(\d{1,2})[xх]|(\d{1,2})[ ._-]*сезон[ ._-]*)(\d{1,4})(?:[ ._]*(?:e|[-–][ ._-]*e?)(\d{1,4}))?(?:v\d+)?(?:[ ._-]*серия)?(?:\b|_|WEB-DL)"
+    r"(?i)(?:^|[\s._(\[-])(?:(?:s(?:eason)?|с|saison|temporada|staffel|stagione|сезон)[ ._-]*(\d{1,4})[ ._-]*(?:e(?:p(?:isode|isodio)?)?|серия|э|épisode|cap[ií]tulo|folge|xe?)[ ._-]*|(\d{1,2})[xх]|(\d{1,2})[ ._-]*сезон[ ._-]*)(\d{1,4})(?:v\d+)?(?:[ ._-]*серия)?(?:\b|_|WEB-DL|([ex]\d))"
 );
 pattern!(
     EP,
-    r"(?i)(?:^|[\s._(\[-])(?:e(?:p(?:isode)?)?|серия|эпизод|odcinek|第|№)[ ._-]*(\d{1,4})(?:[ ._-]*(?:e|[-–][ ._-]*e?)(\d{1,4}))?(?:v\d+)?(?:of\d+|話)?(?:\b|_)"
+    r"(?i)(?:^|[\s._(\[-])(?:e(?:p(?:isode)?)?|серия|эпизод|odcinek|第|№|#)[ ._#-]*(\d{1,4})(?:v\d+)?(?:of\d+|話)?(?:\b|_|([ex]\d))"
 );
 pattern!(
+    CONTINUATION,
+    r"(?i)^[ ._]*(-)?([ ._]*)((?:s(\d{1,2})[ ._-]*e|(\d{1,2})x|e(?:p(?:isode)?)?|x))?[ ._]*(\d{1,4})(?:v\d+)?(?:\b|_|[ex]\d)"
+);
+pattern!(
+    BARE_TITLED,
+    r"(?i)(?:[ ._]+|\s*-\s*)\(?(\d{2,3})\)?(?:[ ._-]+серия)?[ ._-]+(\pL)"
+);
+pattern!(PART_DIR, r"(?i)^part\s*([0-9]{1,4})$");
+pattern!(BRACKET_RANGE, r"^\d{1,3}-\d{1,3}$");
+pattern!(
     DATE,
-    r"(?:^|[\s._-])((?:19|20)\d\d)[ ._-](0[1-9]|1[012])[ ._-]([012]\d|3[01])(?:\b|_)"
+    r"(?:^|[\s._-])((?:19|20)\d\d)[ ._-]?(0[1-9]|1[012])[ ._-]?([012]\d|3[01])(?:\b|_)"
+);
+pattern!(
+    LOCAL_DATE,
+    r"(?:^|[\s._-])([012]\d|3[01])[ ._-](0[1-9]|1[012])[ ._-]((?:19|20)\d\d)(?:\b|_)"
 );
 pattern!(
     DASH,
@@ -153,7 +168,7 @@ pattern!(
 pattern!(WEBSITE, r"(?i)^www\.[^ ]+\s*-\s*");
 pattern!(
     GROUP_NUMBER,
-    r"(?i)^(?:(?:s\d{1,4})?(?:e(?:p)?\d{1,4})|s\d{1,4})$"
+    r"(?i)^(?:(?:s\d{1,4})?(?:e(?:p)?\d{1,4})|s\d{1,4}|\d{1,2}x\d{1,3})$"
 );
 pattern!(PAIRED_TAGS, r"\[(\d{1,2})\]\[(\d{2,3})\]");
 pattern!(RANGE_FOLDER, r"\s*\(\d{1,4}[-–]\d{1,4}\)\s*$");
@@ -280,7 +295,8 @@ fn title_and_year(s: &str) -> (String, Option<i32>) {
 // Keep bracketed episode and date tokens while discarding checksums, uploader
 // names, languages and codec tags. Some releases put every word in brackets.
 pub(super) fn prepare(raw: &str) -> String {
-    let raw = WEBSITE.replace(raw, "");
+    let raw = raw.replace(['–', '—', '−'], "-");
+    let raw = WEBSITE.replace(&raw, "");
     let raw = LEADING_DISC.replace(&raw, "");
     let raw = PAIRED_TAGS.replace(&raw, |c: &regex::Captures| {
         format!(" S{}E{} ", &c[1], &c[2])
@@ -292,7 +308,9 @@ pub(super) fn prepare(raw: &str) -> String {
         if GROUP_NUMBER.is_match(token) || (token.len() == 4 && year_at(token).is_some()) {
             return format!(" {token} ");
         }
-        if token.len() <= 3 && !token.is_empty() && token.bytes().all(|c| c.is_ascii_digit()) {
+        if BRACKET_RANGE.is_match(token)
+            || token.len() <= 3 && !token.is_empty() && token.bytes().all(|c| c.is_ascii_digit())
+        {
             return format!(" - {token} ");
         }
         if all_brackets
@@ -351,12 +369,15 @@ fn bonus_kind(name: &str) -> Option<String> {
 
 #[derive(Default)]
 struct Reading {
+    clip: bool,
+    half: Option<String>,
     title: String,
     season: Option<i32>,
     episode: Option<i32>,
     end: Option<i32>,
     subtitle: Option<String>,
     air_date: Option<String>,
+    conflict: Option<String>,
 }
 
 fn number(cap: &regex::Captures, idx: usize) -> Option<i32> {
@@ -398,33 +419,127 @@ fn reading(
         end,
         subtitle: subtitle(suffix),
         air_date: None,
+        conflict: None,
+        clip: false,
+        half: None,
     }
+}
+
+const CROSS_SEASON: &str =
+    "This file contains episodes from multiple seasons. Split it or correct its numbering.";
+const INVALID_RANGE: &str = "This file has non-contiguous or invalid episode numbering. Correct its numbering before matching.";
+
+// A space after a bare dash starts a title ("E07 - 42"). An explicit
+// marker can span a space, and a list without a dash must be consecutive.
+fn continued(s: &str, c: &regex::Captures, season: Option<i32>, group: usize) -> Reading {
+    let marker = c.get(0).unwrap();
+    let first = number(c, group).unwrap_or(0);
+    let mut result = reading(s, marker, season, Some(first), None);
+    let mut pos = c.get(group + 1).map_or(marker.end(), |m| m.start());
+    while let Some(next) = CONTINUATION.captures(&s[pos..]) {
+        let dashed = next.get(1).is_some();
+        if next.get(3).is_none() && (!dashed || !next[2].is_empty()) {
+            break;
+        }
+        let Some(n) = number(&next, 6) else {
+            break;
+        };
+        if (1880..=2099).contains(&n) || matches!(n, 480 | 576 | 720 | 1080 | 2160 | 4320) {
+            break;
+        }
+        let previous = result.end.unwrap_or(first);
+        if number(&next, 4)
+            .or_else(|| number(&next, 5))
+            .is_some_and(|s| s != season.unwrap_or(1))
+        {
+            result.conflict = Some(CROSS_SEASON.into());
+        } else if n <= previous || n - first >= 100 || (!dashed && n != previous + 1) {
+            result.conflict = Some(INVALID_RANGE.into());
+        } else {
+            result.end = Some(n);
+        }
+        pos += next.get(6).unwrap().end();
+    }
+    if result.conflict.is_some() {
+        result.end = None;
+    }
+    result.subtitle = subtitle(&s[pos..]);
+    result
+}
+
+fn other_date(s: &str) -> Option<(regex::Match<'_>, String, &'static str)> {
+    pattern!(
+        WORDS,
+        r"(?i)(?:^|[\s._-])(?:([0-9]{1,2})(?:st|nd|rd|th)?[ ._-]([a-z]{3,9})\.?|([a-z]{3,9})\.?[ ._-]([0-9]{1,2})(?:st|nd|rd|th)?),?[ ._-]((?:19|20)[0-9]{2})\b"
+    );
+    pattern!(
+        AMERICAN,
+        r"(?:^|[\s_])([01]?[0-9])[./-]([0-3]?[0-9])[./-]([0-9]{2})\b"
+    );
+    for c in WORDS.captures_iter(s) {
+        let day = number(&c, 1).or_else(|| number(&c, 4))?;
+        let month = c.get(2).or_else(|| c.get(3))?.as_str().to_ascii_lowercase();
+        if let Some(index) = [
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+        ]
+        .iter()
+        .position(|m| m == &month || m[..3] == month || month == "sept" && *m == "september")
+            && let Some(date) =
+                chrono::NaiveDate::from_ymd_opt(number(&c, 5)?, index as u32 + 1, day as u32)
+        {
+            return Some((c.get(0)?, date.to_string(), "words"));
+        }
+    }
+    for c in AMERICAN.captures_iter(s) {
+        let year = number(&c, 3)?;
+        let year = if year > 40 { 1900 + year } else { 2000 + year };
+        if let Some(date) =
+            chrono::NaiveDate::from_ymd_opt(year, number(&c, 1)? as u32, number(&c, 2)? as u32)
+        {
+            return Some((c.get(0)?, date.to_string(), "short"));
+        }
+    }
+    None
 }
 
 fn read(s: &str, numbered: bool, fansub: bool) -> Reading {
     if let Some(c) = SEASON_EP.captures(s) {
         let season = (1..4).find_map(|i| number(&c, i));
-        let episode = number(&c, 4);
-        let marker = c.get(0).unwrap();
-        let mut r = reading(s, marker, season, episode, number(&c, 5));
-        if let Some(extra) = SEASON_EP.captures(&s[marker.end()..])
-            && (1..4).find_map(|i| number(&extra, i)) == season
-        {
-            r.end = number(&extra, 4).filter(|n| Some(*n) > episode);
-            r.subtitle = subtitle(&s[marker.end() + extra.get(0).unwrap().end()..]);
-        }
-        if let Some(end) = number(&c, 5).filter(|&n| (1880..=2099).contains(&n)) {
-            r.subtitle = Some(end.to_string());
-        }
-        return r;
+        return continued(s, &c, season, 4);
     }
-    if let Some(c) = DATE.captures(s) {
+    if let Some(c) = DATE.captures(s).or_else(|| LOCAL_DATE.captures(s)) {
         let marker = c.get(0).unwrap();
+        let date = if c[1].len() == 4 {
+            format!("{}-{}-{}", &c[1], &c[2], &c[3])
+        } else {
+            format!("{}-{}-{}", &c[3], &c[2], &c[1])
+        };
+        if chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").is_ok() {
+            return Reading {
+                title: clean(&s[..marker.start()]),
+                air_date: Some(date),
+                subtitle: subtitle(&s[marker.end()..]),
+                ..Reading::default()
+            };
+        }
+    }
+    if let Some((marker, date, _)) = other_date(s) {
         return Reading {
             title: clean(&s[..marker.start()]),
-            air_date: Some(format!("{}-{}-{}", &c[1], &c[2], &c[3])),
+            air_date: Some(date),
             subtitle: subtitle(&s[marker.end()..]),
-            ..Reading::default()
+            ..Default::default()
         };
     }
     if let Some(c) = OVA.captures(s) {
@@ -478,10 +593,21 @@ fn read(s: &str, numbered: bool, fansub: bool) -> Reading {
         if marker.as_str().contains('№') && year_at(s).is_some() {
             continue;
         }
-        if (1880..=2099).contains(&n) && !std::ptr::eq(pattern, &EP) {
+        if (1880..=2099).contains(&n)
+            && (!std::ptr::eq(pattern, &EP) || !marker.as_str().to_ascii_lowercase().contains("ep"))
+        {
             continue;
         }
-        let mut r = reading(s, marker, None, Some(n), number(&c, 2));
+        let mut r = if std::ptr::eq(pattern, &EP) {
+            continued(s, &c, None, 1)
+        } else {
+            reading(s, marker, None, Some(n), number(&c, 2))
+        };
+        if std::ptr::eq(pattern, &DASH)
+            && number(&c, 2).is_some_and(|last| last >= n + 100 && last < 1880)
+        {
+            r.conflict = Some(INVALID_RANGE.into());
+        }
         if let Some(c) = SERIES_STAMP.captures(&r.title) {
             r.season = number(&c, 1);
             r.title = clean(&r.title[..c.get(0).unwrap().start()]);
@@ -491,6 +617,15 @@ fn read(s: &str, numbered: bool, fansub: bool) -> Reading {
             r.subtitle = None;
         }
         return r;
+    }
+    if numbered && let Some(c) = BARE_TITLED.captures(s) {
+        let marker = c.get(0).unwrap();
+        return Reading {
+            title: clean(&s[..marker.start()]),
+            episode: number(&c, 1),
+            subtitle: subtitle(&s[c.get(2).unwrap().start()..]),
+            ..Default::default()
+        };
     }
     if fansub && let Some(c) = GROUP_RANGE.captures(s) {
         return Reading {
@@ -506,13 +641,66 @@ fn read(s: &str, numbered: bool, fansub: bool) -> Reading {
     }
 }
 
+pub(super) fn release_folder(folder: &Path) -> bool {
+    let name = name(folder);
+    SEASON_EP.is_match(name)
+        || PART_DIR.is_match(name)
+        || SEASON_DIR.is_match(name) && !SEASON_DIR.find(name).is_some_and(|m| m.start() == 0)
+}
+
+/// Only parse the file's name. Folder aliases and NFO titles would erase
+/// evidence of a second spelling, particularly for localized shows.
+pub(crate) fn filename_alias(path: &str) -> Option<String> {
+    let stem = stem(Path::new(path.rsplit(['/', '\\']).next()?));
+    let clean = prepare(stem);
+    let r = model::resolve(
+        &clean,
+        read(&clean, true, stem.starts_with('[')),
+        model::Context {
+            raw: stem,
+            folder: Path::new(""),
+            named: false,
+            series: true,
+            movies: false,
+            season: None,
+            siblings: &model::Alignment::default(),
+        },
+    );
+    if r.episode.is_none() && r.air_date.is_none() {
+        return None;
+    }
+    let (title, _) = title_and_year(&r.title);
+    (title.chars().count() >= 3 && title.chars().any(|c| c.is_alphabetic())).then_some(title)
+}
+
 pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Files) -> MediaItem {
     let path_text = path.to_string_lossy().into_owned();
     let folder = path.parent().unwrap_or(Path::new(""));
     let mut series_dir = folder;
-    let extra = EXTRAS.is_match(name(folder)) && Some(folder) != root;
+    let mut extra = EXTRAS.is_match(name(folder)) && Some(folder) != root;
     if extra {
         series_dir = folder.parent().unwrap_or(folder);
+        if Some(series_dir) == root {
+            extra = false;
+            series_dir = folder;
+        }
+    } else if matches!(
+        name(folder).to_ascii_lowercase().as_str(),
+        "cm" | "pv" | "nc" | "op" | "ed"
+    ) && let Some(parent) = folder
+        .parent()
+        .filter(|p| Some(*p) != root && EXTRAS.is_match(name(p)))
+        && let Some(show) = parent.parent().filter(|p| Some(*p) != root)
+    {
+        extra = true;
+        series_dir = show;
+    }
+    let part = PART_DIR
+        .captures(name(series_dir))
+        .and_then(|c| number(&c, 1))
+        .filter(|_| Some(series_dir) != root);
+    if part.is_some() {
+        series_dir = series_dir.parent().unwrap_or(series_dir);
     }
     let season_dir = series_dir;
     let stem = stem(path);
@@ -521,6 +709,9 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         prepared = prepare(name(folder));
     }
     let stripped = prepared.as_str();
+    if Some(series_dir) != root && SEASON_EP.is_match(name(series_dir)) {
+        series_dir = series_dir.parent().unwrap_or(series_dir);
+    }
     let season_match = SEASON_DIR
         .captures(name(series_dir))
         .filter(|_| Some(series_dir) != root);
@@ -556,8 +747,10 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         || (stem.starts_with('[') && (DASH.is_match(stripped) || EP.is_match(stripped)));
     let show_dir = files.find(series_dir, "tvshow.nfo").is_some();
     let series_context = kind == "Show"
+        || extra && files.alignment(series_dir).has_run()
         || anime
         || folder_season.is_some()
+        || part.is_some()
         || ova
         || show_dir
         || folder.ancestors().any(|d| {
@@ -575,6 +768,73 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
                     && normalized(stripped).starts_with(&normalized(name(series_dir))))
                 || files.numbered(series_dir)));
     let mut reading = read(stripped, numbered, sequence || stem.starts_with('['));
+    let movie = kind == "Movie"
+        || folder.ancestors().any(|d| {
+            matches!(
+                name(d).to_lowercase().as_str(),
+                "movies" | "movie" | "films" | "фильмы"
+            )
+        });
+    reading = model::resolve(
+        stripped,
+        reading,
+        model::Context {
+            raw: stem,
+            folder,
+            named: named_folder,
+            series: series_context,
+            movies: movie,
+            season: folder_season,
+            siblings: files.alignment(folder),
+        },
+    );
+    if reading.episode.is_none()
+        && model::kind_tag(stem)
+        && let Some((title, _)) = reading.title.split_once(" - ")
+    {
+        reading.title = title.trim().to_owned();
+    }
+    if stem.len() == 5
+        && stem.bytes().all(|b| b.is_ascii_digit())
+        && extension(path) == "m2ts"
+        && let Some(title) = folder
+            .ancestors()
+            .take_while(|f| Some(*f) != root)
+            .map(name)
+            .filter(|part| {
+                !matches!(
+                    part.to_ascii_lowercase().as_str(),
+                    "bdmv" | "stream" | "video_ts" | "ova" | "oad" | "tv"
+                )
+            })
+            .map(prepare)
+            .find(|part| !part.is_empty() && !GENERIC.is_match(part))
+    {
+        reading = Reading {
+            title,
+            ..Default::default()
+        };
+    }
+    let half = reading.half.is_some();
+    let film_sidecar = half && files.says_film(path);
+    if film_sidecar || movie && half {
+        reading = Reading {
+            title: stripped.to_owned(),
+            ..Default::default()
+        };
+    }
+    if movie
+        && (reading.air_date.is_some()
+            || (reading.season.is_none()
+                && reading.episode.is_some_and(|n| n < 10)
+                && reading.subtitle.is_some()
+                && DASH.is_match(stripped)))
+    {
+        reading = Reading {
+            title: stripped.to_owned(),
+            ..Default::default()
+        };
+    }
     if sequence && reading.title.eq_ignore_ascii_case("part") {
         reading.title.clear();
     }
@@ -613,6 +873,28 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         && folder_season.is_none()
         && reading.season.is_none()
         && files.other_episodes(series_dir);
+    let beside = reading.clip
+        && files.entries(folder).iter().any(|other| {
+            if other == path || !video(other) {
+                return false;
+            }
+            let key = prepare(super::names::stem(other));
+            if model::is_half(&key) {
+                return false;
+            }
+            let peer = read(&key, true, true);
+            peer.episode.is_some()
+                && (peer.title.is_empty() || normalized(&peer.title) == normalized(&reading.title))
+        });
+    let lone_half = reading.half.is_some()
+        && !beside
+        && !show_dir
+        && !extra
+        && folder_season.is_none()
+        && !reading.title.is_empty();
+    if lone_half {
+        reading.subtitle = reading.half.take();
+    }
     let episode = reading.episode;
     let mut season = reading
         .season
@@ -620,18 +902,43 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         .or(episode.map(|_| if apart { 0 } else { 1 }));
     let bonus = bonus_kind(stem);
     let is_sample = SAMPLE.is_match(stem) || name(folder).eq_ignore_ascii_case("samples");
-    let clip = extra || (bonus.is_some() && episode.is_none() && series_context);
-    let show =
-        episode.is_some() || reading.air_date.is_some() || show_dir || (clip && series_context);
+    let dated_special = episode.is_none()
+        && !same_title
+        && year.is_some()
+        && folder_season.is_some()
+        && !folder_title.is_empty()
+        && normalized(&title).starts_with(&normalized(&folder_title))
+        && files
+            .entries(folder)
+            .iter()
+            .any(|p| video(p) && SEASON_EP.is_match(super::names::stem(p)));
+    let clip = dated_special
+        || reading.clip && !lone_half && (series_context || beside)
+        || (extra && reading.season != Some(0))
+        || (bonus.is_some() && episode.is_none() && series_context);
+    let show = lone_half
+        || episode.is_some()
+        || reading.air_date.is_some()
+        || show_dir
+        || (clip && (series_context || reading.clip));
     let structured = show_dir
         || (named_folder
             && !folder_title.is_empty()
             && !own_ova
             && (folder_season.is_some() && numeric_season.is_none()
-                || show && (same_title || ova || clip)));
+                || show
+                    && (same_title
+                        || ova
+                        || clip && !beside
+                        || part.is_some()
+                        || kind == "Show" && root.is_some())));
     if structured && show {
         title = folder_title.clone();
-        year = folder_year.or(year);
+        year = if dated_special {
+            folder_year
+        } else {
+            folder_year.or(year)
+        };
     } else if title.is_empty() && show && !folder_title.is_empty() {
         title = folder_title;
     }
@@ -656,6 +963,7 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         episode_end: reading.end,
         episode_title: reading.subtitle,
         air_date: reading.air_date,
+        numbering_conflict: reading.conflict,
         source_library_kind: Some(kind.to_owned()),
         is_extra: is_sample,
         ..MediaItem::default()
@@ -696,6 +1004,20 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
         None
     }
     .map(str::to_owned);
+    if part.is_some() && reading.season.is_none() && item.episode.is_some() && !clip {
+        item.source_part = part;
+        item.source_part_episode = item.episode;
+        item.source_part_episode_end = item.episode_end;
+        item.numbering_order = "absolute".into();
+        item.numbering_source = Some("part".into());
+        if part > Some(1) {
+            season = None;
+            item.episode = None;
+            item.episode_end = None;
+            item.absolute_episode = None;
+            item.absolute_episode_end = None;
+        }
+    }
     if clip && !is_sample {
         if extra && !series_context {
             let mut films = files

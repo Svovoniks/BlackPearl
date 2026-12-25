@@ -24,7 +24,9 @@ $built = if (Test-Path -LiteralPath $Exe) { (Get-Item -LiteralPath $Exe).LastWri
 if (!$Stop) {
     $source = @(Get-ChildItem (Join-Path $project 'src') -Recurse -File) +
         @('Cargo.toml','Cargo.lock','build.rs','app.rc' | ForEach-Object { Get-Item -LiteralPath (Join-Path $project $_) }) +
-        @(Get-Item (Join-Path $Root 'src/BlackPearl.Desktop/Assets/BlackPearl.png'),
+        @(Get-Item (Join-Path $Root 'Directory.Build.props'),
+            (Join-Path $Root 'src/BlackPearl.Core/FilenameModel.Weights.cs'),
+            (Join-Path $Root 'src/BlackPearl.Desktop/Assets/BlackPearl.png'),
             (Join-Path $Root 'src/BlackPearl.Desktop/Assets/BlackPearl.ico'),
             (Join-Path $Root 'src/BlackPearl.Desktop/Assets/Tmdb.png'))
     $stale = $source | Where-Object LastWriteTime -GT $built | Select-Object -First 1

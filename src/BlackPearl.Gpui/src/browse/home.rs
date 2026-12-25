@@ -936,7 +936,7 @@ impl Browse {
                     .pl(px(2.))
                     .mb(px(12.))
                     .child(semibold("Not finished", 13., t.ink))
-                    .child(text(count(total, "title"), 12., t.muted)),
+                    .child(text(count(total, "title"), 11.5, t.muted)),
             )
             .child(tiles.mb(px(12.)))
             .when(total > columns, |s| {

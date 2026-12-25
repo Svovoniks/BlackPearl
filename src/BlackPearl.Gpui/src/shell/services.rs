@@ -109,7 +109,10 @@ impl Shell {
                 break;
             };
             match event {
-                PhoneEvent::Changed => self.phone_status(cx),
+                PhoneEvent::Changed => {
+                    crate::diagnostics::record("phone.connection.changed", &[]);
+                    self.phone_status(cx);
+                }
                 PhoneEvent::Rescan => self.rescan(window, cx),
                 PhoneEvent::TitleKey(reply) => {
                     // Provider credentials never enter the phone protocol.

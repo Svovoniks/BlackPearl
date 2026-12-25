@@ -377,6 +377,7 @@ fn desktop_literal_filename_examples() -> Result<()> {
     let examples = Regex::new(r"(?m)^\s*(Named|Film|Numbered)\((.*?)\);")?;
     let mut files = local::Files::default();
     let mut total = 0;
+    let mut errors = Vec::new();
     for c in examples.captures_iter(FILENAME_INPUTS) {
         let Ok(input) = serde_json::from_str::<Value>(&format!("[{}]", &c[2])) else {
             continue;
@@ -406,17 +407,23 @@ fn desktop_literal_filename_examples() -> Result<()> {
             }
             _ => unreachable!(),
         };
-        assert!(
-            matches,
-            "{} got {} {} {:?}",
-            &c[0],
-            item.shown_title(),
-            item.caption(),
-            item.episode_title
-        );
+        if !matches {
+            errors.push(format!(
+                "{} got {} {} {:?}",
+                &c[0],
+                item.shown_title(),
+                item.caption(),
+                item.episode_title
+            ));
+        }
         total += 1;
     }
-    assert!(total >= 211, "Only {total} desktop examples were read");
+    assert!(
+        total >= 211 && errors.is_empty(),
+        "{total} desktop cases, {} mismatches\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
     Ok(())
 }
 
@@ -468,7 +475,7 @@ fn desktop_numbered_folders() -> Result<()> {
         }
     }
     assert!(
-        total >= 300 && errors.is_empty(),
+        total >= 373 && errors.is_empty(),
         "{} generated inputs\n{}",
         total,
         errors.join("\n")
@@ -725,5 +732,836 @@ fn metadata_expiry_reverts_provider_fields_and_keeps_user_edits() -> Result<()> 
     assert_eq!(wanted["title"], "Chosen");
     assert!(wanted["overview"].is_null());
     assert!(personal.is_file() && !cached.exists());
+    Ok(())
+}
+
+#[test]
+fn nfo_export_round_trips_local_fields_and_preserves_unknown_xml() -> Result<()> {
+    let f = Fixture::new()?;
+    let video = f.file("Harbor/Season 1/Harbor.S01E01-E02.mkv", "data")?;
+    let path=f.file("Harbor/Season 1/Harbor.S01E01-E02.nfo",
+        r#"<episodedetails xmlns:test="org.example"><title>Old</title><test:custom><child x="one"/></test:custom></episodedetails>"#)?;
+    let mut item = names::parse(&video, Some(&f.folder), "Show", &mut Default::default());
+    item.episode_title = Some("A & <B>".into());
+    item.episode_overview = Some("Downloaded".into());
+    item.tmdb_fields = serde_json::json!({"episodeOverview":{"value":"\"Downloaded\"","original":"\"Local plot\"","fetchedAt":1234}});
+    item.season_title = Some("A season".into());
+    item.provider_ids.insert("tvmaze".into(), "123".into());
+    item.cast = vec!["A <C>".into()];
+    item.locked_fields = vec!["EpisodeTitle".into()];
+    item.export_nfo()?;
+    let raw = fs::read_to_string(&path)?;
+    assert!(raw.contains(r#"<test:custom><child x="one"/></test:custom>"#));
+    assert!(raw.contains("A &amp; &lt;B&gt;"));
+    assert!(!raw.contains("Downloaded") && !raw.contains("tvmaze"));
+    let read = names::parse(&video, Some(&f.folder), "Show", &mut Default::default());
+    assert_eq!(read.episode_title, item.episode_title);
+    assert_eq!(read.episode_overview.as_deref(), Some("Local plot"));
+    assert_eq!(read.episode_end, Some(2));
+    assert_eq!(read.season_title, item.season_title);
+    assert_eq!(read.provider_ids, item.provider_ids);
+    assert_eq!(read.cast, item.cast);
+    assert_eq!(read.locked_fields, item.locked_fields);
+    fs::write(&path, "<episodedetails><broken>")?;
+    assert!(item.export_nfo().is_err());
+    assert_eq!(fs::read_to_string(path)?, "<episodedetails><broken>");
+    Ok(())
+}
+
+#[test]
+fn scans_combine_verified_copies_only_when_enabled_and_compatible() -> Result<()> {
+    let f = Fixture::new()?;
+    for (dir, tmdb, episode) in [("Harbor", 17, 1), ("Port", 17, 2), ("Unrelated", 18, 3)] {
+        f.file(&format!("{dir}/Season 1/S01E0{episode}.mkv"), "")?;
+        f.file(
+            &format!("{dir}/tvshow.nfo"),
+            format!(
+                "<tvshow><title>{dir}</title><tmdbid>{tmdb}</tmdbid><imdbid>tt123</imdbid></tvshow>"
+            ),
+        )?;
+    }
+    let db = &f.library;
+    db.set_setting("metadata-options", r#"{"combineShowFolders":false}"#)?;
+    db.scan()?;
+    let before = db.all()?;
+    let count = |items: &[MediaItem]| {
+        items
+            .iter()
+            .map(MediaItem::show_key)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    assert_eq!(count(&before), 3);
+    let mut locked = before[0].clone();
+    locked.locked_fields.push("ShowId".into());
+    db.save(&locked)?;
+    db.set_setting("metadata-options", r#"{"combineShowFolders":true}"#)?;
+    db.scan()?;
+    assert_eq!(count(&db.all()?), 3);
+    locked.locked_fields.clear();
+    db.save(&locked)?;
+    db.scan()?;
+    let after = db.all()?;
+    assert_eq!(count(&after), 2);
+    let key = after
+        .iter()
+        .find(|i| i.episode == Some(1))
+        .unwrap()
+        .show_key();
+    assert_eq!(
+        db.setting(&format!("show-holds-copies:{key}"))?.as_deref(),
+        Some("1")
+    );
+    assert!(after.iter().all(|i| {
+        before
+            .iter()
+            .any(|old| old.id == i.id && old.path == i.path)
+    }));
+    db.set_setting("metadata-options", r#"{"combineShowFolders":false}"#)?;
+    db.scan()?;
+    assert_eq!(count(&db.all()?), 2);
+    Ok(())
+}
+
+#[test]
+fn loose_episode_joins_one_folder_and_replacement_inherits_progress() -> Result<()> {
+    let f = Fixture::new()?;
+    let original = f.file("Harbor/Season 1/Harbor.S01E01.mkv", "data")?;
+    f.file("Harbor.S01E02.mkv", "episode2")?;
+    let db = &f.library;
+    db.scan()?;
+    let items = db.all()?;
+    assert_eq!(items[0].show_key(), items[1].show_key());
+    let old = &items[0].id;
+    db.mark_watched(old, true)?;
+    db.save_progress(old, 42000, 60000, false)?;
+    db.hide_continue(old, true)?;
+    fs::remove_file(&original)?;
+    f.file("Harbor/Season 1/Harbor.S01E01.1080p.mp4", "new release")?;
+    let changed = db.scan()?;
+    assert_eq!((changed.removed, changed.missing), (1, 0));
+    let after = db.all()?;
+    assert_eq!(after.len(), 2);
+    assert_ne!(after[0].id, *old);
+    assert!(after[0].watched && after[0].hidden_at > 0 && after[0].position_ms == 42000);
+    Ok(())
+}
+
+#[test]
+fn shared_season_waits_for_consistent_numbering_and_evidence() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    for copy in ["a", "b"] {
+        for episode in 1..=3 {
+            let id = format!("{copy}-{episode}");
+            db.save(&MediaItem {
+                id: id.clone(),
+                path: format!("{id}.mkv"),
+                title: "Harbor".into(),
+                series: Some("Harbor".into()),
+                show_id: Some(copy.into()),
+                series_path: Some(copy.into()),
+                metadata_provider: Some("tmdb".into()),
+                metadata_id: Some(91),
+                season: Some(1),
+                episode: Some(episode),
+                episode_title: Some(format!("Reading {episode}")),
+                ..Default::default()
+            })?;
+        }
+    }
+    let c = db.connect()?;
+    assert_eq!(grouping::settle(&c, true, false)?, 0);
+    let all = db.all()?;
+    for name in ["a", "b"] {
+        let evidence = order::Evidence::new(all.iter().filter(|i| i.show_key() == name));
+        db.set_setting(
+            &format!("episode-order-weighed:{name}"),
+            &evidence.signature("aired"),
+        )?;
+    }
+    assert_eq!(grouping::settle(&c, true, false)?, 3);
+    assert!(db.all()?.iter().all(|i| i.show_key() == "a"));
+    Ok(())
+}
+
+#[test]
+fn desktop_episode_schema_examples() -> Result<()> {
+    const SCHEMA: &str =
+        include_str!("../../../../tests/BlackPearl.Smoke/FilenameSchemaFixture.cs");
+    let f = Fixture::new()?;
+    let mut failures = Vec::new();
+    let mut files = local::Files::default();
+    let mut check = |name: &str,
+                     season: Option<i32>,
+                     episode: Option<i32>,
+                     end: Option<i32>,
+                     subtitle: Option<&str>,
+                     conflict: bool| {
+        let i = names::parse(&f.folder.join(name), Some(&f.folder), "Mixed", &mut files);
+        if i.episode != episode
+            || i.episode_end != end
+            || i.numbering_conflict.is_some() != conflict
+            || (season.is_some() && i.season != season)
+            || (subtitle.is_some() && i.episode_title.as_deref() != subtitle)
+            || (episode.is_some() && i.series.as_deref() != Some("Example"))
+            || (episode.is_none() && i.series.is_some())
+        {
+            failures.push(format!(
+                "{name} => {:?} {:?} {:?} {:?} {:?} {:?}",
+                i.series, i.season, i.episode, i.episode_end, i.episode_title, i.numbering_conflict
+            ));
+        }
+    };
+    let literals = Regex::new(r#"foreach \(var (?:marker|name) in new\[\] \{ (".+?") \}\)"#)?;
+    let mut cases = 0;
+    for c in literals.captures_iter(SCHEMA) {
+        for marker in serde_json::from_str::<Vec<String>>(&format!("[{}]", &c[1]))? {
+            if c[1].starts_with("\"S02E03\"") {
+                check(
+                    &format!("Example {marker} - Pilot [1080p x265].mkv"),
+                    Some(2),
+                    Some(3),
+                    None,
+                    Some("Pilot"),
+                    false,
+                );
+            } else if c[1].starts_with("\"- 03 -\"") {
+                check(
+                    &format!("Anime/Example {marker} Pilot [KM-Dual-DVDRIP].mkv"),
+                    Some(1),
+                    Some(3),
+                    None,
+                    Some("Pilot"),
+                    false,
+                );
+            } else if c[1].starts_with("\"S01E02E04\"") {
+                check(
+                    &format!("Example {marker}.mkv"),
+                    None,
+                    Some(if marker.starts_with("S01E04") {
+                        4
+                    } else if marker.starts_with("S01E01") {
+                        1
+                    } else {
+                        2
+                    }),
+                    None,
+                    None,
+                    true,
+                );
+            } else if c[1].starts_with("\"Example.2024") {
+                check(&format!("Movies/{marker}"), None, None, None, None, false);
+            } else {
+                continue;
+            }
+            cases += 1;
+        }
+    }
+    let ranges = Regex::new(r#"\("([^"]+)", 2, ([34])\)"#)?;
+    for c in ranges.captures_iter(SCHEMA) {
+        check(
+            &format!("Example {} - Combined.mkv", &c[1]),
+            Some(1),
+            Some(2),
+            Some(c[2].parse()?),
+            Some("Combined"),
+            false,
+        );
+        cases += 1;
+    }
+    check(
+        "Anime/Example [02-04] - Combined.mkv",
+        Some(1),
+        Some(2),
+        Some(4),
+        Some("Combined"),
+        false,
+    );
+    check(
+        "Anime/Example-03-Pilot.mkv",
+        Some(1),
+        Some(3),
+        None,
+        Some("Pilot"),
+        false,
+    );
+    check(
+        "Example S03E07 - 42.mkv",
+        Some(3),
+        Some(7),
+        None,
+        Some("42"),
+        false,
+    );
+    check(
+        "Example S01E05 - 24 Hours.mkv",
+        Some(1),
+        Some(5),
+        None,
+        Some("24 Hours"),
+        false,
+    );
+    check(
+        "Shows/Example/Season 02/Example 203.mkv",
+        Some(2),
+        Some(3),
+        None,
+        None,
+        false,
+    );
+    check(
+        "Shows/Example/Season 02/Example 0203.mkv",
+        Some(2),
+        Some(3),
+        None,
+        None,
+        false,
+    );
+    assert!(
+        cases >= 56 && failures.is_empty(),
+        "{cases} cases, {} failed\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_import_repairs_release_folders_and_backs_up_queues_and_ids() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    db.set_folders(&[f.root("", "Show")])?;
+    let mut ids = Vec::new();
+    for release in [
+        "Harbor.S01.1080p",
+        "Harbor.S02.1080p",
+        "Harbor.S02E02.1080p",
+    ] {
+        let season = if release.contains("S01") { 1 } else { 2 };
+        let episode = if release.contains("E02") { 2 } else { 1 };
+        let path = f.file(
+            &format!("Harbor/{release}/Harbor.S0{season}E0{episode}.mkv"),
+            "",
+        )?;
+        let mut item = names::parse(&path, Some(&f.folder), "Show", &mut Default::default());
+        let dir = path.parent().unwrap().to_string_lossy().into_owned();
+        item.series_path = Some(dir.clone());
+        item.show_id = Some(format!("show-{}", hash(&path_key(&dir))));
+        item.overview = Some("Plot".into());
+        ids.push(item.id.clone());
+        db.save(&item)?;
+    }
+    db.set_setting("release-folder-hierarchy-version", "0")?;
+    let queue = SavedQueue {
+        id: "q".into(),
+        name: "Series".into(),
+        media_ids: ids.clone(),
+    };
+    db.set_queues(std::slice::from_ref(&queue))?;
+    let reopened = Library::open(&db.root)?;
+    let all = reopened.all()?;
+    assert_eq!(all.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), ids);
+    assert_eq!(reopened.queues()?, [queue]);
+    assert!(all.iter().all(|i| i.show_key() == all[0].show_key()
+        && i.overview.as_deref() == Some("Plot")
+        && i.series_path.as_deref() == f.folder.join("Harbor").to_str()));
+    let backup = Connection::open(db.root.join(repair::BACKUPS[0]))?;
+    let count =
+        |db: &Connection| db.query_row("SELECT count(*) FROM shows", [], |r| r.get::<_, i32>(0));
+    assert_eq!(count(&backup)?, 3);
+    assert_eq!(count(&reopened.connect()?)?, 1);
+    assert_eq!(reopened.scan()?.added, 0);
+    Ok(())
+}
+
+#[test]
+fn import_tracks_and_expires_legacy_tmdb_fields_in_library_and_recovery_copy() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let path = f.file("Harbor/Season 1/Harbor.S01E01.mkv", "")?;
+    let mut item = names::parse(&path, Some(&f.folder), "Show", &mut Default::default());
+    item.metadata_provider = Some("tmdb".into());
+    item.metadata_id = Some(5);
+    item.provider_ids.insert("tmdb".into(), "5".into());
+    item.artwork_fetched_at = 1;
+    item.metadata_fetched_at = 1;
+    item.episode_source = Some("https://www.themoviedb.org/tv/5/season/1/episode/1".into());
+    item.episode_title = Some("Remote episode".into());
+    item.overview = Some("Local description".into());
+    item.local_metadata_fields.push("Overview".into());
+    item.series = Some("Remote title".into());
+    db.save(&item)?;
+    db.mark_watched(&item.id, true)?;
+    let conn = db.connect()?;
+    conn.execute("DELETE FROM settings WHERE key='gpui-library-import'", [])?;
+    let backup = db.root.join(repair::BACKUPS[1]);
+    conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])?;
+    let imported = Library::open(&db.root)?.all()?.remove(0);
+    assert!(imported.watched);
+    assert_eq!(imported.id, item.id);
+    for copy in [
+        imported,
+        store::read_catalog(&Connection::open(backup)?)?.remove(0),
+    ] {
+        assert_eq!(copy.series.as_deref(), Some("Harbor"));
+        assert_eq!(copy.overview.as_deref(), Some("Local description"));
+        assert!(copy.episode_title.is_none() && copy.provider_id("tmdb").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_parts_and_numbered_specials_keep_distinct_numbering() -> Result<()> {
+    let f = Fixture::new()?;
+    f.library.set_folders(&[f.root("", "Anime")])?;
+    for n in 1..=2 {
+        f.file(
+            &format!("Harbor/Part {n}/[Group] Harbor Part {n} - 01.mkv"),
+            "",
+        )?;
+    }
+    f.file("Harbor/Extras/Harbor.S00E01.mkv", "")?;
+    f.library.scan()?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 3);
+    let next = items.iter().find(|i| i.source_part == Some(2)).unwrap();
+    assert!(next.episode.is_none() && next.source_part_episode == Some(1));
+    assert!(
+        items
+            .iter()
+            .all(|i| i.show_key() == next.show_key() && !i.is_bonus)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.season == Some(0) && i.episode == Some(1))
+    );
+    let mut mapped = next.clone();
+    mapped.metadata_provider = Some("tvmaze".into());
+    mapped.metadata_type = Some("tv".into());
+    mapped.season = Some(2);
+    mapped.episode = Some(1);
+    mapped.absolute_episode = Some(13);
+    f.library.save(&mapped)?;
+    f.library.scan()?;
+    let next = f
+        .library
+        .all()?
+        .into_iter()
+        .find(|i| i.source_part == Some(2))
+        .unwrap();
+    assert_eq!(
+        (next.season, next.episode, next.absolute_episode),
+        (Some(2), Some(1), Some(13))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn imported_unmapped_windows_roots_do_not_block_scans_or_lose_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("windows");
+    let dest = root.path().join("copy");
+    let media = root.path().join("mapped");
+    fs::create_dir(&media)?;
+    fs::write(media.join("Here.mkv"), b"video")?;
+    let db = Library::open(&source)?;
+    db.set_folders(&[
+        LibraryFolder {
+            path: r"M:\Shows".into(),
+            kind: "Mixed".into(),
+        },
+        LibraryFolder {
+            path: r"N:\Films".into(),
+            kind: "Movie".into(),
+        },
+    ])?;
+    db.save(&MediaItem {
+        id: "here".into(),
+        path: r"M:\Shows\Here.mkv".into(),
+        title: "Here".into(),
+        ..Default::default()
+    })?;
+    db.save(&MediaItem {
+        id: "away".into(),
+        path: r"n:\FILMS\Away.mkv".into(),
+        title: "Away".into(),
+        ..Default::default()
+    })?;
+    db.mark_watched("away", true)?;
+    assert_eq!(
+        import_profile(&source, &dest, &[(r"M:\Shows".into(), media)])?,
+        2
+    );
+    let imported = Library::open(&dest)?;
+    let report = imported.scan()?;
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.scanned, 1);
+    let items = imported.all()?;
+    assert!(items.iter().any(|i| i.id == "here" && i.available));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.id == "away" && !i.available && i.watched)
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_metadata_recovery_only_resets_contradicted_automatic_matches() -> Result<()> {
+    let f = Fixture::new()?;
+    for (id, file, year, text) in [
+        (
+            "title",
+            "Blade.Runner.2049.2017.2160p.BluRay.mkv",
+            2049,
+            "Blade Runner is a 1982 science fiction film.",
+        ),
+        (
+            "taxi",
+            "Taxi.mkv",
+            1998,
+            "Taksi is a 1990 Indonesian drama film.",
+        ),
+        (
+            "locked",
+            "Locked.mkv",
+            1998,
+            "Taksi is a 1990 Indonesian drama film.",
+        ),
+        (
+            "manual",
+            "Manual.mkv",
+            1998,
+            "Taksi is a 1990 Indonesian drama film.",
+        ),
+        ("near", "Near.mkv", 2000, "A film is a 2001 comedy."),
+        ("foreign", "Foreign.mkv", 2020, "Фильм 1998 года."),
+    ] {
+        f.library.save(&MediaItem {
+            id: id.into(),
+            path: f.folder.join(file).to_string_lossy().into_owned(),
+            title: "Original".into(),
+            kind: "Movie".into(),
+            year: Some(year),
+            metadata_provider: Some("wikipedia".into()),
+            metadata_type: Some("movie".into()),
+            metadata_id: Some(11),
+            overview: Some(text.into()),
+            poster_source: Some("Local artwork".into()),
+            poster: Some("local.jpg".into()),
+            matched: id == "manual",
+            locked_fields: if id == "locked" {
+                vec!["Year".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        })?;
+    }
+    f.library.set_setting("queues", "preserved")?;
+    f.library.set_setting("metadata-identity-repair", "0")?;
+    let db = Library::open(&f.library.root)?;
+    let rows = db.all()?;
+    for row in rows {
+        if row.id == "title" {
+            assert_eq!(row.title, "Blade Runner 2049");
+            assert_eq!(row.year, Some(2017));
+        }
+        if matches!(row.id.as_str(), "title" | "taxi" | "foreign") {
+            assert_eq!(row.metadata_id, None, "{}", row.id);
+            assert_eq!(row.overview, None);
+        } else {
+            assert_eq!(row.metadata_id, Some(11));
+        }
+        assert_eq!(row.poster.as_deref(), Some("local.jpg"));
+    }
+    let backup = Connection::open(db.root.join(repair::BACKUPS[1]))?;
+    assert_eq!(store::raw_item(&backup, "title")?.unwrap().year, Some(2049));
+    assert_eq!(db.setting("queues")?.as_deref(), Some("preserved"));
+    Ok(())
+}
+
+#[test]
+fn pending_filename_reader_keeps_provenance_progress_and_manual_locks() -> Result<()> {
+    let f = Fixture::new()?;
+    assert_eq!(
+        f.library.setting("filename-reader-version")?.as_deref(),
+        Some("1")
+    );
+    for (id, file) in [
+        ("wrong", "Harbor Lights/Harbor Lights - S01E03 - Name.mkv"),
+        ("stale", "Harbor Lights/Harbor Lights - 05 [1080p].mkv"),
+        ("locked", "Harbor Lights/Harbor Lights - 06 [1080p].mkv"),
+        ("mapped", "Harbor Lights/Harbor Lights - 07 [1080p].mkv"),
+        ("named", "Harbor Lights/Harbor Lights - 08 [1080p].mkv"),
+        ("sequel", "Rock/Rock 2.mkv"),
+    ] {
+        let path = f.file(file, b"v")?;
+        let mut item = names::parse(
+            &path,
+            Some(&f.folder),
+            "Mixed",
+            &mut local::Files::default(),
+        );
+        item.id = id.into();
+        item.metadata_fetched_at = 5000;
+        match id {
+            "wrong" | "sequel" => {
+                item.title = "Film".into();
+                item.kind = "Movie".into();
+                item.series = None;
+                item.season = None;
+                item.episode = None;
+                item.episode_title = None;
+                item.metadata_provider = Some("tvmaze".into());
+                item.metadata_id = Some(70);
+                item.metadata_type = Some("movie".into());
+                item.overview = Some("Film plot".into());
+                item.poster = Some("film.jpg".into());
+                item.poster_source = Some("https://example.org/movie/70".into());
+            }
+            "mapped" => {
+                item.season = Some(3);
+                item.episode = Some(2);
+                item.absolute_episode = Some(7);
+                item.metadata_id = Some(44);
+                item.metadata_provider = Some("tvmaze".into());
+                item.metadata_type = Some("tv".into());
+                item.numbering_order = "absolute".into();
+                item.overview = Some("Provider plot".into());
+            }
+            _ => {
+                item.season = Some(9);
+                item.episode = Some(99);
+                item.episode_overview = Some("Previous".into());
+                item.episode_source = Some("fixture".into());
+                if id == "locked" {
+                    item.locked_fields = vec!["Season".into(), "Episode".into()];
+                } else if id == "named" {
+                    item.locked_fields = vec!["EpisodeOverview".into()];
+                }
+            }
+        }
+        f.library.save(&item)?;
+    }
+    f.file("Rock/Rock 3.mkv", b"v")?;
+    f.library.set_setting("metadata-retry:title:wrong", "{}")?;
+    f.library.mark_watched("stale", true)?;
+    f.library.set_setting(
+        "queues",
+        r#"[{"id":"q","name":"Queue","mediaIds":["stale","wrong"]}]"#,
+    )?;
+    f.library.connect()?.execute(
+        "DELETE FROM settings WHERE key IN ('gpui-library-import','filename-reader-version')",
+        [],
+    )?;
+    let db = Library::open(&f.library.root)?;
+    assert_eq!(
+        db.setting("filename-reader-version")?.as_deref(),
+        Some("pending")
+    );
+    db.scan()?;
+    assert_eq!(db.setting("filename-reader-version")?.as_deref(), Some("1"));
+    assert!(db.setting("metadata-retry:title:wrong")?.is_none());
+    assert_eq!(db.queues()?[0].media_ids, ["stale", "wrong"]);
+    let all = db.all()?;
+    let entry = |id: &str| all.iter().find(|i| i.id == id).unwrap();
+    assert_eq!(entry("stale").episode, Some(5));
+    assert_eq!(entry("stale").episode_overview, None);
+    assert_eq!(entry("stale").episode_source, None);
+    assert!(entry("stale").watched);
+    assert_eq!(entry("locked").episode, Some(99));
+    assert_eq!(entry("named").episode, Some(8));
+    assert_eq!(entry("named").episode_overview.as_deref(), Some("Previous"));
+    assert_eq!(entry("wrong").episode, Some(3));
+    assert_eq!(entry("wrong").metadata_id, None);
+    assert_eq!(entry("wrong").poster, None);
+    assert_eq!(entry("wrong").overview, None);
+    assert_eq!(entry("sequel").metadata_id, Some(70));
+    assert_eq!(entry("mapped").episode, Some(2));
+    assert_eq!(entry("mapped").season, Some(3));
+    assert_eq!(entry("mapped").metadata_id, Some(44));
+    assert_eq!(entry("mapped").metadata_fetched_at, 5000);
+    let backup = Connection::open(db.root.join(repair::BACKUPS[2]))?;
+    assert_eq!(
+        store::raw_item(&backup, "stale")?.unwrap().episode,
+        Some(99)
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_reader_waits_for_video_drives_and_ignores_unmounted_music() -> Result<()> {
+    let f = Fixture::new()?;
+    f.library
+        .set_setting("filename-reader-version", "pending")?;
+    f.library.set_folders(&[f.root("offline", "Show")])?;
+    f.library.scan()?;
+    assert_eq!(
+        f.library.setting("filename-reader-version")?.as_deref(),
+        Some("pending")
+    );
+    f.library.set_folders(&[f.root("offline", "Music")])?;
+    f.library.scan()?;
+    assert_eq!(
+        f.library.setting("filename-reader-version")?.as_deref(),
+        Some("1")
+    );
+    Ok(())
+}
+
+#[test]
+fn model_distinguishes_absolute_runs_packed_seasons_and_fractional_episodes() -> Result<()> {
+    let f = Fixture::new()?;
+    for n in 1..=220 {
+        f.file(&format!("Harbor Flat/Harbor Flat - {n:03}.mkv"), b"v")?;
+    }
+    for n in 1..=12 {
+        f.file(
+            &format!("Harbor Pack/Season 1/Harbor Pack 01{n:02}.mkv"),
+            b"v",
+        )?;
+    }
+    for suffix in ["01", "02", "03", "02.5", "02.5v2"] {
+        f.file(
+            &format!("Half Beside/[Grp] Calm Beside - {suffix}.mkv"),
+            b"v",
+        )?;
+    }
+    let mut files = local::Files::default();
+    let mut parse = |s: &str| names::parse(&f.folder.join(s), Some(&f.folder), "Mixed", &mut files);
+    for n in 1..=220 {
+        let i = parse(&format!("Harbor Flat/Harbor Flat - {n:03}.mkv"));
+        assert_eq!((i.season, i.episode), (Some(1), Some(n)));
+    }
+    for n in 1..=12 {
+        let i = parse(&format!("Harbor Pack/Season 1/Harbor Pack 01{n:02}.mkv"));
+        assert_eq!((i.season, i.episode), (Some(1), Some(n)));
+    }
+    for file in [
+        "[SubsPlease] Calm Half - 06.5 (1080p) [85FA2045].mkv",
+        "Calm Half - 12.5.mkv",
+        "[Grp] Calm Half - 07.5v2 [1080p].mkv",
+    ] {
+        let i = parse(&format!("Half Loose/{file}"));
+        assert_eq!(i.series.as_deref(), Some("Calm Half"), "{file}");
+        assert!(
+            !i.is_bonus && i.episode.is_none() && i.kind != "Movie",
+            "{file}"
+        );
+    }
+    assert_eq!(
+        parse("Half Loose/Calm Half - 12.5.mkv")
+            .episode_title
+            .as_deref(),
+        Some("12.5")
+    );
+    for suffix in ["02.5", "02.5v2"] {
+        let i = parse(&format!("Half Beside/[Grp] Calm Beside - {suffix}.mkv"));
+        assert_eq!(i.series.as_deref(), Some("Calm Beside"));
+        assert!(
+            i.is_bonus && i.season == Some(0) && i.episode.is_none(),
+            "{suffix}"
+        );
+    }
+    let i = parse("Half Beside/[Grp] Calm Beside - 02.mkv");
+    assert_eq!(i.episode, Some(2));
+    Ok(())
+}
+
+#[test]
+fn desktop_dates_disc_streams_and_show_context() -> Result<()> {
+    let f = Fixture::new()?;
+    for n in [3, 9, 14] {
+        f.file(
+            &format!("Knight Harbor 28/knight harbor 28 {n:02} zz.mkv"),
+            b"v",
+        )?;
+    }
+    for n in 1..=3 {
+        f.file(
+            &format!("Harbor Lights TV/Harbor Lights TV - {n:02}.mkv"),
+            b"v",
+        )?;
+        for folder in ["Calm Harbor", "Calm Harbor (2010)"] {
+            f.file(
+                &format!(
+                    "{folder}/Calm.Harbor.S04.1080p.BluRay.x265/Calm.Harbor.S04E{n:02}.1080p.mkv"
+                ),
+                b"v",
+            )?;
+        }
+    }
+    let mut files = local::Files::default();
+    let mut parse = |s: &str| names::parse(&f.folder.join(s), Some(&f.folder), "Mixed", &mut files);
+    for (s, expected) in [
+        (
+            "Harbor.News.2026.11.02.Guest.Name.1080p.WEB.h264-GRP.mkv",
+            "2026-11-02",
+        ),
+        (
+            "Harbor News 2026 10 29 720p WEBRip h264-GRP.mp4",
+            "2026-10-29",
+        ),
+        (
+            "Harbor News 4th December 2020 WEBRip h264-GRP.mkv",
+            "2020-12-04",
+        ),
+        ("Harbor News 20200116.mp4", "2020-01-16"),
+        ("Harbor News 2-29-24.mkv", "2024-02-29"),
+    ] {
+        let i = parse(s);
+        assert_eq!(i.air_date.as_deref(), Some(expected), "{s}");
+        assert_eq!(i.episode, None);
+    }
+    assert_eq!(
+        parse("Knight Harbor 28/knight harbor 28 09 zz.mkv").episode,
+        Some(9)
+    );
+    let i = parse("Anthology/[2001-09-25] [TV Series] Ccc Show - Song Name [A1B2C3D4].mp4");
+    assert_eq!(i.title, "Ccc Show");
+    let i = parse("[BDMV] Harbor Lights/OVA/BDMV/STREAM/00005.m2ts");
+    assert_eq!(i.title, "Harbor Lights");
+    assert_eq!(i.episode, None);
+    let i = parse("Harbor Lights TV/Extras/CM/Harbor Lights TV - CM 07.mkv");
+    assert!(i.is_bonus && i.episode.is_none() && !i.is_extra);
+    for (folder, year) in [("Calm Harbor", None), ("Calm Harbor (2010)", Some(2010))] {
+        let i = parse(&format!(
+            "{folder}/Calm.Harbor.S04.1080p.BluRay.x265/Calm.Harbor.The.Long.Night.2016.1080p.BluRay.x264.mkv"
+        ));
+        assert!(i.is_bonus);
+        assert_eq!(i.year, year);
+    }
+    Ok(())
+}
+
+#[test]
+fn late_movie_sidecar_disambiguates_half_episode_but_keeps_numbered_runs() -> Result<()> {
+    let f = Fixture::new()?;
+    f.file("Late/Calm Late - 06.5.mkv", b"v")?;
+    f.file("Regular/Calm Episodes - 01.mkv", b"v")?;
+    f.file("Regular/Calm Episodes - 02.mkv", b"v")?;
+    f.library.scan()?;
+    assert!(f.library.all()?.iter().all(|item| item.series.is_some()));
+    for folder in ["Late", "Regular"] {
+        f.file(
+            &format!("{folder}/movie.nfo"),
+            b"https://www.imdb.com/title/tt0056802/",
+        )?;
+    }
+    f.library.scan()?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 3);
+    let film = items.iter().find(|i| i.series.is_none()).unwrap();
+    assert_eq!(film.provider_id("imdb").as_deref(), Some("tt0056802"));
+    for number in [1, 2] {
+        let part = items.iter().find(|i| i.episode == Some(number)).unwrap();
+        assert_eq!(part.series.as_deref(), Some("Calm Episodes"));
+        assert!(part.provider_id("imdb").is_none());
+    }
     Ok(())
 }

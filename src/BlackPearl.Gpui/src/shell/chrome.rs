@@ -707,6 +707,95 @@ fn resize_handles(el: Div) -> Div {
     root
 }
 
+impl Shell {
+    fn update_card(&self, cx: &Context<Self>) -> Option<Div> {
+        let (version, message, progress) = self.settings.read(cx).update_offer()?;
+        let t = self.theme;
+        let busy = progress.is_some();
+        let button = |id: &'static str, label: &'static str, install| {
+            div()
+                .id(id)
+                .h(px(40.))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .when(!busy, |s| {
+                    s.cursor_pointer()
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.settings
+                                .update(cx, |settings, cx| settings.answer_update(install, cx));
+                        }))
+                })
+                .map(t.pebble(install, !busy))
+                .when(busy, |s| s.opacity(0.45))
+                .child(label)
+        };
+        Some(
+            div()
+                .absolute()
+                .right(px(24.))
+                .bottom(px(if self.page == Page::Player { 24. } else { 54. }))
+                .w(px(420.))
+                .max_w_full()
+                .rounded(px(20.))
+                .p(px(22.))
+                .bg(t.elevated)
+                .text_color(t.ink)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .occlude()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .mb(px(10.))
+                        .child(
+                            div()
+                                .size(px(32.))
+                                .flex_none()
+                                .bg(t.accent_soft)
+                                .rounded(px(8.))
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .child(icon(0xe896, 14., t.accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("BlackPearl {version} is available")),
+                        ),
+                )
+                .child(div().mb(px(16.)).text_color(t.muted).child(message))
+                .when_some(progress, |s, percent| {
+                    s.child(
+                        div().h(px(6.)).mb(px(14.)).rounded_full().bg(t.well).child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(t.accent)
+                                .w(relative(percent as f32 / 100.)),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(button("update-later", "Later", false))
+                        .child(button("install-update", "Update", true)),
+                ),
+        )
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -774,6 +863,7 @@ impl Render for Shell {
                 }),
             )
             .child(self.layout(window, cx))
+            .children(self.update_card(cx))
             .when(self.queues.read(cx).is_offering(), |d| {
                 d.child(
                     div()

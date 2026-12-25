@@ -1,4 +1,6 @@
 use super::*;
+#[path = "card_menu.rs"]
+mod card_menu;
 
 #[derive(Clone)]
 enum Choice {
@@ -9,6 +11,13 @@ enum Choice {
     HideContinue(usize, bool),
     Open(usize),
     Select(usize),
+    SelectAll,
+    Clear,
+    Copy(String),
+    Submenu(Menu),
+    Append(Option<String>),
+    Disabled,
+    Edit(Option<usize>, MetadataEdit),
 }
 
 pub(super) fn language(code: &str) -> &str {
@@ -247,72 +256,269 @@ impl Browse {
                     ),
                 ]
             }
+            Menu::Selection => self.selection_choices(None, cx),
+            Menu::AddQueue(_) | Menu::AddSelected => {
+                let Some(queues) = self.queues.read(cx).local_choices() else {
+                    return vec![];
+                };
+                queues
+                    .iter()
+                    .map(|q| (q.name.clone(), false, Choice::Append(Some(q.id.clone()))))
+                    .chain(std::iter::once((
+                        "New queue…".to_string(),
+                        false,
+                        Choice::Append(None),
+                    )))
+                    .collect()
+            }
+            Menu::Card(i) if self.selection.len() > 1 && self.selection.contains(&i) => {
+                self.selection_choices(Some(i), cx)
+            }
+            Menu::Numbering(i) => {
+                let m = &self.db.items[self.cards[i].main];
+                let mut choices = Vec::new();
+                if m.numbering_order.starts_with("group:") {
+                    choices.push((
+                        "Order matching the file titles (TMDB)".into(),
+                        true,
+                        Choice::Disabled,
+                    ));
+                }
+                choices.extend(
+                    [
+                        ("aired", "Aired order"),
+                        ("absolute", "Absolute numbering"),
+                        ("dvd", "DVD order (TMDB)"),
+                    ]
+                    .map(|(key, label)| {
+                        (
+                            label.into(),
+                            m.numbering_order == key,
+                            Choice::Edit(Some(i), MetadataEdit::Numbering(key)),
+                        )
+                    }),
+                );
+                choices
+            }
+            Menu::Versions(i) => {
+                let main = self.cards[i].main;
+                let versions = self.db.versions(main);
+                versions
+                    .iter()
+                    .map(|&index| {
+                        let version = &self.db.items[index];
+                        let label = version_label(&self.db.items, index, &versions);
+                        if !version.available {
+                            return (
+                                format!("{label} · Unavailable"),
+                                index == main,
+                                Choice::Disabled,
+                            );
+                        }
+                        let key = format!("version:{}", version.title_key());
+                        let value = if version.series.is_some() {
+                            label.clone()
+                        } else {
+                            version.id.clone()
+                        };
+                        (
+                            label,
+                            index == main,
+                            Choice::Action(BrowseEvent::Version(key, value)),
+                        )
+                    })
+                    .collect()
+            }
             Menu::Card(i) => {
                 let Some(c) = self.cards.get(i) else {
                     return Vec::new();
                 };
                 let m = &self.db.items[c.main];
                 let ids = self.ids(i);
-                let mut choices = vec![("Open".to_string(), false, Choice::Open(i))];
-                let mut add = |label: &str, event: BrowseEvent| {
-                    choices.push((label.to_owned(), false, Choice::Action(event)))
-                };
-                if let Some(id) = ids.first() {
-                    if m.series.is_some() && c.level != Level::File {
-                        add("Play all", BrowseEvent::PlayAll(ids.clone()));
-                        add("Add to queue", BrowseEvent::QueueMany(ids.clone()));
-                    } else {
-                        add(
-                            if m.is_music() { "Play" } else { "Play locally" },
-                            BrowseEvent::Play(id.clone()),
-                        );
-                        if m.position_ms >= 10_000 {
-                            add("Start over", BrowseEvent::Restart(id.clone()));
-                        }
-                        if !m.is_music() {
-                            add("Watch together", BrowseEvent::WatchTogether(id.clone()));
-                        }
-                        add("Add to queue", BrowseEvent::AddToQueue(id.clone()));
-                    }
-                    if !m.is_music() {
-                        add(
-                            if c.watched {
-                                "Mark as unwatched"
-                            } else {
-                                "Mark as watched"
-                            },
-                            BrowseEvent::SetWatched(ids.clone(), !c.watched),
-                        );
-                    }
-                    add("Open file location", BrowseEvent::OpenFolder(id.clone()));
-                }
-                if self.can_acquire(m, cx) && (c.level == Level::File || m.series.is_none()) {
-                    add("Acquire", BrowseEvent::Acquire(m.id.clone(), None));
-                }
-                if !m.is_music() && !m.is_virtual {
-                    add("Fix match", BrowseEvent::FixMatch(m.id.clone()));
-                }
-                add(
-                    "Remove from library",
-                    BrowseEvent::Remove(
-                        c.members
-                            .iter()
-                            .map(|&i| self.db.items[i].id.clone())
-                            .collect(),
-                    ),
-                );
+                let group = c.level != Level::File && (m.series.is_some() || m.is_music());
+                let mut choices = vec![(
+                    if group { "Open" } else { "Details" }.into(),
+                    false,
+                    Choice::Open(i),
+                )];
+                let playable = !ids.is_empty();
+                let can_queue = self.queues.read(cx).local_choices().is_some();
                 choices.push((
-                    "Select".to_string(),
-                    self.selection.contains(&i),
+                    if group { "Play all" } else { "Play" }.into(),
+                    false,
+                    if playable {
+                        Choice::Action(BrowseEvent::PlayAll(ids))
+                    } else {
+                        Choice::Disabled
+                    },
+                ));
+                choices.push((
+                    "Add to queue".into(),
+                    false,
+                    if can_queue {
+                        Choice::Submenu(Menu::AddQueue(i))
+                    } else {
+                        Choice::Disabled
+                    },
+                ));
+                let selected = self.selection.contains(&i);
+                choices.push((
+                    if selected { "Deselect" } else { "Select" }.into(),
+                    false,
                     Choice::Select(i),
                 ));
+                if self.can_acquire(m, cx) && (c.level == Level::File || m.series.is_none()) {
+                    choices.push((
+                        "Acquire".into(),
+                        false,
+                        Choice::Action(BrowseEvent::Acquire(m.id.clone(), None)),
+                    ));
+                }
+                let remove = self.removable(std::iter::once(i));
+                if !remove.is_empty() {
+                    choices.push((
+                        if group {
+                            "Remove unavailable videos from library"
+                        } else {
+                            "Remove from library"
+                        }
+                        .into(),
+                        false,
+                        Choice::Action(BrowseEvent::Remove(remove)),
+                    ));
+                }
+                if !m.is_music() {
+                    let locked = self
+                        .metadata_targets(std::iter::once(i), false)
+                        .iter()
+                        .all(|&j| self.db.items[j].metadata_locked);
+                    choices.push((
+                        "Lock metadata".into(),
+                        locked,
+                        Choice::Edit(Some(i), MetadataEdit::Lock(!locked)),
+                    ));
+                    if m.series.is_some() {
+                        choices.push((
+                            "Episode numbering".into(),
+                            false,
+                            Choice::Submenu(Menu::Numbering(i)),
+                        ));
+                    }
+                    if !group && self.db.versions(c.main).len() > 1 {
+                        choices.push((
+                            "Choose version".into(),
+                            false,
+                            Choice::Submenu(Menu::Versions(i)),
+                        ));
+                    }
+                    if !group && !m.is_virtual {
+                        choices.push((
+                            "Export NFO metadata".into(),
+                            false,
+                            Choice::Action(BrowseEvent::ExportNfo(m.id.clone())),
+                        ));
+                    }
+                }
+                if !group {
+                    choices.push(("Copy file path".into(), false, Choice::Copy(m.path.clone())));
+                }
                 choices
             }
         }
     }
+    fn selection_choices(
+        &self,
+        card: Option<usize>,
+        cx: &gpui::App,
+    ) -> Vec<(String, bool, Choice)> {
+        let mut result = vec![];
+        let mut add = |label: &str, enabled: bool, choice: Choice| {
+            result.push((
+                label.into(),
+                false,
+                if enabled { choice } else { Choice::Disabled },
+            ));
+        };
+        if let Some(i) = card {
+            for (label, event, enabled) in self.selection_actions() {
+                if matches!(event, BrowseEvent::QueueMany(_)) {
+                    add(
+                        label,
+                        enabled && self.queues.read(cx).local_choices().is_some(),
+                        Choice::Submenu(Menu::AddQueue(i)),
+                    );
+                } else {
+                    add(label, enabled, Choice::Action(event));
+                }
+            }
+        }
+        let targets = self.metadata_targets(self.selection.iter().copied(), false);
+        for (label, lock) in [("Lock metadata", true), ("Unlock metadata", false)] {
+            add(
+                label,
+                targets
+                    .iter()
+                    .any(|&i| self.db.items[i].metadata_locked != lock),
+                Choice::Edit(None, MetadataEdit::Lock(lock)),
+            );
+        }
+        add(
+            "Select all",
+            self.selection.len() < self.cards.len(),
+            Choice::SelectAll,
+        );
+        add("Clear selection", true, Choice::Clear);
+        result
+    }
+
     fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        if matches!(choice, Choice::Disabled) {
+            return;
+        }
+        let origin = self.menu.take();
         match choice {
+            Choice::Disabled => {}
+            Choice::Submenu(menu) => {
+                if let Some((_, point)) = origin {
+                    self.show_menu(menu, point, window, cx);
+                }
+            }
+            Choice::Append(destination) => {
+                let ids = match origin {
+                    Some((Menu::AddQueue(i), _))
+                        if self.selection.len() < 2 || !self.selection.contains(&i) =>
+                    {
+                        self.ids(i)
+                    }
+                    Some((Menu::AddQueue(_) | Menu::AddSelected, _)) => {
+                        self.selection.iter().flat_map(|&i| self.ids(i)).collect()
+                    }
+                    _ => return,
+                };
+                self.queues.update(cx, |queues, cx| {
+                    queues.add_from_catalog(destination, ids, window, cx)
+                });
+            }
+            Choice::Edit(index, edit) => {
+                let cards = index
+                    .into_iter()
+                    .chain(self.selection.iter().copied().filter(|_| index.is_none()));
+                let targets =
+                    self.metadata_targets(cards, matches!(edit, MetadataEdit::Numbering(_)));
+                cx.emit(BrowseEvent::EditMetadata(
+                    targets
+                        .into_iter()
+                        .map(|i| self.db.items[i].id.clone())
+                        .collect(),
+                    edit,
+                ));
+            }
+            Choice::SelectAll => {
+                self.selection = (0..self.cards.len()).collect();
+                self.anchor = Some(0);
+            }
+            Choice::Clear => self.clear_selection(cx),
+            Choice::Copy(path) => cx.write_to_clipboard(ClipboardItem::new_string(path)),
             Choice::Action(event) => cx.emit(event),
             Choice::Details(id) => self.open_details(id, cx),
             Choice::HideContinue(slot, keyboard) => {
@@ -336,7 +542,7 @@ impl Browse {
         cx.notify();
     }
     pub(super) fn menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((menu, _)) = self.menu else {
+        let Some((menu, position)) = self.menu else {
             return;
         };
         let choices = self.choices(menu, cx);
@@ -346,8 +552,27 @@ impl Browse {
             cx.notify();
             return;
         }
+        let had_highlight = self.menu_highlight;
+        self.menu_highlight = true;
         match key {
+            "left" | "escape" if menu.parent_card().is_some() => {
+                if let Some(i) = menu.parent_card() {
+                    self.show_menu(Menu::Card(i), position, window, cx);
+                    self.menu_highlight = true;
+                    self.menu_index = self
+                        .choices(Menu::Card(i), cx)
+                        .iter()
+                        .position(|(_, _, c)| matches!(c,Choice::Submenu(m) if *m == menu))
+                        .unwrap_or(0);
+                }
+            }
+            "right" => {
+                if let Some((_, _, choice @ Choice::Submenu(_))) = choices.get(self.menu_index) {
+                    self.choose(choice.clone(), window, cx);
+                }
+            }
             "up" => self.menu_index = (self.menu_index + len - 1) % len,
+            "down" if !had_highlight => self.menu_index = 0,
             "down" => self.menu_index = (self.menu_index + 1) % len,
             "home" => self.menu_index = 0,
             "end" => self.menu_index = len - 1,
@@ -387,6 +612,12 @@ impl Browse {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        if !matches!(
+            menu,
+            Menu::Filter(_) | Menu::Continue { .. } | Menu::Mystery(_)
+        ) {
+            return self.card_popup(menu, p, window, cx);
+        }
         let heading = match menu {
             Menu::Filter(i) => Some(match i {
                 0 => "Audio language",
@@ -417,10 +648,12 @@ impl Browse {
                     |(index, (label, selected, choice))| {
                         let first = index == 0 && matches!(menu, Menu::Filter(_));
                         let remove = matches!(choice, Choice::HideContinue(..));
+                        let disabled = matches!(choice, Choice::Disabled);
                         row()
                             .id(("menu-row", index))
                             .flex_none()
-                            .cursor_pointer()
+                            .when(!disabled, |s| s.cursor_pointer())
+                            .when(disabled, |s| s.opacity(0.45))
                             .h(px(34.))
                             .px(px(10.))
                             .gap(px(8.))
@@ -442,6 +675,12 @@ impl Browse {
                                     .when(selected, |s| s.font_weight(FontWeight::SEMIBOLD)),
                             )
                             .when(selected, |s| s.child(icon(0xe73e, 12., t.accent)))
+                            .when(matches!(choice, Choice::Submenu(_)), |s| {
+                                s.child(icon(0xe76c, 12., t.muted))
+                            })
+                            .when(matches!(choice, Choice::Select(_)), |s| {
+                                s.child(text("Ctrl+Click", 12., t.muted))
+                            })
                             .when(
                                 remove && matches!(menu, Menu::Continue { slot: 1.., .. }),
                                 |s| s.child(text("Del", 12., t.muted)),

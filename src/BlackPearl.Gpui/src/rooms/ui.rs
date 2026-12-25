@@ -1,3 +1,4 @@
+mod voice_panel;
 use super::*;
 use crate::theme::{DISPLAY_FONT, icon};
 
@@ -422,7 +423,13 @@ impl Rooms {
                     .flex_wrap()
                     .child(self.button(
                         "join-saved",
-                        if live { "Open player" } else { "Join" },
+                        if !live {
+                            "Join"
+                        } else if self.state.media.is_none() {
+                            "Browse library"
+                        } else {
+                            "Open player"
+                        },
                         true,
                         cx,
                         move |this, _, cx| {
@@ -440,7 +447,9 @@ impl Rooms {
                     })
                     .child(self.button(
                         "voice",
-                        if live && self.voice_active {
+                        if (live || !self.connected()) && self.joining_voice() {
+                            "Cancel voice"
+                        } else if live && self.voice_active {
                             "Leave voice"
                         } else {
                             "Join voice"
@@ -448,7 +457,9 @@ impl Rooms {
                         false,
                         cx,
                         move |this, w, cx| {
-                            if !live && let Some(target) = this.saved_room().cloned() {
+                            if this.voice_pending && !this.connected() {
+                                this.cancel_voice_pending(cx);
+                            } else if !live && let Some(target) = this.saved_room().cloned() {
                                 this.join(target, cx);
                                 this.voice_pending = true;
                             } else {
@@ -465,6 +476,12 @@ impl Rooms {
                             |this, _, cx| this.toggle_mic(cx),
                         ))
                     }),
+            )
+            .when(
+                (live
+                    && (self.voice_active || self.joining_voice() || self.other_voice_count() > 0))
+                    || (!self.connected() && self.voice_pending),
+                |d| d.child(self.voice_summary(cx)),
             )
             .when(
                 live && self.state.media.is_some() && (self.streaming() || self.converted()),
@@ -485,7 +502,19 @@ impl Rooms {
                         quality = quality.child(self.label(selected));
                     }
                     let hint = if !self.streaming() {
-                        "Whoever is streaming chooses the quality."
+                        let host = self.host_name().unwrap_or_else(|| "The streamer".into());
+                        let mut hint = if self.state.stream.as_ref().is_some_and(|s| s.preparing) {
+                            format!("{host} is preparing the video in {selected}.")
+                        } else {
+                            format!("{host} chooses the quality for the room.")
+                        };
+                        if let Some(rate) = self.guest_rate {
+                            hint.push_str(&format!(
+                                " You are receiving about {:.1} Mbps.",
+                                rate as f64 / 1000.
+                            ));
+                        }
+                        hint
                     } else {
                         self.quality_notice
                             .as_deref()
@@ -494,11 +523,33 @@ impl Rooms {
                             } else {
                                 "This PC converts the video with the selected audio and subtitles."
                             })
+                            .to_owned()
                     };
                     d.child(divider())
                         .child(self.label("Stream quality"))
                         .child(quality)
-                        .child(self.hint(hint.to_owned()))
+                        .child(self.hint(hint))
+                        .when_some(
+                            self.rate.as_ref().filter(|_| self.streaming()),
+                            |d, (name, rate)| {
+                                let advice = (!self.quality_failed)
+                                    .then(|| {
+                                        super::conversion::advice(
+                                            &self.state,
+                                            self.duration_ms,
+                                            self.class_height,
+                                            *rate,
+                                        )
+                                    })
+                                    .flatten()
+                                    .map(|a| a.hint())
+                                    .unwrap_or_default();
+                                d.child(self.hint(format!(
+                                    "{name} is receiving about {:.1} Mbps.{advice}",
+                                    *rate as f64 / 1000.
+                                )))
+                            },
+                        )
                 },
             )
             .child(divider())
@@ -846,25 +897,6 @@ impl Rooms {
                                 cx.notify();
                             })),
                     )
-                    .when_some(
-                        self.browser.as_ref().filter(|_| self.live(room)),
-                        |d, name| {
-                            d.child(
-                                row()
-                                    .flex_wrap()
-                                    .child(self.hint(format!("{name} is browsing your library")))
-                                    .child(self.button(
-                                        "end-library-session",
-                                        "End session",
-                                        false,
-                                        cx,
-                                        |this, _, cx| {
-                                            this.send(Command::EndLibrarySession, cx);
-                                        },
-                                    )),
-                            )
-                        },
-                    )
                     .children(
                         self.roster
                             .people
@@ -927,7 +959,7 @@ impl Render for Rooms {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(debug_assertions)]
         self.open_guest_fixture(cx);
-        if self.viewing.is_some() {
+        if self.viewing.is_some() || self.following() {
             return self.guest_view(cx);
         }
         self.poll_presence(cx);
@@ -1000,6 +1032,37 @@ impl Render for Rooms {
             .size_full()
             .text_color(t.ink)
             .child(self.heading(cx))
+            .when_some(self.browser.as_ref(), |s, b| {
+                s.child(
+                    row()
+                        .flex_wrap()
+                        .mb(px(10.))
+                        .child(self.hint(format!("{} is browsing your library", b.name)))
+                        .when(b.view.is_some(), |d| {
+                            d.child(self.button(
+                                "follow-guest",
+                                "Follow",
+                                false,
+                                cx,
+                                |this, _, cx| this.follow_guest(cx),
+                            ))
+                        })
+                        .child(self.button(
+                            "end-library-session",
+                            "End session",
+                            false,
+                            cx,
+                            |this, _, cx| {
+                                if this.sender.is_none() {
+                                    this.visitor(None, cx);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.send(Command::EndLibrarySession, cx);
+                            },
+                        )),
+                )
+            })
             .when(busy, |d| {
                 d.child(
                     row()

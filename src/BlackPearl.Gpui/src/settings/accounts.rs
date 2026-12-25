@@ -77,7 +77,7 @@ fn normalize(value: &str) -> Result<&str> {
 fn tmdb_status(value: &str) -> String {
     if !value.is_empty() {
         "Personal key saved securely."
-    } else if option_env!("BLACKPEARL_TMDB_API_KEY").is_some() {
+    } else if crate::bundled_tmdb().is_some() {
         "Using the bundled BlackPearl key."
     } else {
         "This build needs a TMDB key."
@@ -87,7 +87,7 @@ fn tmdb_status(value: &str) -> String {
 fn subtitle_status(value: &SubtitleAccount) -> String {
     if !value.user.is_empty() {
         format!("Signed in as {}.", value.user)
-    } else if value.key.is_empty() && option_env!("BLACKPEARL_OPENSUBTITLES_API_KEY").is_none() {
+    } else if value.key.is_empty() && crate::bundled_subtitles().is_none() {
         "This build has no OpenSubtitles key. Add your own API key below to search and download."
             .into()
     } else {
@@ -99,7 +99,7 @@ fn sign_in(account: &SubtitleAccount) -> Result<()> {
         return Ok(());
     }
     let key = if account.key.is_empty() {
-        option_env!("BLACKPEARL_OPENSUBTITLES_API_KEY").unwrap_or_default()
+        crate::bundled_subtitles().unwrap_or_default()
     } else {
         &account.key
     };

@@ -605,7 +605,7 @@ fn apply(item: &MediaItem, t: &Title, art: &Pictures, mode: Mode, tracked: bool)
 }
 
 mod refresh;
-pub(super) use refresh::{fix, refresh};
+pub(super) use refresh::{fix, refresh, refresh_numbering};
 
 #[cfg(test)]
 mod tests {

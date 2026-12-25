@@ -732,6 +732,7 @@ dependencies = [
  "chrono",
  "cpal",
  "embed-resource",
+ "flate2",
  "futures-util",
  "gpui",
  "gpui_platform",
@@ -750,6 +751,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -764,6 +766,7 @@ dependencies = [
  "webrtc",
  "whatlang",
  "windows 0.62.2",
+ "x11rb",
  "zbus 5.19.0",
  "zip",
 ]

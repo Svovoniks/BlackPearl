@@ -1,7 +1,7 @@
 //! A room offers an immutable snapshot, addressed only by opaque media IDs.
 //! Media paths stay on the owner. Only the public projection below goes on wire.
 use super::{
-    protocol::{Wire, now_ms},
+    protocol::Wire,
     session::{Command, Session, Update},
 };
 use crate::{
@@ -36,7 +36,7 @@ pub(super) fn limit(text: &str, mut remaining: usize) -> String {
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.encode_utf16().count() <= 128 && !id.contains(['/', '\\', '\0'])
 }
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Browse {
     pub query: String,
@@ -67,6 +67,8 @@ pub(super) struct Card {
     pub position_ms: i64,
     #[serde(skip)]
     pub image: Option<Arc<gpui::Image>>,
+    #[serde(skip)]
+    pub local_art: Option<std::path::PathBuf>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Page {
@@ -277,15 +279,42 @@ pub(super) struct Draw {
     pub unseen: usize,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct View {
-    browse: Browse,
-    loaded_count: usize,
+pub(super) struct View {
+    pub browse: Browse,
+    pub loaded_count: usize,
     #[serde(default)]
-    scroll_fraction: f64,
-    selected_id: Option<String>,
-    hovered_id: Option<String>,
+    pub scroll_fraction: f64,
+    pub selected_id: Option<String>,
+    pub hovered_id: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Pointer {
+    pub x: f32,
+    pub y: f32,
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub card_x: f32,
+    #[serde(default)]
+    pub card_y: f32,
+}
+impl Pointer {
+    fn valid(&self) -> bool {
+        [self.x, self.y, self.card_x, self.card_y]
+            .iter()
+            .all(|n| (0.0..=1.0).contains(n))
+            && self.card_id.as_deref().is_none_or(valid_id)
+    }
+}
+
+pub(super) struct Visitor {
+    pub id: String,
+    pub name: String,
+    pub view: Option<View>,
+    pub offers: Arc<Offers>,
 }
 
 pub(super) struct Offers {
@@ -360,7 +389,7 @@ impl Offers {
         loc.season = season;
         self.db.browse(&loc)
     }
-    fn entry(&self, c: &catalog::Card, section: Option<&str>) -> Card {
+    fn entry(&self, c: &catalog::Card, section: Option<&str>, local: bool) -> Card {
         let m = &self.db.items[c.main];
         let (level, season) = match c.level {
             Level::Title if m.series.is_some() => ("series", None),
@@ -379,10 +408,18 @@ impl Offers {
             year: m.year,
             overview: limit(m.detail_overview().unwrap_or_default(), 400),
             runtime_minutes: m.runtime_minutes,
-            thumbnail: c
-                .art
-                .as_deref()
-                .and_then(|path| jpeg(path, Resolution::Thumbnail)),
+            thumbnail: if local {
+                None
+            } else {
+                c.art
+                    .as_deref()
+                    .and_then(|path| jpeg(path, Resolution::Thumbnail))
+            },
+            local_art: if local {
+                c.art.as_deref().map(Into::into)
+            } else {
+                None
+            },
             home_section: section.map(str::to_string),
             episodes: if section.is_some() && m.series.is_some() {
                 c.files.len()
@@ -442,7 +479,7 @@ impl Offers {
             current.or(pick)
         };
         Ok(Draw {
-            entry: selected.map(|c| self.entry(c, Some("draw"))),
+            entry: selected.map(|c| self.entry(c, Some("draw"), false)),
             matches,
             unseen,
         })
@@ -460,6 +497,13 @@ impl Offers {
         self.location(&view.browse)
     }
     pub(super) fn page(&self, b: Browse) -> Result<Page> {
+        self.cards(b, None)
+    }
+    pub(super) fn mirror(&self, view: &View) -> Result<Page> {
+        self.describe_view(view)?;
+        self.cards(view.browse.clone(), Some(view.loaded_count))
+    }
+    fn cards(&self, b: Browse, local: Option<usize>) -> Result<Page> {
         let location = self.location(&b)?;
         let q = b.query.trim().to_lowercase();
         let kind = ["", "Movie", "Show", "Anime"][b.category as usize];
@@ -538,11 +582,15 @@ impl Offers {
                     .map(|c| (c, None)),
             );
         }
-        let page = b.page.min(cards.len().saturating_sub(1) / 8);
+        let page = if local.is_some() {
+            0
+        } else {
+            b.page.min(cards.len().saturating_sub(1) / 8)
+        };
         let entries = cards
             .iter()
             .skip(page * 8)
-            .take(8)
+            .take(local.unwrap_or(8))
             .map(|&(card, section)| {
                 if section == Some("continue")
                     && let Some(next) = card.next
@@ -554,12 +602,12 @@ impl Offers {
                             .into_iter()
                             .find(|c| c.main == next)
                     {
-                        let mut entry = self.entry(&episode, section);
+                        let mut entry = self.entry(&episode, section, local.is_some());
                         entry.title = limit(&format!("{series} · {}", entry.title), 180);
                         return entry;
                     }
                 }
-                self.entry(card, section)
+                self.entry(card, section, local.is_some())
             })
             .collect();
         Ok(Page {
@@ -642,6 +690,8 @@ pub(super) struct Catalog {
     pub viewing: Option<String>,
     pub viewing_active: bool,
     limits: HashMap<String, (Instant, u16)>,
+    pointer_limits: HashMap<String, (Instant, u16)>,
+    pub pointers: std::collections::HashSet<String>,
     location: String,
     view: Option<View>,
     query: String,
@@ -652,22 +702,24 @@ pub(super) struct Catalog {
 impl Catalog {
     pub fn forget(&mut self, id: &str) {
         self.limits.remove(id);
+        self.pointer_limits.remove(id);
+        self.pointers.remove(id);
         if self.viewing.as_deref() == Some(id) {
             self.viewing = None;
             self.viewing_active = false;
         }
     }
     fn admit(&mut self, id: &str) -> bool {
-        let (start, count) = self
-            .limits
-            .entry(id.to_owned())
-            .or_insert((Instant::now(), 0));
+        Self::within(&mut self.limits, id, 80)
+    }
+    fn within(limits: &mut HashMap<String, (Instant, u16)>, id: &str, limit: u16) -> bool {
+        let (start, count) = limits.entry(id.to_owned()).or_insert((Instant::now(), 0));
         if start.elapsed().as_secs() >= 1 {
             *start = Instant::now();
             *count = 0;
         }
         *count = count.saturating_add(1);
-        *count <= 80
+        *count <= limit
     }
     pub fn expire_uploads(&mut self) {
         self.uploads.retain(|u| u.touched.elapsed().as_secs() < 30);
@@ -760,9 +812,11 @@ impl Catalog {
         }));
     }
     pub fn share(&self) -> Wire {
-        let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()) | 2);
+        let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()) | 2 | 4);
         if let Some((id, name, _)) = &self.lease {
-            msg.with(&json!({"peer":id,"name":name,"location":self.location,"query":self.query,"view":self.view,"updatedAt":now_ms()}))
+            // Scroll position, hover and selection belong to the owner alone.
+            // As in RoomClient.PublishLibrary, omit that view from room broadcasts.
+            msg.with(&json!({"peer":id,"name":name,"location":self.location,"query":self.query,"view":null,"updatedAt":0}))
         } else {
             msg
         }
@@ -778,9 +832,18 @@ impl Session {
         {
             let _ = p.send(&msg).await;
         }
-        let _ = self.tx.try_send(Update::Browser(
-            self.catalog.lease.as_ref().map(|(_, name, _)| name.clone()),
-        ));
+        self.tell_owner();
+    }
+    fn tell_owner(&self) {
+        let visitor = self.catalog.lease.as_ref().and_then(|(id, name, _)| {
+            Some(Visitor {
+                id: id.clone(),
+                name: name.clone(),
+                view: self.catalog.view.clone(),
+                offers: self.catalog.offers.clone()?,
+            })
+        });
+        let _ = self.tx.try_send(Update::Browser(visitor));
     }
     pub(super) async fn catalog_ready(&mut self, done: Completed) {
         let Some((id, _, _)) = &self.catalog.lease else {
@@ -819,6 +882,11 @@ impl Session {
                 return Ok(());
             }
             "catalog-share" => {
+                if msg.number & 4 != 0 {
+                    self.catalog.pointers.insert(id.into());
+                } else {
+                    self.catalog.pointers.remove(id);
+                }
                 if self.catalog.viewing.as_deref() == Some(id) {
                     let owns = msg
                         .read::<serde_json::Value>()
@@ -846,6 +914,12 @@ impl Session {
                 return Ok(());
             }
             "catalog-pointer" => {
+                if self.catalog.owns(id)
+                    && Catalog::within(&mut self.catalog.pointer_limits, id, 30)
+                {
+                    let pointer = msg.read::<Pointer>().ok().filter(Pointer::valid);
+                    let _ = self.tx.try_send(Update::Pointer(id.into(), pointer));
+                }
                 return Ok(());
             }
             _ => {}
@@ -894,11 +968,17 @@ impl Session {
                         && let Ok(location) =
                             self.catalog.offers.as_ref().unwrap().describe_view(&view)
                     {
+                        let changed = self.catalog.location != location
+                            || self.catalog.query != view.browse.query;
                         self.catalog.location = location;
                         self.catalog.query = view.browse.query.clone();
                         self.catalog.view = Some(view);
                         self.catalog.lease = Some((id.into(), person.name.clone(), Instant::now()));
-                        self.publish_catalog().await;
+                        if changed {
+                            self.publish_catalog().await;
+                        } else {
+                            self.tell_owner();
+                        }
                         return Ok(());
                     }
                     error("Invalid library view.")
@@ -923,7 +1003,10 @@ impl Session {
                     self.catalog.lease = Some((id.into(), person.name.clone(), Instant::now()));
                     self.catalog.location = location;
                     self.catalog.query = b.query.clone();
-                    self.catalog.view = None;
+                    // Keep following the existing page while the next one loads.
+                    if b.page == 0 {
+                        self.catalog.view = None;
+                    }
                     if msg.kind == "catalog-view" {
                         self.publish_catalog().await;
                         return Ok(());
@@ -1325,6 +1408,101 @@ mod tests {
         v.scroll_fraction = 1.0;
         v.hovered_id = Some("unknown".into());
         assert!(db.describe_view(&v).is_err());
+    }
+
+    #[test]
+    fn follow_uses_the_offered_order_without_publicizing_scroll_selection_or_local_art() {
+        let db = Offers::new(
+            (0..19)
+                .map(|n| MediaItem {
+                    poster: Some(format!("art-{n}.jpg")),
+                    ..film(n)
+                })
+                .collect(),
+        );
+        let view = View {
+            browse: Browse::default(),
+            loaded_count: 10,
+            selected_id: Some("film-0".into()),
+            hovered_id: Some("film-8".into()),
+            scroll_fraction: 0.75,
+        };
+        let local = db.mirror(&view).unwrap();
+        assert_eq!(local.entries.len(), 10);
+        assert!(
+            local
+                .entries
+                .iter()
+                .all(|c| c.local_art.is_some() && c.thumbnail.is_none())
+        );
+        assert!(!serde_json::to_string(&local).unwrap().contains("art-"));
+        let mut published = db.page(Browse::default()).unwrap().entries;
+        published.extend(
+            db.page(Browse {
+                page: 1,
+                ..Default::default()
+            })
+            .unwrap()
+            .entries,
+        );
+        assert!(
+            local
+                .entries
+                .iter()
+                .zip(published.iter())
+                .all(|(a, b)| a.id == b.id)
+        );
+        let catalog = Catalog {
+            offers: Some(db),
+            lease: Some(("guest".into(), "Guest".into(), Instant::now())),
+            view: Some(view),
+            ..Default::default()
+        };
+        let msg = catalog.share();
+        assert_eq!(msg.number, 7);
+        let data: serde_json::Value = msg.read().unwrap();
+        assert_eq!(data["peer"], "guest");
+        assert!(data["view"].is_null());
+        assert!(!msg.data.unwrap().contains("film-"));
+    }
+
+    #[test]
+    fn pointer_uses_its_own_budget_and_only_normalized_coordinates() {
+        let mut catalog = Catalog::default();
+        for _ in 0..30 {
+            assert!(Catalog::within(&mut catalog.pointer_limits, "peer", 30));
+        }
+        assert!(!Catalog::within(&mut catalog.pointer_limits, "peer", 30));
+        assert!(catalog.admit("peer"));
+        assert!(
+            Pointer {
+                x: 1.,
+                y: 0.7,
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Pointer {
+                card_x: f32::NAN,
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Pointer {
+                card_y: -0.01,
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !Pointer {
+                card_id: Some("unknown/path".into()),
+                ..Default::default()
+            }
+            .valid()
+        );
     }
 
     #[test]

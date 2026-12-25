@@ -14,8 +14,19 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+mod export;
+mod grouping;
+mod import;
+pub(crate) use import::import_profile;
+pub(crate) mod order;
+pub(crate) use grouping::holds_copies;
+pub(crate) use grouping::settle as group_shows;
 mod local;
+pub(crate) use local::Files as Sidecars;
 mod names;
+pub(crate) use names::filename_alias;
+mod repair;
+pub(crate) use repair::wikipedia_lead_year;
 mod retention;
 mod scan;
 pub(crate) mod store;
@@ -63,7 +74,7 @@ pub struct ScanReport {
 
 #[derive(Clone, Debug)]
 pub struct Library {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     retention_checked: std::sync::Arc<std::sync::Mutex<i64>>,
 }
 

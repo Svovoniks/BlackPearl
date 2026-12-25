@@ -117,6 +117,112 @@ impl Rooms {
                 is_host: true,
                 ..Default::default()
             }];
+            if let Ok(mode) = env::var("BLACKPEARL_GPUI_FOLLOW_FIXTURE") {
+                if mode.starts_with("rate") || mode.starts_with("voice") {
+                    let id = String::from("test-room");
+                    let code = "0".repeat(24);
+                    self.saved = vec![Saved {
+                        id: id.clone(),
+                        server: "".into(),
+                        code: code.clone(),
+                        name: "Film club".into(),
+                        host_key: None,
+                    }];
+                    self.active = Some(id.clone());
+                    self.details.insert(id, Details::default());
+                    self.joined = Some(Welcome {
+                        room: code,
+                        peer: "synthetic-guest-owner".into(),
+                        host: true,
+                        owner: false,
+                        host_key: None,
+                        guest_key: None,
+                        ice_servers: vec![],
+                        force_relay: false,
+                    });
+                    if mode.starts_with("voice") {
+                        self.roster.people.push(protocol::Person {
+                            id: "synthetic-friend".into(),
+                            name: "Sam".into(),
+                            approved: true,
+                            ..Default::default()
+                        });
+                        if mode == "voice-wait" {
+                            self.voice_pending = true;
+                            return;
+                        }
+                        self.state.voice = Some(vec![protocol::Voice {
+                            peer: "synthetic-friend".into(),
+                            slot: 2,
+                            joined: true,
+                            muted: false,
+                        }]);
+                        if mode != "voice-preview" {
+                            self.fixture_voice(mode == "voice-listen", mode == "voice-ptt");
+                            self.state.voice.as_mut().unwrap().push(protocol::Voice {
+                                peer: "synthetic-guest-owner".into(),
+                                slot: 1,
+                                joined: true,
+                                muted: self.muted,
+                            });
+                        }
+                        return;
+                    }
+                    self.state.media = Some(Media {
+                        id: "test-video".into(),
+                        title: "Borrowed Light".into(),
+                        length: 5_000_000_000,
+                        extension: ".mkv".into(),
+                        subtitles: None,
+                    });
+                    self.duration_ms = 5_000_000;
+                    self.class_height = 1080;
+                    if mode == "rate-guest" {
+                        self.joined.as_mut().unwrap().host = false;
+                        self.joined.as_mut().unwrap().peer = "synthetic-friend".into();
+                        self.roster.people.push(protocol::Person {
+                            id: "synthetic-friend".into(),
+                            name: "Sam".into(),
+                            approved: true,
+                            ..Default::default()
+                        });
+                        self.state.stream = Some(protocol::Stream {
+                            id: "test-stream".into(),
+                            media_id: "test-video".into(),
+                            quality: "720p".into(),
+                            height: 720,
+                            video_kbps: 2800,
+                            duration_ms: 5_000_000,
+                            segment_ms: 4000,
+                            segments: 1250,
+                            preparing: false,
+                        });
+                        self.guest_rate = Some(4050);
+                    } else {
+                        if mode == "rate-failed" {
+                            self.quality = "720p";
+                            self.quality_failed = true;
+                            self.quality_notice =
+                                Some("Conversion failed. Streaming the original file.".into());
+                        }
+                        self.rate = Some(("Sam".into(), 4050));
+                    }
+                    return;
+                }
+                self.browser = Some(catalog::Visitor {
+                    id: "synthetic-guest-owner".into(),
+                    name: "Alex".into(),
+                    view: Some(catalog::View {
+                        loaded_count: 16,
+                        scroll_fraction: if mode == "scrolled" { 0.55 } else { 0. },
+                        hovered_id: Some("movie-1".into()),
+                        selected_id: (mode == "details").then(|| "movie-0".into()),
+                        ..Default::default()
+                    }),
+                    offers: self.guest.fixture.clone().unwrap(),
+                });
+                return;
+            }
             self.host_queues = Some(serde_json::json!({
                 "queues":[{"id":"q","name":"Movie night","mediaIds":[]}],
                 "media":[], "activeIndex":-1

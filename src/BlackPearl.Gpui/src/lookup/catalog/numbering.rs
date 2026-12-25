@@ -13,6 +13,67 @@ pub(super) fn listing(p: &Providers, t: &mut Title, entries: &[MediaItem]) -> Re
     p.ordered_episodes(t, order)
 }
 
+// A different order has to explain almost all the local titles and improve
+// at least two. Treat incomplete or incomparable evidence as inconclusive.
+pub(super) fn weigh(
+    p: &Providers,
+    t: &mut Title,
+    entries: &[MediaItem],
+    marked: bool,
+) -> Result<Option<(String, String)>> {
+    use crate::library::{
+        holds_copies,
+        order::{Evidence, can_choose},
+    };
+    if t.provider != "tmdb" || marked || holds_copies(entries) {
+        return Ok(None);
+    }
+    let files = entries
+        .iter()
+        .filter(|i| i.available && !i.is_virtual && !i.metadata_locked);
+    if !can_choose(files.clone()) {
+        return Ok(None);
+    }
+    let evidence = Evidence::new(files);
+    if !evidence.enough() {
+        return Ok(None);
+    }
+    let agreement = |title: &Title| {
+        evidence.agreement(|s, e| title.seasons.get(&s)?.episodes.get(&e)?.title.as_deref())
+    };
+    let (current, total) = agreement(t);
+    let mut order = entries[0].numbering_order.clone();
+    if total >= 3 && current * 10 < total * 9 {
+        let mut alternatives = p.episode_groups(t.id)?;
+        alternatives.push("aired".into());
+        let mut best = None;
+        let mut score = current;
+        for other in alternatives.into_iter().filter(|o| o != &order) {
+            p.net.stop.check()?;
+            let mut candidate = t.clone();
+            if other == "aired" {
+                candidate = p.details(t)?;
+            }
+            p.ordered_episodes(&mut candidate, &other)?;
+            let (agree, compared) = agreement(&candidate);
+            if compared >= 3
+                && agree * 10 >= compared * 9
+                && agree >= current + 2.max(total.div_ceil(10))
+                && agree > score
+            {
+                score = agree;
+                best = Some((other, candidate));
+            }
+        }
+        if let Some((chosen, title)) = best {
+            order = chosen;
+            *t = title;
+        }
+    }
+    let signature = evidence.signature(&order);
+    Ok(Some((order, signature)))
+}
+
 const DATE: &str = "The filename air date does not identify exactly one provider episode. Correct its numbering manually.";
 const PART: &str = "Part-relative numbering needs an unambiguous provider season or broadcast break. Correct numbering manually if this part cannot be resolved.";
 const RANGE: &str = "This absolute episode range spans provider seasons. Split the file or correct its numbering before matching.";
@@ -39,6 +100,7 @@ impl Mapping {
             item.numbering_conflict = Some(reason.into());
         }
         if self.date {
+            item.numbering_order = "aired".into();
             item.season = None;
             item.episode = None;
             item.episode_end = None;

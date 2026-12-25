@@ -14,13 +14,14 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Files {
+pub(crate) struct Files {
     folders: HashMap<PathBuf, Directory>,
     sidecars: HashMap<PathBuf, Option<Nfo>>,
 }
 
 #[derive(Default)]
 struct Directory {
+    alignment: std::sync::OnceLock<names::model::Alignment>,
     files: Vec<PathBuf>,
     by_name: HashMap<String, usize>,
     audio_position: HashMap<PathBuf, i32>,
@@ -80,6 +81,11 @@ impl Files {
         })
     }
 
+    pub(super) fn alignment(&mut self, folder: &Path) -> &names::model::Alignment {
+        let dir = self.directory(folder);
+        dir.alignment
+            .get_or_init(|| names::model::Alignment::collect(&dir.files))
+    }
     pub(super) fn entries(&mut self, folder: &Path) -> &[PathBuf] {
         &self.directory(folder).files
     }
@@ -302,7 +308,25 @@ impl Files {
         item
     }
 
-    pub(super) fn nfo(&mut self, item: &mut MediaItem, folder: &Path) {
+    pub(super) fn says_film(&mut self, path: &Path) -> bool {
+        let Some(folder) = path.parent() else {
+            return false;
+        };
+        if self.find(folder, "movie.nfo").is_some() {
+            return true;
+        }
+        let Some(sidecar) = self.find(folder, &format!("{}.nfo", stem(path))) else {
+            return false;
+        };
+        self.sidecars
+            .entry(sidecar.clone())
+            .or_insert_with(|| Nfo::read(&sidecar).ok())
+            .as_ref()
+            .is_some_and(|v| v.root == "movie" || v.root.is_empty() && !v.providers.is_empty())
+    }
+
+    pub(super) fn nfo(&mut self, item: &mut MediaItem, folder: &Path) -> bool {
+        let mut readable = true;
         let mut paths = Vec::new();
         if item.series.is_some() {
             let series = item.series_path.as_deref().map(Path::new).unwrap_or(folder);
@@ -318,10 +342,12 @@ impl Files {
                 .entry(path.clone())
                 .or_insert_with(|| Nfo::read(&path).ok())
             else {
+                readable = false;
                 continue;
             };
             nfo.apply(item, &path);
         }
+        readable
     }
 }
 
@@ -450,7 +476,13 @@ impl Nfo {
         let episode = self.root == "episodedetails";
         let season = self.root == "season";
         let film = self.root == "movie";
-        if !episode && !season && (show || item.series.is_none() || film) {
+        if !episode
+            && !season
+            && (show
+                || item.series.is_none()
+                || film
+                || name(path).eq_ignore_ascii_case("tvshow.nfo"))
+        {
             item.provider_ids.extend(self.providers.clone());
             for provider in ["tmdb", "tvdb", "imdb", "tvmaze", "anidb", "anilist"] {
                 if let Some(id) = self
@@ -518,7 +550,10 @@ impl Nfo {
             item.absolute_episode = number("absoluteepisode").or(item.absolute_episode);
             item.absolute_episode_end = number("absoluteepisodeend").or(item.absolute_episode_end);
         } else if season {
-            item.season = number("seasonnumber").or(item.season);
+            if let Some(n) = number("seasonnumber") {
+                item.season = Some(n);
+                local("Season");
+            }
         } else {
             if let Some(y) = number("year") {
                 item.year = Some(y);
@@ -534,8 +569,12 @@ impl Nfo {
                 if item.kind == "Show" {
                     item.kind = "Movie".into();
                 }
-            } else if let Some(order) = self.value("displayorder") {
-                item.numbering_order = order.into();
+            } else if show {
+                item.metadata_type = Some("tv".into());
+                if let Some(order) = self.value("displayorder") {
+                    item.numbering_order = order.into();
+                    local("NumberingOrder");
+                }
             }
         }
         if let Some(title) = self.value("originaltitle") {
@@ -588,8 +627,8 @@ impl Nfo {
             item.rating = Some(rating);
             local("Rating");
         }
-        if let Some(thumb) = self.value("thumb") {
-            let remote = thumb.starts_with("http://") || thumb.starts_with("https://");
+        if let Some(thumb) = self.fields.get("thumb").and_then(|v| v.first()) {
+            let remote = thumb.starts_with("https://");
             let path = path.parent().unwrap_or(Path::new("")).join(thumb);
             let (field, media, url) = if episode {
                 (
@@ -607,9 +646,10 @@ impl Nfo {
                 ("Poster", &mut item.poster, &mut item.local_poster_url)
             };
             if remote {
-                *url = Some(thumb.into());
+                *url = Some(thumb.to_owned());
                 local(field);
             } else if path.is_file() {
+                *url = None;
                 *media = Some(path.to_string_lossy().into_owned());
                 local(field);
                 if show {

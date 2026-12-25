@@ -417,3 +417,338 @@ fn desktop_escaped_text_keeps_its_original_on_tmdb_refresh() {
         r#""Local text""#
     );
 }
+
+#[test]
+fn only_committed_refreshes_with_export_enabled_write_sidecars() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let item = f.file(1);
+    let path = Path::new(&item.path).with_extension("nfo");
+    std::fs::write(&item.path, b"fixture")?;
+    f.library.save(&item)?;
+    refresh(&f.p, &f.library, 1, |_| {})?;
+    assert!(!path.exists());
+    f.library.set_setting(
+        "metadata-options",
+        r#"{"providers":["tvmaze"],"saveNfo":true}"#,
+    )?;
+    f.p.options = Options::load(&f.library)?;
+    let db = f.library.connect()?;
+    db.execute_batch("UPDATE media SET json=json_set(json,'$.metadataFetchedAt',0); CREATE TRIGGER deny_update BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'test failure'); END;")?;
+    assert!(refresh(&f.p, &f.library, 1, |_| {}).is_err());
+    assert!(!path.exists());
+    db.execute_batch("DROP TRIGGER deny_update")?;
+    refresh(&f.p, &f.library, 1, |_| {})?;
+    assert!(std::fs::read_to_string(path)?.contains("<title>One</title>"));
+    Ok(())
+}
+
+#[test]
+fn filename_evidence_chooses_a_provider_order_and_respects_locks() -> Result<()> {
+    for locked in [true, false] {
+        let mut f = Fixture::new()?;
+        f.library
+            .set_setting("metadata-options", r#"{"providers":["tmdb"]}"#)?;
+        f.p.options = Options::load(&f.library)?;
+        f.p.net.offline(true,[
+            ("/3/tv/81",json!({"id":81,"name":"Fixture","overview":"Synopsis","first_air_date":"2021-04-04","seasons":[{"season_number":1}]})),
+            ("/3/tv/81/season/1",json!({"season_number":1,"episodes":[{"episode_number":1,"name":"Night"},{"episode_number":2,"name":"Dawn"},{"episode_number":3,"name":"Noon"}]})),
+            ("/3/tv/81/episode_groups",json!({"results":[{"type":3,"id":"disc"}]})),
+            ("/3/tv/episode_group/disc",json!({"groups":[{"order":1,"episodes":[{"order":0,"name":"Dawn"},{"order":1,"name":"Noon"},{"order":2,"name":"Night"}]}]})),
+        ]);
+        for (index, name) in ["Dawn", "Noon", "Night"].into_iter().enumerate() {
+            let mut item = f.file(index as i32 + 1);
+            item.poster_source = Some("https://www.themoviedb.org/tv/81".into());
+            item.episode_title = Some(name.into());
+            if locked {
+                item.locked_fields.push("NumberingOrder".into());
+            }
+            f.library.save(&item)?;
+        }
+        refresh(&f.p, &f.library, 1, |_| {})?;
+        let all = f.library.all()?;
+        assert_eq!(
+            all[0].numbering_order,
+            if locked { "aired" } else { "group:disc" }
+        );
+        assert_eq!(
+            all[0].episode_title.as_deref(),
+            Some(if locked { "Night" } else { "Dawn" })
+        );
+        assert_eq!(
+            f.library
+                .setting(&format!("episode-order-weighed:{}", all[0].show_key()))?
+                .is_some(),
+            !locked
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn toggling_missing_reconciles_fresh_shows_and_keeps_wanted_titles() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.library.save(&f.file(1))?;
+    refresh(&f.p, &f.library, 1, |_| {})?;
+    assert_eq!(f.library.all()?.len(), 3);
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["tvmaze"]}"#)?;
+    f.p.options = Options::load(&f.library)?;
+    refresh(&f.p, &f.library, 4, |_| {})?;
+    assert_eq!(f.library.all()?.len(), 1);
+    f.library.set_setting(
+        "metadata-options",
+        r#"{"providers":["tvmaze"],"importUpcoming":true}"#,
+    )?;
+    f.p.options = Options::load(&f.library)?;
+    refresh(&f.p, &f.library, 4, |_| {})?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 2);
+    assert!(items[1].is_virtual && items[1].season == Some(2));
+    Ok(())
+}
+
+#[test]
+fn numbering_refresh_is_scoped_to_selected_shows() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.file(1);
+    f.library.save(&first)?;
+    f.library.save(&f.file(2))?;
+    let mut second = f.file(3);
+    second.show_id = Some("other-release".into());
+    f.library.save(&second)?;
+    f.library
+        .set_setting("metadata-fetched-locale", "de-DE|DE")?;
+    let mut before = f.library.all()?;
+    let second = before.pop().unwrap();
+    refresh_numbering(&f.p, &f.library, &[first.id], |_| {})?;
+    let after = f.library.all()?;
+    assert_eq!(
+        after
+            .iter()
+            .filter(|i| i.metadata_id == Some(9) && !i.is_virtual)
+            .count(),
+        2
+    );
+    assert!(after.contains(&second));
+    assert_eq!(
+        f.library.setting("metadata-fetched-locale")?.as_deref(),
+        Some("de-DE|DE")
+    );
+    assert!(f.library.setting("missing-episodes-checked")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn alternate_filename_after_a_number_only_episode_can_identify_the_show() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut first = f.file(1);
+    let mut second = f.file(2);
+    first.path = r"D:\Shows\Local\Season 1\01.mkv".into();
+    second.path = r"D:\Shows\Local\Season 1\Example.S01E02 - Another Name.mkv".into();
+    for file in [&mut first, &mut second] {
+        file.series = Some("Local spelling".into());
+        file.title = "Local spelling".into();
+        file.show_id = Some("stable".into());
+        f.library.save(file)?;
+    }
+    refresh(&f.p, &f.library, 1, |_| {})?;
+    let files = f.library.all()?;
+    assert_eq!(files.len(), 3);
+    assert!(
+        files
+            .iter()
+            .all(|i| i.show_key() == "stable" && i.metadata_id == Some(9))
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_breaks_only_well_separated_movie_ties() -> Result<()> {
+    for (other, netflix, winner) in [
+        (Some(103), false, false),
+        (Some(106), false, false),
+        (Some(130), false, true),
+        (None, false, false),
+        (None, true, true),
+    ] {
+        let mut f = Fixture::new()?;
+        f.library
+            .set_setting("metadata-options", r#"{"providers":["tmdb"]}"#)?;
+        f.p.options = Options::load(&f.library)?;
+        let a = json!({"title":"Example","id":11,"release_date":"2014-05-01","runtime":100});
+        let b = json!({"title":"Example","id":21,"release_date":"2001-06-01","runtime":other});
+        f.p.net.offline(
+            true,
+            [
+                ("/3/search/movie", json!({"results":[a,b]})),
+                ("/3/movie/11", a),
+                ("/3/movie/21", b),
+                ("/3/movie/11/alternative_titles", json!({"titles":[]})),
+                ("/3/movie/21/alternative_titles", json!({"titles":[]})),
+                (
+                    "/3/movie/11/watch/providers",
+                    json!({"results":{"US":{"flatrate":[{"provider_name":"Netflix"}]}}}),
+                ),
+                (
+                    "/3/movie/21/watch/providers",
+                    json!({"results":{"US":{"flatrate":[{"provider_name":"Other"}]}}}),
+                ),
+            ],
+        );
+        f.library.save(&MediaItem {
+            id: "film".into(),
+            path: if netflix {
+                "Example.NF.WEB-DL.mkv"
+            } else {
+                "Example.mkv"
+            }
+            .into(),
+            title: "Example".into(),
+            source_library_kind: Some("Movie".into()),
+            file_runtime_minutes: Some(100),
+            ..Default::default()
+        })?;
+        refresh(&f.p, &f.library, 1, |_| {})?;
+        let row = f.library.all()?.remove(0);
+        assert_eq!(row.metadata_id, winner.then_some(11), "{other:?} {netflix}");
+    }
+    Ok(())
+}
+
+#[test]
+fn season_count_breaks_a_show_tie_only_when_all_other_shows_are_shorter() -> Result<()> {
+    for (count, chosen) in [(Some(2), true), (Some(5), false), (None, false)] {
+        let mut f = Fixture::new()?;
+        f.library
+            .set_setting("metadata-options", r#"{"providers":["tmdb"]}"#)?;
+        f.p.options = Options::load(&f.library)?;
+        let a =
+            json!({"name":"Example","id":11,"first_air_date":"2014-05-01","number_of_seasons":5});
+        let b = json!({"name":"Example","id":21,"first_air_date":"2001-06-01","number_of_seasons":count});
+        f.p.net.offline(
+            true,
+            [
+                ("/3/search/tv", json!({"results":[a,b]})),
+                ("/3/tv/11", a),
+                ("/3/tv/21", b),
+                ("/3/tv/11/alternative_titles", json!({"results":[]})),
+                ("/3/tv/21/alternative_titles", json!({"results":[]})),
+            ],
+        );
+        let mut item = f.file(1);
+        item.season = Some(3);
+        item.year = None;
+        item.numbering_source = Some("filename".into());
+        f.library.save(&item)?;
+        refresh(&f.p, &f.library, 1, |_| {})?;
+        let row = f.library.all()?.remove(0);
+        assert_eq!(row.metadata_id, chosen.then_some(11), "{count:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn local_refresh_reads_late_sidecars_before_provider_matching() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut file = f.file(1);
+    file.episode_overview = Some("My edit".into());
+    file.locked_fields.push("EpisodeOverview".into());
+    std::fs::write(&file.path, b"video")?;
+    f.library.save(&file)?;
+    let dir = f.dir.path();
+    let thumb = "https://image.tmdb.org/t/p/original/thumb.jpg";
+    let cache = dir.join("posters");
+    std::fs::create_dir_all(&cache)?;
+    let image = "0123456789ABCDEF0123456789ABCDEF.jpg";
+    let poster = cache.join(format!("gpui-{image}"));
+    std::fs::write(&poster, b"cached")?;
+    std::fs::write(cache.join(format!("gpui-{}.ref", hash(thumb))), image)?;
+    std::fs::write(
+        dir.join("tvshow.nfo"),
+        "<tvshow><tvmazeid>9</tvmazeid></tvshow>",
+    )?;
+    let nfo = Path::new(&file.path).with_extension("nfo");
+    std::fs::write(
+        &nfo,
+        format!(
+            "<episodedetails><title>Local name</title><plot>Different</plot><thumb>{thumb}</thumb><uniqueid type=\"tvmaze\">923</uniqueid></episodedetails>"
+        ),
+    )?;
+    let msg = refresh(&f.p, &f.library, 1, |_| {})?;
+    assert!(msg.contains("1 file updated"), "{msg}");
+    let item = f
+        .library
+        .all()?
+        .into_iter()
+        .find(|i| i.id == file.id)
+        .unwrap();
+    assert_eq!(item.episode_title.as_deref(), Some("Local name"));
+    assert_eq!(item.episode_overview.as_deref(), Some("My edit"));
+    assert_eq!(item.episode_poster.as_deref(), poster.to_str());
+    assert_eq!(item.metadata_id, Some(9));
+    std::fs::remove_file(nfo)?;
+    refresh(&f.p, &f.library, 1, |_| {})?;
+    let item = f
+        .library
+        .all()?
+        .into_iter()
+        .find(|i| i.id == file.id)
+        .unwrap();
+    assert_eq!(item.episode_title.as_deref(), Some("One"));
+    assert!(item.local_episode_poster_url.is_none());
+    Ok(())
+}
+
+#[test]
+fn provider_free_refresh_keeps_offline_edits_and_picks_up_new_order() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.library
+        .set_setting("metadata-options", r#"{"providers":[]}"#)?;
+    f.p.options = Options::load(&f.library)?;
+    let file = f.file(1);
+    std::fs::write(&file.path, b"video")?;
+    f.library.save(&file)?;
+    std::fs::write(
+        f.dir.path().join("tvshow.nfo"),
+        "<tvshow><title>Local show</title><displayorder>dvd</displayorder><lockdata>true</lockdata></tvshow>",
+    )?;
+    let msg = refresh(&f.p, &f.library, 1, |_| {})?;
+    assert!(msg.contains("No providers enabled"));
+    let item = f.library.all()?.remove(0);
+    assert_eq!(item.shown_title(), "Local show");
+    assert_eq!(item.numbering_order, "dvd");
+    assert!(item.metadata_locked);
+    Ok(())
+}
+
+#[test]
+fn anime_alias_recovers_an_unmatched_show_without_changing_other_libraries() -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let mut f = Fixture::new()?;
+    let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
+    zip.write_all(br#"<animetitles><anime><title>Romaji</title><title xml:lang="en">English Title</title></anime></animetitles>"#)?;
+    std::fs::write(f.dir.path().join("anidb-titles.xml.gz"), zip.finish()?)?;
+    let found = json!({"name":"English Title","id":9,"premiered":"2021-01-01","type":"Animation","language":"Japanese"});
+    f.p.net.offline(
+        false,
+        [
+            ("/search/shows", json!([{"show":found}])),
+            ("/shows/9/akas", json!([])),
+            ("/shows/9", found),
+        ],
+    );
+    let mut file = f.file(1);
+    file.title = "Romaji".into();
+    file.series = Some("Romaji".into());
+    file.path = "Romaji.S01E01.mkv".into();
+    let rejected = BTreeSet::new();
+    let lookup = |item| matching::automatic(&f.p, &[item], false, &rejected);
+    assert!(lookup(file.clone())?.is_none());
+    assert!(!f.dir.path().join("anidb-titles-attempt.txt").exists());
+    file.source_library_kind = Some("Anime".into());
+    let title = lookup(file)?.unwrap();
+    assert_eq!(title.name, "English Title");
+    assert_eq!(title.id, 9);
+    Ok(())
+}

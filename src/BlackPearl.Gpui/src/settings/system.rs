@@ -1,58 +1,152 @@
 use super::*;
+use crate::diagnostics::reports::{self, Policy, Preference};
 use std::sync::Arc;
 
-const RELEASES: &str = "https://github.com/Svovoniks/BlackPearl/releases/latest";
+use crate::updates::{self, Update};
+
 #[derive(Default)]
 pub(super) struct Updates {
+    installed: bool,
     busy: bool,
+    available: Option<Update>,
+    progress: Option<u8>,
+    error: Option<String>,
     result: Option<String>,
     timer: Option<Task<()>>,
-    include_names: bool,
+    reporting: Policy,
 }
 
-fn released_version() -> Result<String> {
-    let reply = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent(concat!("BlackPearl/", env!("CARGO_PKG_VERSION")))
-        .build()?
-        .get("https://api.github.com/repos/Svovoniks/BlackPearl/releases/latest")
-        .send()?
-        .error_for_status()?
-        .json::<Value>()?;
-    let version = reply["tag_name"]
-        .as_str()
-        .ok_or_else(|| anyhow!("No published version found."))?;
-    Ok(format!("Latest published desktop release · {version}"))
-}
 impl Settings {
     pub(super) fn load_diagnostics(&mut self) {
-        self.updates.include_names = self
-            .root
-            .as_ref()
-            .is_some_and(|path| path.join("crash-reports-file-names").exists());
+        self.updates.reporting = self.root.as_deref().map(Policy::read).unwrap_or_default();
     }
-    fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.updates.busy {
+    fn reporting(&mut self, preference: Preference, enabled: bool) -> Result<()> {
+        let root = self
+            .root
+            .as_deref()
+            .ok_or_else(|| anyhow!("No data directory."))?;
+        self.updates.reporting = Policy::change(root, preference, enabled)?;
+        Ok(())
+    }
+    fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if !self.updates.installed || self.updates.busy || self.updates.progress.is_some() {
             return;
         }
         self.updates.busy = true;
-        let request = cx.background_executor().spawn(async { released_version() });
+        if manual {
+            self.updates.result = Some("Checking GitHub releases…".into());
+        }
+        let request = cx.background_executor().spawn(async { updates::check() });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |s, cx| {
                 s.updates.busy = false;
-                s.updates.result =
-                    Some(result.unwrap_or_else(|e| format!("Couldn't check for updates. {e}")));
+                match result {
+                    Ok(Some(update)) => {
+                        s.updates.result =
+                            Some(format!("Version {} is available.", update.version));
+                        let dismissed = s.library.setting("dismissedUpdate").ok().flatten();
+                        if manual || dismissed.as_ref() != Some(&update.version) {
+                            s.updates.available = Some(update);
+                            s.updates.error = None;
+                        }
+                    }
+                    Ok(None) => {
+                        s.updates.available = None;
+                        s.updates.result = Some(format!(
+                            "Version {} · No newer release available.",
+                            crate::VERSION
+                        ));
+                    }
+                    Err(e) if manual => {
+                        s.updates.result = Some(format!("Could not check for updates. {e}"))
+                    }
+                    Err(_) => {}
+                }
+                cx.emit(SettingsEvent::UpdateChanged);
                 cx.notify();
             });
         })
         .detach();
     }
+
+    pub fn update_offer(&self) -> Option<(&str, String, Option<u8>)> {
+        let update = self.updates.available.as_ref()?;
+        let message = if self.updates.progress.is_some() {
+            "Downloading and verifying the installer…".to_owned()
+        } else if let Some(error) = &self.updates.error {
+            format!("Update failed. {error}")
+        } else {
+            format!(
+                "Download and install the latest version from GitHub ({:.1} MB). The app will close and reopen. Your library and settings are kept.",
+                update.size as f64 / 1048576.
+            )
+        };
+        Some((&update.version, message, self.updates.progress))
+    }
+
+    pub fn answer_update(&mut self, install: bool, cx: &mut Context<Self>) {
+        if self.updates.progress.is_some() || self.updates.busy {
+            return;
+        }
+        let Some(update) = self.updates.available.clone() else {
+            return;
+        };
+        if !install {
+            if let Err(e) = self.library.set_setting("dismissedUpdate", &update.version) {
+                self.message(e, cx);
+            }
+            self.updates.available = None;
+            cx.emit(SettingsEvent::UpdateChanged);
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.updates.progress = Some(0);
+        let (tx, rx) = async_channel::unbounded();
+        let download = cx
+            .background_executor()
+            .spawn(async move { update.download(&root, |percent| tx.try_send(percent).is_ok()) });
+        cx.spawn(async move |view, cx| {
+            while let Ok(percent) = rx.recv().await {
+                if view
+                    .update(cx, |s, cx| {
+                        s.updates.progress = Some(percent);
+                        cx.emit(SettingsEvent::UpdateChanged);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let result = download.await;
+            if view.upgrade().is_none() {
+                return;
+            }
+            let install = cx
+                .background_executor()
+                .spawn(async move { result.and_then(|file| file.start()) })
+                .await;
+            let _ = view.update(cx, |s, cx| match install {
+                Ok(()) => cx.emit(SettingsEvent::CloseForUpdate),
+                Err(e) => {
+                    s.updates.progress = None;
+                    s.updates.error = Some(e.to_string());
+                    cx.emit(SettingsEvent::UpdateChanged);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.emit(SettingsEvent::UpdateChanged);
+        cx.notify();
+    }
     pub(super) fn schedule_updates(&mut self, cx: &Context<Self>) {
         // A local development build doesn't check automatically or install release artifacts.
-        if cfg!(debug_assertions)
-            || std::env::var_os("BLACKPEARL_DISABLE_UPDATES").as_deref() == Some("1".as_ref())
-        {
+        self.updates.installed = updates::installed();
+        if !self.updates.installed {
             return;
         }
         self.updates.timer = Some(cx.spawn(async move |view, cx| {
@@ -63,7 +157,7 @@ impl Settings {
                 if view
                     .update(cx, |s, cx| {
                         if s.checked("autoUpdates") {
-                            s.check_updates(cx);
+                            s.check_updates(false, cx);
                         }
                     })
                     .is_err()
@@ -78,63 +172,42 @@ impl Settings {
     }
     pub(super) fn updates_page(&self, cx: &Context<Self>) -> Div {
         let t = self.theme;
-        let status = format!(
-            "Version {} · This preview doesn't install desktop updates.",
-            env!("CARGO_PKG_VERSION")
-        );
-        let mut update = self
-            .card()
-            .child(title("App updates"))
-            .child(self.toggle(
-                "autoUpdates",
-                "Automatically check for updates",
-                self.updates.timer.is_some(),
-                cx,
-            ))
-            .child(self.hint(if self.updates.timer.is_some() {
-                "Checks at startup and every six hours. Update preferences save immediately."
-            } else {
-                "Automatic checks are disabled in this build."
-            }))
-            .child(
-                row()
-                    .mt(px(14.))
-                    .mb(px(8.))
-                    .gap(px(16.))
-                    .flex_wrap()
-                    .child(self.button(
-                        "check-release",
-                        if self.updates.busy {
-                            "Checking…"
-                        } else {
-                            "Check for updates"
-                        },
-                        !self.updates.busy,
-                        cx,
-                        |s, _, cx| {
-                            s.check_updates(cx);
-                            Ok(())
-                        },
-                    ))
-                    .child(self.link("Release notes", RELEASES, cx)),
-            )
-            .child(self.hint(status));
-        if let Some(result) = &self.updates.result {
-            update = update.child(self.hint(result.clone()).text_color(t.accent));
-        }
+        let status = self.updates.result.clone().unwrap_or_else(||if self.updates.installed {
+            format!("Installed version {}",crate::VERSION)
+        } else {
+            format!("Version {} · This copy runs outside the installed app, so it doesn't update itself.",crate::VERSION)
+        });
+        let update=self.card()
+            .child(title("App updates").mb(px(6.)))
+            .child(self.toggle("autoUpdates","Automatically check for updates",self.updates.installed,cx))
+            .child(self.hint("Checks at startup and every six hours. Updates install only when you click Update. Update preferences save immediately.").mt(px(4.)))
+            .child(row().mt(px(14.)).mb(px(8.)).child(self.action("check-release",self.updates.installed && !self.updates.busy && self.updates.progress.is_none(), cx, |s,_,cx|{
+                s.check_updates(true,cx);Ok(())
+            }).flex().items_center().min_h(px(36.)).px(px(14.)).gap(px(8.)).map(t.pebble(false,self.updates.installed && !self.updates.busy))
+            .child(icon(0xe72c,14.,t.ink)).child("Check for updates")))
+            .child(self.hint(status).text_size(px(14.)));
+        let policy = self.updates.reporting;
+        let can_report = reports::available();
+        let enabled = can_report && policy.enabled;
+        let crash_hint = if can_report {
+            "Errors, crashes, startup times and metadata lookup counts go to BlackPearl's developer through Sentry, without your name, file paths or network addresses."
+        } else {
+            "This build doesn't send crash reports."
+        };
         let diagnostics=self.card().child(title("Diagnostics"))
-            .child(self.hint("For connection or playback issues, share logs from both devices."))
+            .child(self.hint("For connection or playback issues, share logs from both devices. Invitations, credentials and videos are excluded."))
             .child(row().mt(px(12.)).child(self.button("open-logs","Open logs folder",true,cx,|s,_,cx|{
                 let path=s.root.as_ref().ok_or_else(||anyhow!("No data directory."))?.join("logs");
                 std::fs::create_dir_all(&path)?;
+                crate::diagnostics::flush();
                 cx.open_with_system(&path);Ok(())
             })))
-            .child(self.switch("crash","Send crash reports",false,false,cx,|_,_,_|Ok(())).mt(px(16.)))
-            .child(self.hint("This build doesn't send crash reports."))
-            .child(self.switch("logs","Send the app's log",false,false,cx,|_,_,_|Ok(())).mt(px(16.)))
+            .child(self.switch("crash","Send crash reports",enabled,can_report,cx,|s,value,_|s.reporting(Preference::Reports,value)).mt(px(16.)))
+            .child(self.hint(crash_hint).mt(px(4.)))
+            .child(self.switch("logs","Send the app's log",enabled && policy.trail,enabled,cx,|s,value,_|s.reporting(Preference::Log,value)).mt(px(16.)))
             .child(self.hint("Crash reports also say what the app did in the minutes before, such as joining a room, connecting a phone or changing a queue. Only the app's own notes, never titles, names, file paths or addresses."))
-            .child(self.switch("names","Include names of files that weren't identified",self.updates.include_names,false,cx,|_,_,_|Ok(())).mt(px(16.)))
-            .child(self.hint("Adds the names of files BlackPearl couldn't identify or look up, from your library folder down (Shows/Some Show/S01E01.mkv), so identification can be fixed for them. Off unless you turn it on."));
+            .child(self.switch("names","Include names of files that weren't identified",policy.names,enabled,cx,|s,value,_|s.reporting(Preference::FileNames,value)).mt(px(16.)))
+            .child(self.hint("Adds the names of files BlackPearl couldn't identify so identification can be fixed for them. Folder paths are excluded. Off unless you turn it on."));
         let logo = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../../../BlackPearl.Desktop/Assets/Tmdb.png").to_vec(),

@@ -1,5 +1,8 @@
 //! PeerTransport range protocol. A player's HTTP request is a bounded pipeline
 //! of independent SCTP reads. Seeking drops the pipeline and cancels its reads.
+mod rate;
+mod reader;
+use super::cache::{Bytes, Progress, Store, Window};
 use super::protocol::{Media, Stream, Wire};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -23,7 +26,7 @@ use uuid::Uuid;
 use webrtc::data_channel::{RTCDataChannel, data_channel_message::DataChannelMessage};
 
 const FRAME: usize = 8192;
-const CHUNK: usize = 32768;
+pub(super) const CHUNK: usize = 32768;
 const WINDOW: usize = 32;
 const BUSY: &str = "Too many requests";
 
@@ -262,6 +265,7 @@ pub(super) struct Pipe {
     local: Mutex<Option<Arc<Local>>>,
     serving: Mutex<HashMap<Uuid, oneshot::Sender<()>>>,
     pending: Mutex<HashMap<Uuid, Pending>>,
+    meter: rate::Meter,
     reads: Semaphore,
     disk: Semaphore,
 }
@@ -287,6 +291,7 @@ impl Pipe {
             local: Mutex::default(),
             serving: Mutex::default(),
             pending: Mutex::default(),
+            meter: Default::default(),
             reads: Semaphore::new(WINDOW),
             disk: Semaphore::new(4),
         });
@@ -432,8 +437,12 @@ impl Pipe {
         }
         Ok(())
     }
+    pub fn receive_rate(&self, max_age: Duration) -> Option<i64> {
+        self.meter.rate(max_age)
+    }
     async fn request(&self, media: &str, offset: u64, count: usize) -> Result<Vec<u8>> {
         let _permit = self.reads.acquire().await?;
+        let mut transfer = self.meter.started();
         let id = Uuid::new_v4();
         let req = Read {
             id: id.simple().to_string(),
@@ -457,6 +466,7 @@ impl Pipe {
             .await?;
         let bytes = timeout(Duration::from_secs(25), rx).await???;
         ensure!(bytes.len() == count, "Incomplete video read");
+        transfer.bytes = bytes.len();
         Ok(bytes)
     }
 }
@@ -475,7 +485,13 @@ impl Drop for Bridge {
     }
 }
 impl Bridge {
-    pub async fn new(media: Media, stream: Option<Stream>, link: Link) -> Result<Self> {
+    pub async fn new(
+        media: Media,
+        stream: Option<Stream>,
+        link: Link,
+        store: Arc<Store>,
+        progress: Arc<Progress>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("/{}/", Uuid::new_v4().simple());
         let base = format!("http://{}{root}", listener.local_addr()?);
@@ -493,14 +509,19 @@ impl Bridge {
             media,
             stream,
             subtitles,
+            store,
+            progress,
+            pipe: rx.clone(),
+            reader: Default::default(),
         });
         let task = tokio::spawn(async move {
             let mut players = JoinSet::new();
+            players.spawn(resources.clone().prefetch());
             loop {
                 tokio::select! {
                     stream=listener.accept()=>{
                         let Ok((socket,_))=stream else{break};
-                        if players.len()<12{players.spawn(serve_http(socket,resources.clone(),rx.clone()));}
+                        if players.len()<=12{players.spawn(serve_http(socket,resources.clone(),rx.clone()));}
                     }
                     _=players.join_next(), if !players.is_empty()=>{}
                 }
@@ -533,6 +554,10 @@ struct Resources {
     media: Media,
     stream: Option<Stream>,
     subtitles: watch::Receiver<Vec<Media>>,
+    store: Arc<Store>,
+    progress: Arc<Progress>,
+    pipe: watch::Receiver<Link>,
+    reader: reader::Reader,
 }
 
 fn playlist(stream: &Stream) -> Vec<u8> {
@@ -650,24 +675,27 @@ async fn serve_http(
         .find(|(key, _)| key.eq_ignore_ascii_case("range"));
     let media = sub.as_ref().unwrap_or(&resources.media);
     let mut body = None;
-    let (id, length, ext) = if let Some((index, s)) = piece {
-        let id = format!("stream/{}/{index}", s.id);
-        let size = read_remote(pipe.clone(), &format!("{id}/size"), 0, 8).await?;
-        let length = u64::from_le_bytes(
-            size.try_into()
-                .map_err(|_| anyhow!("Invalid stream size"))?,
-        );
-        ensure!(
-            (1..=256 * 1024 * 1024).contains(&length),
-            "Invalid stream size"
-        );
-        (id, length, ".ts")
+    let mut byte = [0u8];
+    let (id, length, ext) = if let Some((index, _)) = piece {
+        let length = if method == "HEAD" {
+            resources.size(index).await?
+        } else {
+            resources.request(index);
+            let segment = tokio::select! {
+                result=resources.unit(index,true)=>result?,
+                _=socket.read(&mut byte)=>return Ok(()),
+            };
+            let length = segment.len() as u64;
+            body = Some(segment);
+            length
+        };
+        (String::new(), length, ".ts")
     } else if let Some(stream) = &resources.stream
         && sub.is_none()
     {
         let data = playlist(stream);
         let length = data.len() as u64;
-        body = Some(data);
+        body = Some(Arc::new(data));
         (String::new(), length, ".m3u8")
     } else {
         (media.id.clone(), media.length, media.extension.as_str())
@@ -708,21 +736,49 @@ async fn serve_http(
             .await?;
         return Ok(());
     }
-    let id = &id;
-    let mut reads = stream::iter((start..end).step_by(CHUNK).map(|offset| {
-        read_remote(
-            pipe.clone(),
-            id,
-            offset,
-            (end - offset).min(CHUNK as u64) as usize,
-        )
+    // Only the movie participates in read-ahead. Sidecars are separate
+    // media resources and must never share the video's byte offsets.
+    let cached = sub.is_none();
+    if cached {
+        resources.request(start);
+    }
+    let first = start / CHUNK as u64;
+    let last = end.div_ceil(CHUNK as u64);
+    let mut reads = stream::iter((first..last).map(|index| {
+        let resources = resources.clone();
+        let link = pipe.clone();
+        let id = &id;
+        async move {
+            let offset = index * CHUNK as u64;
+            let bytes = if cached {
+                resources.unit(index, true).await?
+            } else {
+                Arc::new(
+                    read_remote(
+                        link,
+                        id,
+                        offset,
+                        (length - offset).min(CHUNK as u64) as usize,
+                    )
+                    .await?,
+                )
+            };
+            let from = start.saturating_sub(offset) as usize;
+            let to = (end - offset).min(bytes.len() as u64) as usize;
+            Ok::<_, anyhow::Error>((bytes, from..to, offset + to as u64))
+        }
     }))
     .buffered(WINDOW);
-    let mut byte = [0u8];
     loop {
         tokio::select! {
             result=reads.next()=>match result{
-                Some(bytes)=>timeout(Duration::from_secs(30),socket.write_all(&bytes?)).await??,
+                Some(data)=>{
+                    let (bytes, range, position)=data?;
+                    timeout(Duration::from_secs(30),socket.write_all(&bytes[range])).await??;
+                    if cached && position-start >= (CHUNK*WINDOW) as u64 {
+                        resources.played(position);
+                    }
+                },
                 None=>break,
             },
             _=socket.read(&mut byte)=>break,

@@ -1,9 +1,11 @@
 //! Watch rooms. The entity lives as long as the shell so leaving this page
 //! does not tear down an active stream or its voice devices.
+mod cache;
 mod catalog;
 mod conversion;
 mod guest;
 mod media;
+mod notices;
 mod peer;
 mod protocol;
 mod queues;
@@ -82,11 +84,12 @@ pub struct Rooms {
     voice_active: bool,
     muted: bool,
     voice_pending: bool,
+    voice_joining: bool,
     last_saved: Instant,
     local_item: Option<String>,
     resume: Option<String>,
     sharing: std::collections::HashSet<String>,
-    browser: Option<String>,
+    browser: Option<catalog::Visitor>,
     viewing: Option<String>,
     page: Option<catalog::Page>,
     location: catalog::Browse,
@@ -101,7 +104,14 @@ pub struct Rooms {
     quality: &'static str,
     class_height: u32,
     quality_notice: Option<String>,
+    quality_failed: bool,
+    rate: Option<(String, i64)>,
+    guest_rate: Option<i64>,
+    offer: conversion::Offer,
     player_ready: bool,
+    duration_ms: i64,
+    notices: notices::Notices,
+    buffer: Option<std::sync::Arc<cache::Progress>>,
     resume_task: Option<Task<()>>,
     seek_task: Option<Task<()>>,
 }
@@ -181,6 +191,10 @@ impl Rooms {
             quality,
             class_height: u32::MAX,
             quality_notice: None,
+            quality_failed: false,
+            rate: None,
+            guest_rate: None,
+            offer: Default::default(),
             library,
             theme,
             saved,
@@ -201,6 +215,7 @@ impl Rooms {
             voice_active: false,
             muted: false,
             voice_pending: false,
+            voice_joining: false,
             last_saved: Instant::now(),
             local_item: None,
             resume: None,
@@ -218,6 +233,9 @@ impl Rooms {
             queue_edits: vec![],
             assets: vec![],
             player_ready: false,
+            duration_ms: 0,
+            notices: Default::default(),
+            buffer: None,
             resume_task: None,
             seek_task: None,
         }
@@ -295,6 +313,9 @@ impl Rooms {
         }
     }
     pub(crate) fn guest_title(&self) -> Option<String> {
+        if self.following() {
+            return Some("Your library".into());
+        }
         let id = self.viewing.as_deref()?;
         Some(self.roster.people.iter().find(|p| p.id == id).map_or_else(
             || "Shared library".to_string(),
@@ -320,6 +341,9 @@ impl Rooms {
         !self.connected() || self.streaming() || self.state.shared_controls
     }
     pub fn quality(&self) -> &'static str {
+        if self.streaming() && self.quality_failed {
+            return "original";
+        }
         if self.streaming() {
             if self.quality_choices().contains(&self.quality) {
                 self.quality
@@ -346,12 +370,28 @@ impl Rooms {
         }
         ids
     }
+    pub fn quality_offer(&self) -> Option<(&'static str, String)> {
+        if !self.streaming() {
+            return None;
+        }
+        self.offer.shown.clone()
+    }
+    pub fn answer_quality(&mut self, switch: bool, cx: &mut Context<Self>) {
+        if let Some(target) = self.offer.answer() {
+            if switch {
+                self.set_quality(target, cx);
+            }
+            cx.notify();
+        }
+    }
     pub fn set_quality(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.streaming() || !self.quality_choices().contains(&id) {
             return;
         }
+        self.offer.answer();
         self.quality = quality_id(id);
         self.quality_notice = None;
+        self.quality_failed = false;
         self.write("streamQuality", id);
         self.send(Command::Quality(self.quality), cx);
         cx.notify();
@@ -483,8 +523,44 @@ impl Rooms {
         };
         self.send(Command::Send(Wire::new("playback").with(&requested)), cx);
     }
+    pub fn browse_shared(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self
+            .roster
+            .host()
+            .filter(|host| self.sharing.contains(*host))
+            .map(str::to_owned)
+        else {
+            self.report("The streamer isn't sharing their library.", cx);
+            return;
+        };
+        if self.viewing.as_ref() != Some(&host) {
+            self.close_catalog(cx);
+            self.browse_catalog(
+                host,
+                catalog::Browse {
+                    home: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+    pub fn buffered_until_ms(&self, position_ms: i64, duration_ms: i64) -> Option<i64> {
+        self.buffer.as_ref()?.until_ms(position_ms, duration_ms)
+    }
+    pub fn set_duration(&mut self, duration_ms: i64) {
+        if (1..=MAX_TIME).contains(&duration_ms) && self.state.media.is_some() {
+            self.duration_ms = duration_ms;
+            if let Some(buffer) = &self.buffer {
+                buffer.set_player(self.player_ready, duration_ms);
+            }
+        }
+    }
     pub fn ready(&mut self, ready: bool, cx: &mut Context<Self>) {
         self.player_ready = ready;
+        if let Some(buffer) = &self.buffer {
+            buffer.set_player(ready, self.duration_ms);
+        }
         self.seek_task = None;
         if let Some(state) = &self.state.playback {
             self.send(Command::Send(state.ready(ready)), cx);
@@ -496,8 +572,26 @@ impl Rooms {
         }
         cx.notify();
     }
+    pub fn joining_voice(&self) -> bool {
+        self.voice_pending || self.voice_joining
+    }
+    pub fn other_voice_count(&self) -> usize {
+        self.state
+            .voice
+            .iter()
+            .flatten()
+            .filter(|m| m.joined && self.joined.as_ref().is_some_and(|me| me.peer != m.peer))
+            .count()
+    }
     pub fn voice(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.connected() {
+        if self.voice_joining {
+            self.send(Command::Voice(None), cx);
+        } else if self.voice_pending {
+            self.cancel_voice_pending(cx);
+        } else if self.connected() && !self.voice_active && self.state.voice.is_none() {
+            self.voice_pending = true;
+            cx.notify();
+        } else if self.connected() {
             self.toggle_voice(cx);
         } else if let Some(room) = self.saved_room().cloned() {
             self.join(room, cx);
@@ -508,7 +602,16 @@ impl Rooms {
     }
     fn toggle_voice(&mut self, cx: &mut Context<Self>) {
         let devices = (!self.voice_active).then(|| self.voice_devices(cx));
-        self.send(Command::Voice(devices), cx);
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(Command::Voice(devices)).is_ok())
+        {
+            self.voice_joining = !self.voice_active;
+            cx.notify();
+        } else {
+            self.report("The room connection is busy or closed.", cx);
+        }
     }
     pub fn toggle_mic(&mut self, cx: &mut Context<Self>) {
         if self.voice_active {
@@ -549,6 +652,12 @@ impl Rooms {
         self.player_ready = false;
         self.seek_task = None;
         self.resume_task = None;
+        self.duration_ms = 0;
+        self.rate = None;
+        self.guest_rate = None;
+        self.offer = Default::default();
+        self.buffer = None;
+        self.notices = Default::default();
         self.sharing.clear();
         self.host_queues = None;
         self.queue_edits.clear();
@@ -565,9 +674,11 @@ impl Rooms {
         self.joined = None;
         self.roster = Snapshot::default();
         self.state = Snapshot::default();
+        self.save_voice_level();
         self.voice_control = Default::default();
         self.voice_active = false;
         self.voice_pending = false;
+        self.voice_joining = false;
         self.resume = None;
         self.muted = false;
         self.local_item = None;
@@ -593,6 +704,10 @@ impl Rooms {
         self.close_catalog(cx);
     }
     fn poll_presence(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.guest.offline_fixture() {
+            return;
+        }
         if self.presence_task.is_some() || self.saved.is_empty() {
             return;
         }
@@ -762,6 +877,7 @@ impl Rooms {
             .or_else(|| std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok())
             .unwrap_or_else(|| "Guest".into());
         let entry = Entry {
+            cache_dir: self.library.root.clone(),
             address: address.clone(),
             name: display,
             room: code,
@@ -796,8 +912,29 @@ impl Rooms {
         cx: &mut Context<Self>,
     ) {
         match update {
+            Update::GuestRate(rate) => self.guest_rate = rate,
+            Update::ReceiveRate(rate, current) => {
+                self.rate = rate;
+                let suggestion = current.and_then(|(name, rate)| {
+                    if !self.streaming()
+                        || self.quality_failed
+                        || self.class_height == u32::MAX
+                        || self.state.stream.as_ref().is_some_and(|s| s.preparing)
+                    {
+                        return None;
+                    }
+                    conversion::advice(&self.state, self.duration_ms, self.class_height, rate)
+                        .map(|a| a.offer(&name, rate))
+                });
+                self.offer.observe(Instant::now(), suggestion);
+            }
+            Update::Buffer(progress) => self.buffer = Some(progress),
             Update::Assets(assets) => self.assets = assets,
-            Update::Quality(height, note) => {
+            Update::Quality(height, note, failed) => {
+                self.quality_failed = failed;
+                if failed {
+                    self.offer = Default::default();
+                }
                 self.class_height = height;
                 self.quality_notice = note;
             }
@@ -808,7 +945,8 @@ impl Rooms {
                     self.queue_edits.push((id, name, edit));
                 }
             }
-            Update::Browser(name) => self.browser = name,
+            Update::Browser(visitor) => self.visitor(visitor, cx),
+            Update::Pointer(id, pointer) => self.guest_pointer(id, pointer),
             Update::CatalogEnded(id) => {
                 if self.viewing.as_ref() == Some(&id) {
                     self.viewing = None;
@@ -897,6 +1035,7 @@ impl Rooms {
                 cx.emit(RoomEvent::Status("Connected to the room.".into()));
             }
             Update::State(roster, state, now) => {
+                self.update_notices(&roster, &state, cx);
                 let changed = self.state.playback != state.playback;
                 let new_media =
                     self.state.media.as_ref().map(|m| &m.id) != state.media.as_ref().map(|m| &m.id);
@@ -906,6 +1045,11 @@ impl Rooms {
                 if self.roster.host() != roster.host() || self.roster.epoch != roster.epoch {
                     self.host_queues = None;
                     self.queue_edits.clear();
+                }
+                if new_media || self.roster.host() != roster.host() {
+                    self.offer = Default::default();
+                    self.rate = None;
+                    self.guest_rate = None;
                 }
                 self.roster = *roster;
                 self.state = *state;
@@ -1005,10 +1149,14 @@ impl Rooms {
             }
             Update::Open(source, media, position_ms, playing) => {
                 self.player_ready = false;
+                self.duration_ms = 0;
                 self.seek_task = None;
                 self.resume_task = None;
                 self.local_item = None;
                 if !source.starts_with("http://127.0.0.1:") {
+                    self.rate = None;
+                    self.guest_rate = None;
+                    self.buffer = None;
                     let library = self.library.clone();
                     let path = source.clone();
                     let id = media.id.clone();
@@ -1049,6 +1197,7 @@ impl Rooms {
                 });
             }
             Update::Voice(joined, muted) => {
+                self.voice_joining = false;
                 self.voice_active = joined;
                 self.muted = muted;
                 self.voice_state(joined, cx);
@@ -1063,8 +1212,13 @@ impl Rooms {
             }
             Update::Status(text) => self.report(text, cx),
             Update::Stop => {
+                self.offer = Default::default();
+                self.rate = None;
+                self.guest_rate = None;
+                self.buffer = None;
                 self.assets.clear();
                 self.player_ready = false;
+                self.duration_ms = 0;
                 self.seek_task = None;
                 self.resume_task = None;
                 self.local_item = None;
@@ -1079,6 +1233,9 @@ impl Rooms {
     }
     fn share_library(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.catalog_task = None;
+        if !enabled && self.following() {
+            self.close_catalog(cx);
+        }
         if !enabled {
             self.send(Command::Share(None), cx);
             return;
@@ -1118,7 +1275,11 @@ impl Rooms {
             LastSession {
                 title: media.title.clone(),
                 position_ms: playback.map_or(0, |p| p.target(now)),
-                duration_ms: same.map_or(0, |s| s.duration_ms),
+                duration_ms: if self.duration_ms > 0 {
+                    self.duration_ms
+                } else {
+                    same.map_or(0, |s| s.duration_ms)
+                },
                 playing: playback.is_some_and(Playback::wants_playback),
                 updated_at: now_ms(),
                 people: Some(people),

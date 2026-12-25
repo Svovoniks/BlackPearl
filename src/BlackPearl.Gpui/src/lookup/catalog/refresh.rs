@@ -297,7 +297,7 @@ fn fingerprint(p: &Providers, entries: &[MediaItem]) -> Result<String> {
     let mut value = serde_json::to_value(entries)?;
     value.sort_all_objects();
     Ok(hash(&format!(
-        "{}|{}|{}|{}|{value}",
+        "matcher-2|{}|{}|{}|{}|{value}",
         p.net.retry_scope(),
         p.options.refresh_days,
         p.options.import_missing,
@@ -343,22 +343,120 @@ fn complete(i: &MediaItem) -> bool {
                     && (locked(i, "EpisodePoster") || usable(&i.episode_poster)))
 }
 
+/// Apply local metadata before matching, even when no providers were chosen.
+/// Read directories and download artwork outside SQLite write transactions.
+fn sidecars(
+    p: &Providers,
+    db: &mut Connection,
+    groups: &[Snapshot],
+    automatic: bool,
+) -> Result<(HashSet<String>, usize)> {
+    let mut files = crate::library::Sidecars::default();
+    let mut updated = HashSet::new();
+    let mut images = HashMap::new();
+    let mut failed = 0;
+    for group in groups {
+        let mut changes = Vec::new();
+        for old in &group.entries {
+            p.net.stop.check()?;
+            let Some(mut item) = files.refresh_nfo(old) else {
+                continue;
+            };
+            let mut poster = false;
+            for (field, path, url) in [
+                ("Poster", &mut item.poster, &item.local_poster_url),
+                (
+                    "SeasonPoster",
+                    &mut item.season_poster,
+                    &item.local_season_poster_url,
+                ),
+                (
+                    "EpisodePoster",
+                    &mut item.episode_poster,
+                    &item.local_episode_poster_url,
+                ),
+            ] {
+                let Some(url) = url.as_ref() else { continue };
+                if usable(path)
+                    || old
+                        .locked_fields
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(field))
+                {
+                    continue;
+                }
+                // One series may share a single unavailable thumbnail.
+                let image = images.entry(url.clone()).or_insert_with(|| {
+                    p.net
+                        .artwork(url, false)
+                        .ok()
+                        .map(|file| file.to_string_lossy().into_owned())
+                });
+                if image.is_some() {
+                    path.clone_from(image);
+                    poster |= field == "Poster";
+                } else {
+                    failed += 1;
+                }
+            }
+            if poster {
+                item.poster_source = Some("Local artwork".into());
+                if item.series.is_some() {
+                    item.series_poster.clone_from(&item.poster);
+                }
+            }
+            if item != *old {
+                changes.push((old, item));
+            }
+        }
+        if !changes.is_empty()
+            && group
+                .write(db, &p.net.stop, automatic, |tx| {
+                    for (old, item) in &changes {
+                        store::write(tx, item.clone(), Some(old))?;
+                    }
+                    Ok(())
+                })?
+                .is_some()
+        {
+            updated.extend(changes.into_iter().map(|(_, item)| item.id));
+        }
+    }
+    p.net.stop.check()?;
+    Ok((updated, failed))
+}
+
 pub(in crate::lookup) fn refresh(
     providers: &Providers,
     library: &Library,
     request: usize,
     report: impl Fn(String),
 ) -> Result<String> {
+    run(providers, library, request, None, report)
+}
+pub(in crate::lookup) fn refresh_numbering(
+    providers: &Providers,
+    library: &Library,
+    ids: &[String],
+    report: impl Fn(String),
+) -> Result<String> {
+    let ids = ids.iter().map(String::as_str).collect();
+    run(providers, library, 1, Some(&ids), report)
+}
+fn run(
+    providers: &Providers,
+    library: &Library,
+    request: usize,
+    selected: Option<&HashSet<&str>>,
+    report: impl Fn(String),
+) -> Result<String> {
     let automatic = request == 4;
+    let global = request != 3 && selected.is_none();
     if automatic && library.setting("artwork")?.as_deref() == Some("false") {
         return Ok(String::new());
     }
     let options = &providers.options;
     let order = options.order();
-    ensure!(
-        !order.is_empty(),
-        "No providers enabled. Choose one in Settings › Metadata."
-    );
     let keyless = order.contains(&"tmdb") && !providers.net.has_tmdb();
     let locale = format!("{}|{}", options.language, options.country);
     let relocalize = matches!(request, 0 | 4)
@@ -369,14 +467,92 @@ pub(in crate::lookup) fn refresh(
             .unwrap_or("en-US|US")
             != locale;
     let mut db = library.connect()?;
-    let groups = Snapshot::all(library, options, None)?;
-    let mut updated = 0;
+    let missing_state = format!(
+        "2:{}:{}",
+        if options.import_missing {
+            "True"
+        } else {
+            "False"
+        },
+        if options.import_upcoming {
+            "True"
+        } else {
+            "False"
+        }
+    );
+    let recheck =
+        global && library.setting("missing-episodes-checked")?.as_ref() != Some(&missing_state);
+    if global && !order.is_empty() {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            Options::read(&tx)? == *options,
+            "Metadata settings changed. Refresh stopped."
+        );
+        let mut stale = Vec::new();
+        let mut stmt =
+            tx.prepare("SELECT json FROM media WHERE json_extract(json,'$.isVirtual')=1")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let item: MediaItem = serde_json::from_str(&row?)?;
+            if !item.id.starts_with("missing-")
+                || item.metadata_locked
+                || store::setting(&tx, &format!("wanted:{}", item.show_key()))?.is_some()
+            {
+                continue;
+            }
+            if item.season == Some(0)
+                || !(if upcoming(item.air_date.as_deref()) {
+                    options.import_upcoming
+                } else {
+                    options.import_missing
+                })
+            {
+                stale.push(item.id);
+            }
+        }
+        drop(stmt);
+        for id in &stale {
+            store::remove(&tx, id, false)?;
+        }
+        if !stale.is_empty() {
+            store::clean_hierarchy(&tx)?;
+        }
+        providers.net.stop.check()?;
+        tx.commit()?;
+    }
+    let mut groups = Snapshot::all(library, options, None)?;
+    let (local, mut art_errors) = if global {
+        sidecars(providers, &mut db, &groups, automatic)?
+    } else {
+        (HashSet::new(), 0)
+    };
+    if order.is_empty() {
+        return Ok(format!(
+            "Metadata · {} local files updated · {art_errors} images unavailable · No providers enabled. Choose one in Settings › Metadata.",
+            local.len()
+        ));
+    }
+    if !local.is_empty() {
+        groups = Snapshot::all(library, options, None)?;
+    }
+    if let Some(ids) = selected {
+        groups.retain(|group| {
+            group
+                .entries
+                .iter()
+                .any(|item| ids.contains(item.id.as_str()))
+        });
+    }
+    let mut updated = local.len();
     let mut unresolved = 0;
     let mut failed = 0;
     let mut warning = None;
     let mut missing = 0;
-    let mut art_errors = 0;
     let mut skipped = 0;
+    let mut export_errors = 0usize;
+    let mut issues = Vec::new();
+    let report_names = selected.is_none()
+        && crate::diagnostics::reports::available()
+        && crate::diagnostics::reports::Policy::read(&library.root).names;
     let max_age = i64::from(options.refresh_days) * DAY;
     let total = groups.len();
     let stop = &providers.net.stop;
@@ -386,6 +562,19 @@ pub(in crate::lookup) fn refresh(
         let Some(first) = matching::primary(entries) else {
             continue;
         };
+        let mut issue = |reason: &str| {
+            let name = if report_names && reason == "unmatched" && !first.is_virtual {
+                first
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            issues.push((reason.to_owned(), name));
+        };
         if keyless
             && entries.iter().any(|i| {
                 i.metadata_provider.as_deref() == Some("tmdb")
@@ -393,6 +582,7 @@ pub(in crate::lookup) fn refresh(
                     || matching::legacy(i).is_some_and(|(p, _, _)| p == "tmdb")
             })
         {
+            issue("no-tmdb-key");
             continue;
         }
         let expired = max_age > 0
@@ -421,10 +611,13 @@ pub(in crate::lookup) fn refresh(
         {
             continue;
         }
-        if mode == Mode::Fill && entries.iter().all(complete) {
+        let recheck_show = recheck
+            && (options.import_missing || options.import_upcoming)
+            && first.series.is_some();
+        if mode == Mode::Fill && !recheck_show && entries.iter().all(complete) {
             continue;
         }
-        if automatic && !relocalize && deferred(&db, providers, &group)? {
+        if automatic && !relocalize && !recheck_show && deferred(&db, providers, &group)? {
             continue;
         }
         report(format!(
@@ -442,10 +635,12 @@ pub(in crate::lookup) fn refresh(
             result => {
                 let delay = if let Err(e) = result {
                     failed += 1;
+                    issue("provider-failure");
                     warning = Some(e.to_string());
                     DAY / 24
                 } else {
                     unresolved += 1;
+                    issue("unmatched");
                     DAY
                 };
                 if mode != Mode::Retry {
@@ -460,6 +655,7 @@ pub(in crate::lookup) fn refresh(
             details.tv && numbering::listing(providers, &mut details, entries).is_err();
         if episode_error {
             failed += 1;
+            issue("episode-list");
             // Do not map absolutes or drop placeholders against a partial list.
             details.seasons.clear();
             if group.wanted().is_some() {
@@ -469,8 +665,28 @@ pub(in crate::lookup) fn refresh(
                 continue;
             }
         }
+        let weighed = if !episode_error && details.tv && mode != Mode::Retry {
+            let marked =
+                store::setting(&db, &format!("show-holds-copies:{}", group.key))?.is_some();
+            match numbering::weigh(providers, &mut details, entries, marked) {
+                Ok(result) => result,
+                Err(e) => {
+                    failed += 1;
+                    warning = Some(e.to_string());
+                    issue("episode-list");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let reordered = weighed
+            .as_ref()
+            .is_some_and(|(order, _)| order != &first.numbering_order);
+        let mode = if reordered { Mode::Replace } else { mode };
         let art = load_art(providers, &details, entries, mode);
         let result = group.write(&mut db, stop, automatic, |tx| {
+            let mut exports = Vec::new();
             let mut current = Vec::with_capacity(entries.len());
             let mut count = 0;
             for item in entries {
@@ -480,14 +696,29 @@ pub(in crate::lookup) fn refresh(
                 } else {
                     item.clone()
                 };
+                if reordered && !item.metadata_locked && (item.available || item.is_virtual) {
+                    let (order, _) = weighed.as_ref().unwrap();
+                    new.numbering_order.clone_from(order);
+                    provenance(item, &mut new, details.provider);
+                }
                 if episode_error || art.failed > 0 {
                     new.metadata_fetched_at = item.metadata_fetched_at;
                 }
                 if new != *item {
                     store::write(tx, new.clone(), Some(item))?;
-                    count += 1;
+                    if options.save_nfo && mode != Mode::Retry && !new.is_virtual && new.available {
+                        exports.push(new.clone());
+                    }
+                    count += usize::from(!local.contains(&item.id));
                 }
                 current.push(new);
+            }
+            if let Some((_, signature)) = &weighed {
+                store::put(
+                    tx,
+                    &format!("episode-order-weighed:{}", group.key),
+                    signature,
+                )?;
             }
             let mut added = 0;
             if mode != Mode::Retry {
@@ -505,9 +736,19 @@ pub(in crate::lookup) fn refresh(
                 };
                 retry(tx, providers, &group, &current, delay)?;
             }
-            Ok((count, added))
+            Ok((count, added, exports))
         })?;
-        if let Some((count, added)) = result {
+        if let Some((count, added, exports)) = result {
+            // File writes must follow a successful commit, never a stale snapshot.
+            for media in exports {
+                stop.check()?;
+                if media.export_nfo().is_err() {
+                    export_errors += 1;
+                }
+            }
+            if art.failed > 0 {
+                issue("artwork");
+            }
             updated += count;
             missing += added;
             art_errors += art.failed;
@@ -516,7 +757,7 @@ pub(in crate::lookup) fn refresh(
         }
     }
     stop.check()?;
-    if request != 3 {
+    if global {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             Options::read(&tx)? == *options,
@@ -525,7 +766,11 @@ pub(in crate::lookup) fn refresh(
         if !keyless && skipped == 0 && failed == 0 && (relocalize || matches!(request, 1 | 2)) {
             store::put(&tx, "metadata-fetched-locale", &locale)?;
         }
-        if updated > 0 || missing > 0 {
+        if skipped == 0 && failed == 0 && !keyless {
+            store::put(&tx, "missing-episodes-checked", &missing_state)?;
+        }
+        let grouped = crate::library::group_shows(&tx, options.combine_show_folders, false)?;
+        if updated > 0 || missing > 0 || grouped > 0 {
             store::clean_hierarchy(&tx)?;
         }
         stop.check()?;
@@ -533,6 +778,9 @@ pub(in crate::lookup) fn refresh(
         if updated > 0 || missing > 0 {
             library.reconcile_wanted()?;
         }
+    }
+    if selected.is_none() {
+        crate::diagnostics::metadata_run(library, total, &issues);
     }
     let plural = |count| if count == 1 { "" } else { "s" };
     let mut status = format!(
@@ -547,6 +795,12 @@ pub(in crate::lookup) fn refresh(
     }
     if art_errors > 0 {
         status += &format!(" · {art_errors} image{} unavailable", plural(art_errors));
+    }
+    if export_errors > 0 {
+        status += &format!(
+            " · {export_errors} NFO export{} failed",
+            plural(export_errors)
+        );
     }
     if failed > 0 {
         status += &format!(" · {failed} provider failure{}", plural(failed));

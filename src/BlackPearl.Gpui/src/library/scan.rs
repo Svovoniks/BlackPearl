@@ -11,6 +11,7 @@ struct Plan {
     folders: Vec<LibraryFolder>,
     excluded: Vec<String>,
     mixed_music: bool,
+    legacy_names: bool,
 }
 
 impl Plan {
@@ -23,7 +24,7 @@ impl Plan {
             );
             let path = Path::new(&folder.path);
             ensure!(
-                path.is_absolute(),
+                path.is_absolute() || import::foreign(&folder.path),
                 "Library folder is not an absolute path on this platform: {}",
                 folder.path
             );
@@ -33,6 +34,8 @@ impl Plan {
         Ok(Self {
             folders,
             excluded: store::get_json(db, "exclusions")?,
+            legacy_names: store::setting(db, "filename-reader-version")?.as_deref()
+                == Some("pending"),
             mixed_music: store::setting(db, "mixedMusic")?.as_deref() == Some("true"),
         })
     }
@@ -62,6 +65,11 @@ impl Plan {
 }
 
 fn within(path: &Path, root: &Path) -> bool {
+    if !cfg!(windows) && import::foreign(&root.to_string_lossy()) {
+        let windows =
+            |p: &Path| PathBuf::from(p.to_string_lossy().replace('\\', "/").to_lowercase());
+        return windows(path).starts_with(windows(root));
+    }
     if cfg!(windows) {
         Path::new(&path_key(&path.to_string_lossy())).starts_with(path_key(&root.to_string_lossy()))
     } else {
@@ -125,13 +133,15 @@ impl Library {
         let mut scan = Scan::default();
         let mut roots = HashSet::new();
         let mut listed = HashSet::new();
+        let mut offline_video = false;
         for folder in &plan.folders {
             let root = Path::new(&folder.path);
             if !roots.insert(path_key(&folder.path)) {
                 continue;
             }
             ensure!(progress(scan.report.scanned, root), "Scan cancelled");
-            if !root.is_dir() {
+            if import::foreign(&folder.path) || !root.is_dir() {
+                offline_video |= folder.kind != "Music";
                 scan.report
                     .warnings
                     .push(format!("Folder unavailable: {}", root.display()));
@@ -161,6 +171,7 @@ impl Library {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
+                        offline_video |= folder.kind != "Music";
                         scan.report.warnings.push(error.to_string());
                         continue;
                     }
@@ -255,7 +266,24 @@ impl Library {
             }
         }
         scan.recover_moves(&old);
+        let missing = old
+            .iter()
+            .filter(|i| {
+                !i.is_virtual
+                    && !import::foreign(&i.path)
+                    && i.episode.is_some()
+                    && !scan.seen.contains(&i.id)
+                    && plan
+                        .owner(Path::new(&i.path))
+                        .is_some_and(|f| Path::new(&f.path).is_dir())
+                    && Path::new(&i.path).try_exists().ok() == Some(false)
+            })
+            .map(|i| i.id.clone())
+            .collect::<HashSet<_>>();
         ensure!(progress(scan.report.scanned, &self.root), "Scan cancelled");
+        if plan.legacy_names {
+            repair::backup(self, &db, repair::BACKUPS[2])?;
+        }
         // Metadata reads, tag parsing and probing above never hold the write lock.
         // Re-read each row here so an edit made during a scan survives the merge.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -263,6 +291,9 @@ impl Library {
             plan == Plan::read(&tx)?,
             "Folder settings changed during the scan. Scan again."
         );
+        if plan.legacy_names {
+            tx.execute("DELETE FROM settings WHERE key GLOB 'metadata-retry:*' OR key GLOB 'metadata-retry-gpui:*'", [])?;
+        }
         let mut reserved: HashSet<String> = old.iter().map(|item| item.id.clone()).collect();
         for found in scan.found {
             let mut parsed = found.parsed;
@@ -283,6 +314,12 @@ impl Library {
                 }
             };
             let item = match &prior {
+                Some(old)
+                    if plan.legacy_names && repair::can_regroup(old) && !parsed.is_music() =>
+                {
+                    let rebased = repair::reread(old, &parsed)?;
+                    merge(&rebased, parsed)
+                }
                 Some(old) => merge(old, parsed),
                 None => parsed,
             };
@@ -347,7 +384,20 @@ impl Library {
             }
         }
         scan.report.updated += wanted::reconcile(&tx)?;
-        if scan.report.removed > 0 || scan.report.updated > 0 {
+        let options: Value = store::get_json(&tx, "metadata-options")?;
+        scan.report.updated += grouping::settle(&tx, options["combineShowFolders"] != false, true)?;
+        let dropped = grouping::replaced(&tx, &missing)?;
+        scan.report.removed += dropped.len();
+        let dropped = dropped.into_iter().collect::<HashSet<_>>();
+        let newly_missing = old
+            .iter()
+            .filter(|i| i.available && dropped.contains(&i.id))
+            .count();
+        scan.report.missing = scan.report.missing.saturating_sub(newly_missing);
+        if plan.legacy_names && !offline_video {
+            store::put(&tx, "filename-reader-version", "1")?;
+        }
+        if scan.report.removed > 0 || scan.report.updated > 0 || plan.legacy_names {
             store::clean_hierarchy(&tx)?;
         }
         tx.commit()?;
@@ -453,6 +503,7 @@ impl Scan {
         for item in old.iter().filter(|i| {
             !i.is_virtual
                 && !i.is_extra
+                && !import::foreign(&i.path)
                 && !self.seen.contains(&i.id)
                 && Path::new(&i.path).try_exists().ok() == Some(false)
         }) {
@@ -500,6 +551,47 @@ impl Scan {
                 self.seen.insert(id.to_owned());
             }
         }
+    }
+}
+
+impl local::Files {
+    /// Reuse the scanner's merge rules so a late sidecar never bypasses a
+    /// field lock. Offline and foreign paths keep their previous local data.
+    pub(crate) fn refresh_nfo(&mut self, old: &MediaItem) -> Option<MediaItem> {
+        if old.metadata_locked || old.is_virtual || !old.available {
+            return None;
+        }
+        let path = Path::new(&old.path);
+        let folder = path.parent()?;
+        if import::foreign(&old.path)
+            || !path.is_absolute()
+            || self.find(folder, names::name(path)).is_none()
+        {
+            return None;
+        }
+        let mut parsed = old.clone();
+        parsed.local_metadata_fields.clear();
+        parsed.local_poster_url = None;
+        parsed.local_season_poster_url = None;
+        parsed.local_episode_poster_url = None;
+        if !self.nfo(&mut parsed, folder) {
+            return None;
+        }
+        let mut item = merge(old, parsed);
+        for (name, url) in [
+            ("Poster", &mut item.local_poster_url),
+            ("SeasonPoster", &mut item.local_season_poster_url),
+            ("EpisodePoster", &mut item.local_episode_poster_url),
+        ] {
+            if !item
+                .local_metadata_fields
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(name))
+            {
+                *url = None;
+            }
+        }
+        Some(item)
     }
 }
 
@@ -573,7 +665,23 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
         if !manual("ShowId") && item.show_id.is_none() {
             item.show_id.clone_from(&parsed.show_id);
         }
-        if !identified || local("Season") || local("Episode") {
+        let provider_order =
+            old.numbering_order == "dvd" || old.numbering_order.starts_with("group:");
+        let explicit = matches!(
+            parsed.numbering_source.as_deref(),
+            Some("filename" | "season-folder")
+        );
+        let restore = explicit
+            && !old.matched
+            && !(old.metadata_id.is_some()
+                && old.absolute_episode.is_some()
+                && old.absolute_episode == parsed.absolute_episode.or(parsed.episode))
+            && !provider_order
+            && old.metadata_type.as_deref() != Some("movie")
+            && !old.locked("Title")
+            && !old.locked("Kind")
+            && !old.locked("ShowId");
+        if !identified || local("Season") || local("Episode") || restore {
             if !manual("Season") {
                 item.season = parsed.season;
             }
@@ -582,14 +690,41 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
                 item.episode_end = parsed.episode_end;
                 item.absolute_episode = parsed.absolute_episode;
                 item.absolute_episode_end = parsed.absolute_episode_end;
-                item.numbering_order.clone_from(&parsed.numbering_order);
+                if !manual("NumberingOrder") && !provider_order {
+                    item.numbering_order.clone_from(&parsed.numbering_order);
+                }
                 item.numbering_source.clone_from(&parsed.numbering_source);
                 item.numbering_conflict
                     .clone_from(&parsed.numbering_conflict);
             }
         }
+        if !manual("Episode")
+            && old.absolute_episode.is_none()
+            && explicit
+            && old.season == parsed.season
+            && old.episode == parsed.episode
+            && parsed.episode_end.is_none()
+        {
+            item.episode_end = None;
+        }
+        if !manual("Episode") && parsed.source_part.is_some() {
+            item.source_part = parsed.source_part;
+            item.source_part_episode = parsed.source_part_episode;
+            item.source_part_episode_end = parsed.source_part_episode_end;
+        }
+        if !manual("AirDate") && parsed.air_date.is_some() {
+            item.air_date.clone_from(&parsed.air_date);
+        }
+        let from_provider = item.tmdb_fields.get("episodeTitle").is_some()
+            || item
+                .episode_source
+                .as_ref()
+                .is_some_and(|s| !s.contains("themoviedb.org"));
         if !manual("EpisodeTitle")
-            && (local("EpisodeTitle") || item.episode_title.is_none() || !identified)
+            && (item.series.is_some() || parsed.series.is_none())
+            && (local("EpisodeTitle")
+                || item.episode_title.is_none()
+                || !from_provider && !item.matched)
         {
             item.episode_title.clone_from(&parsed.episode_title);
         }
@@ -607,6 +742,7 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
                 }
             };
         }
+        copy!(numbering_order, "NumberingOrder");
         copy!(overview, "Overview");
         copy!(episode_overview, "EpisodeOverview");
         copy!(season_title, "SeasonTitle");
@@ -626,7 +762,9 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
         if !manual("EpisodePoster") && parsed.episode_poster.is_some() {
             item.episode_poster.clone_from(&parsed.episode_poster);
         }
-        item.provider_ids.extend(parsed.provider_ids.clone());
+        if !manual("ProviderIds") {
+            item.provider_ids.extend(parsed.provider_ids.clone());
+        }
         item.local_metadata_fields
             .clone_from(&parsed.local_metadata_fields);
         item.metadata_locked = parsed.metadata_locked;
@@ -637,6 +775,11 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
         }
         if !identified {
             item.metadata_type.clone_from(&parsed.metadata_type);
+        }
+        if !old.matched && !manual("Episode") && old.metadata_type.as_deref() != Some("movie") {
+            if parsed.is_bonus {
+                item.airs_after_season = parsed.airs_after_season.or(item.airs_after_season);
+            }
             item.is_bonus = parsed.is_bonus;
             item.extra_of.clone_from(&parsed.extra_of);
             item.bonus_kind.clone_from(&parsed.bonus_kind);
@@ -644,7 +787,11 @@ fn merge(old: &MediaItem, mut parsed: MediaItem) -> MediaItem {
     }
     item.is_extra = parsed.is_extra;
     item.source_library_kind = parsed.source_library_kind;
-    item.series_path = parsed.series_path.or(item.series_path);
+    item.series_path = if item.series.is_some() {
+        parsed.series_path.or(item.series_path)
+    } else {
+        None
+    };
     item.ensure_identity();
     item
 }

@@ -66,26 +66,7 @@ impl Settings {
             .child(text.into())
     }
     pub(super) fn badge(&self, code: u32, size: f32) -> Div {
-        let image = match code {
-            0xe790 if !cfg!(windows) => Some(
-                "M12 2C6 2 2 6 2 12s4 10 10 10a2 2 0 0 0 2-2c0-1-2-2-2-4s2-2 4-2h3c2 0 3-1 3-3 0-5-4-9-10-9zM7 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2M12 7a1 1 0 1 0 0-2 1 1 0 0 0 0 2M17 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2",
-            ),
-            0xe896 if !cfg!(windows) => Some("M12 2v13m-5-5 5 5 5-5M4 14v6h16v-6"),
-            _ => None,
-        };
-        let glyph = if let Some(path) = image {
-            let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="{path}" stroke="white" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-            );
-            div().size(px(size * 0.44)).child(
-                gpui::svg()
-                    .data(svg.as_bytes())
-                    .size_full()
-                    .text_color(self.theme.accent),
-            )
-        } else {
-            icon(code, size * 0.44, self.theme.accent)
-        };
+        let glyph = icon(code, size * 0.44, self.theme.accent);
         row()
             .size(px(size))
             .flex_none()

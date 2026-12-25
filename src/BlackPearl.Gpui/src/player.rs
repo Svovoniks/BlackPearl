@@ -2,9 +2,14 @@
 //! player and picture-in-picture use the same entity, decoder, and playback clock.
 mod controls;
 mod detection;
+mod keyboard;
 mod languages;
 mod media;
 mod native;
+mod pip;
+mod queue;
+use crate::queues::QueueChange;
+pub(crate) use queue::{QueueData, QueueRequest, QueueRow};
 mod room;
 mod sync;
 
@@ -37,6 +42,9 @@ pub enum PlayerEvent {
     CloseWindow,
     Stopped,
     Ended,
+    Completed,
+    QueueRequest(QueueRequest),
+    RoomLibrary,
     Previous,
     Next,
     PlayIndex(usize),
@@ -69,6 +77,7 @@ pub enum PlayerEvent {
     SubtitleAsset(String),
     AddRoomSubtitle(PathBuf),
     Quality(String),
+    AnswerQuality(bool),
     Ready(bool),
     LeaveRoom,
     CopyInvite,
@@ -112,8 +121,18 @@ enum Action {
     Load,
     Search,
     PlayIndex(usize),
+    PlayQueue(usize),
+    QueueMode(bool),
+    PickQueue,
+    SwitchQueue(usize),
+    CreateSeason,
+    SelectRow(usize),
+    EditQueue(QueueChange),
+    AddToQueue(usize),
+    RoomLibrary,
     Asset(usize),
     Quality(usize),
+    AnswerQuality(bool),
     Queue,
     Participants,
     Voice,
@@ -123,7 +142,16 @@ enum Action {
     Share,
     Open,
     CancelNext,
+    Finish,
     PlayNow,
+}
+
+#[derive(Default)]
+pub(crate) struct VoiceStatus {
+    pub joined: bool,
+    pub joining: bool,
+    pub muted: bool,
+    pub others: usize,
 }
 
 #[derive(Default)]
@@ -146,7 +174,7 @@ pub struct Player {
     voice_duck: f32,
     media: media::Controls,
     system_button: Option<Instant>,
-    countdown_paused: Option<Instant>,
+    countdown_paused: bool,
     theme: Theme,
     session: Option<Session>,
     poller: Option<Task<()>>,
@@ -172,13 +200,9 @@ pub struct Player {
     default_subtitle: i64,
     repeat: Repeat,
     shuffle: bool,
-    queue_rows: Vec<(String, bool)>,
-    queue_detail: String,
-    queue_current: Option<usize>,
-    queue_mode: bool,
+    queue: queue::QueueMenu,
     members: Vec<String>,
-    voice: bool,
-    mic_muted: bool,
+    voice: VoiceStatus,
     fullscreen: bool,
     episode_action: bool,
     has_previous: bool,
@@ -191,6 +215,12 @@ pub struct Player {
     countdown: Option<Instant>,
     handled_end: bool,
     menu: Option<Menu>,
+    menu_motion: controls::MenuMotion,
+    menu_scroll: gpui::ScrollHandle,
+    menu_cursor: Option<usize>,
+    seek_focus: FocusHandle,
+    mute_focus: FocusHandle,
+    volume_focus: FocusHandle,
     drag: Option<Drag>,
     scrub: Option<i64>,
     volume_shown: Option<Instant>,
@@ -204,6 +234,8 @@ pub struct Player {
     viewport_height: f32,
     size: (u32, u32),
     pip: Option<AnyWindowHandle>,
+    pip_bounds: Option<Bounds<gpui::Pixels>>,
+    pip_aspect: f32,
     main: AnyWindowHandle,
 }
 
@@ -222,7 +254,23 @@ impl Player {
             }
         })
         .detach();
+        let seek_focus = cx.focus_handle().tab_stop(true);
+        cx.on_blur(&seek_focus, window, |this, _, cx| {
+            this.commit_keyboard_seek(cx)
+        })
+        .detach();
+        let mute_focus = cx.focus_handle().tab_stop(true);
+        cx.on_focus(&mute_focus, window, |this, window, cx| {
+            if window.last_input_was_keyboard() {
+                this.volume_shown = Some(Instant::now());
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
+            mute_focus,
+            seek_focus,
+            volume_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
             library: None,
             detector: Default::default(),
@@ -231,7 +279,7 @@ impl Player {
             voice_duck: 1.,
             media: media::Controls::new(window),
             system_button: None,
-            countdown_paused: None,
+            countdown_paused: false,
             theme: Theme::new("sage", false),
             session: None,
             poller: None,
@@ -258,13 +306,9 @@ impl Player {
             manual_subtitles: false,
             manual_audio: false,
             default_subtitle: -1,
-            queue_rows: Vec::new(),
-            queue_detail: String::new(),
-            queue_current: None,
-            queue_mode: false,
+            queue: Default::default(),
             members: vec![],
-            voice: false,
-            mic_muted: false,
+            voice: VoiceStatus::default(),
             fullscreen: false,
             repeat: Repeat::Off,
             shuffle: false,
@@ -279,6 +323,9 @@ impl Player {
             countdown: None,
             handled_end: false,
             menu: None,
+            menu_motion: Default::default(),
+            menu_scroll: gpui::ScrollHandle::new(),
+            menu_cursor: None,
             drag: None,
             scrub: None,
             volume_shown: None,
@@ -292,6 +339,8 @@ impl Player {
             viewport_height: window.viewport_size().height.into(),
             size: output_size(window),
             pip: None,
+            pip_bounds: None,
+            pip_aspect: 0.,
             main: window.window_handle(),
         }
     }
@@ -364,6 +413,7 @@ impl Player {
         self.audio_detector = Default::default();
         self.caption.clear();
         self.music = None;
+        self.queue = Default::default();
         self.error = None;
         self.episode_action = false;
         self.tracks_set = false;
@@ -374,9 +424,10 @@ impl Player {
         self.manual_audio = false;
         self.default_subtitle = -1;
         self.countdown = None;
-        self.countdown_paused = None;
+        self.countdown_paused = false;
         self.handled_end = false;
         self.menu = None;
+        self.menu_motion = Default::default();
         self.drag = None;
         self.scrub = None;
         self.volume_shown = None;
@@ -425,6 +476,18 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         self.is_host = !self.in_room || is_host;
+        if !self.is_host {
+            self.countdown = None;
+            self.countdown_paused = false;
+            if self.shuffle {
+                self.shuffle = false;
+                cx.emit(PlayerEvent::Shuffle(false));
+            }
+            if self.repeat != Repeat::Off {
+                self.repeat = Repeat::Off;
+                cx.emit(PlayerEvent::Loop(Repeat::Off));
+            }
+        }
         self.can_control = can_control || self.is_host;
         if !is_host {
             self.shared_controls = can_control;
@@ -536,6 +599,8 @@ impl Player {
         let duration = self.duration_ms();
         let ms = position_ms.clamp(0, if duration > 0 { duration } else { i64::MAX });
         self.countdown = None;
+        self.countdown_paused = false;
+        self.state.ended = false;
         self.state.position = ms;
         self.send(Command::Seek(ms));
         cx.notify();
@@ -552,11 +617,12 @@ impl Player {
         if !self.can_control || self.session.is_none() {
             return;
         }
-        if let Some(start) = self.countdown {
-            if let Some(paused) = self.countdown_paused.take() {
-                self.countdown = Some(start + paused.elapsed());
-            } else {
-                self.countdown_paused = Some(Instant::now());
+        if self.countdown.is_some() {
+            // Pausing leaves the card visible. Play restarts the full
+            // fifteen seconds, even when only a second remained.
+            self.countdown_paused = !self.countdown_paused;
+            if !self.countdown_paused {
+                self.countdown = Some(Instant::now());
             }
             self.update_media_controls();
             cx.notify();
@@ -664,6 +730,9 @@ impl Player {
             let changed = state != self.state;
             redraw |= changed;
             self.state = state;
+            if self.pip.is_some() && (self.state.aspect.is_some() || self.state.audio_only) {
+                self.refresh_pip_aspect(cx);
+            }
             self.room_clock.sample();
             self.apply_tracks(cx);
             if detected || audio_detected {
@@ -690,14 +759,23 @@ impl Player {
             if self.state.ended && !self.handled_end {
                 self.handled_end = true;
                 if self.is_host {
-                    if self.repeat == Repeat::One {
+                    cx.emit(PlayerEvent::Completed);
+                    if self.repeat == Repeat::One
+                        || (self.repeat == Repeat::All && self.next.is_none())
+                    {
                         self.set_paused(false, cx);
-                    } else if self.next.is_some() && self.music.is_none() && !self.state.audio_only
+                        self.user_playback(true, cx);
+                    } else if self.next.is_some()
+                        && self.queue.data.active.is_none()
+                        && self.music.is_none()
+                        && !self.state.audio_only
                     {
                         self.countdown = Some(Instant::now());
-                        self.countdown_paused = None;
-                    } else {
+                        self.countdown_paused = false;
+                    } else if self.next.is_some() {
                         cx.emit(PlayerEvent::Ended);
+                    } else if self.in_room {
+                        self.user_playback(true, cx);
                     }
                 }
             } else if !self.state.ended {
@@ -735,7 +813,7 @@ impl Player {
             self.toggle_pause(cx);
         }
         if let Some(started) = self.countdown
-            && self.countdown_paused.is_none()
+            && !self.countdown_paused
         {
             if started.elapsed() >= COUNTDOWN {
                 self.countdown = None;
@@ -752,14 +830,26 @@ impl Player {
             self.volume_shown = None;
             redraw = true;
         }
-        let visible = self.paused()
+        let visible = (self.paused() && !self.fullscreen)
             || self.music.is_some()
             || self.state.audio_only
             || self.menu.is_some()
             || self.over_controls
+            || self.volume_hovered
             || self.drag.is_some()
             || self.last_move.elapsed() < HIDE_CONTROLS;
-        if visible != self.controls_visible {
+        if self.pip.is_none() && visible != self.controls_visible {
+            if !visible {
+                let focus = self.focus.clone();
+                let handle = self.main;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if focus.contains_focused(window, cx) {
+                            window.focus(&focus, cx);
+                        }
+                    });
+                });
+            }
             self.controls_visible = visible;
             self.sync_subtitle_margin();
             redraw = true;
@@ -800,6 +890,7 @@ impl Player {
                         || (self.is_host && self.has_previous))
             }
             Action::Next => live && self.is_host && self.has_next,
+            Action::Finish => self.countdown.is_none() && self.can(Action::PlayNow),
             Action::PlayNow => live && self.is_host && self.state.ready,
 
             Action::Repeat | Action::Shuffle => live && self.is_host,
@@ -808,12 +899,40 @@ impl Player {
                 live && self.may_change_tracks()
             }
             Action::Quality(_) => live && self.in_room && self.is_host,
-            Action::Search | Action::Load => live && self.is_host,
+            Action::AnswerQuality(_) => {
+                live && self.in_room && self.is_host && self.room.offer.is_some()
+            }
+            Action::Menu(Menu::Audio) => {
+                live && self.may_change_tracks() && !self.state.audio.is_empty()
+            }
+            Action::Menu(Menu::Subtitles) => {
+                live && (self.is_host
+                    || (self.may_change_tracks() && !self.state.subtitles.is_empty()))
+            }
+            Action::Search | Action::Load => live && self.state.ready && self.is_host,
             Action::Pip => live,
-            Action::PlayIndex(i) => self.is_host && self.queue_rows.get(i).is_some_and(|r| r.1),
+            Action::PlayIndex(i) | Action::PlayQueue(i) | Action::AddToQueue(i) => {
+                self.is_host && self.queue.data.rows.get(i).is_some_and(|r| r.available)
+            }
+            Action::EditQueue(QueueChange::Earlier(i)) => self.is_host && i > 0,
+            Action::EditQueue(QueueChange::Later(i)) => {
+                self.is_host && i + 1 < self.queue.data.rows.len()
+            }
+            Action::QueueMode(_)
+            | Action::PickQueue
+            | Action::SwitchQueue(_)
+            | Action::CreateSeason
+            | Action::SelectRow(_)
+            | Action::EditQueue(_) => self.is_host,
             Action::Share => self.in_room && self.is_host,
             _ => true,
         }
+    }
+    fn close_menu(&mut self) {
+        self.queue.requested = false;
+        self.menu_motion.close();
+        self.menu = None;
+        self.menu_cursor = None;
     }
     fn activate(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can(action) {
@@ -821,18 +940,45 @@ impl Player {
         }
         self.show_controls(cx);
         if let Action::Menu(menu) = action {
-            self.menu = if self.menu == Some(menu) {
-                None
-            } else {
-                Some(menu)
-            };
+            if self.menu == Some(menu)
+                || (menu == Menu::More && self.menu.is_some_and(|m| self.menu_motion.folded(m)))
+            {
+                self.close_menu();
+                cx.notify();
+                return;
+            }
+            self.queue.requested = false;
+            self.menu = Some(menu);
+            self.menu_motion.open(cx.reduce_motion());
+            self.menu_scroll = gpui::ScrollHandle::new();
+            self.menu_cursor = self
+                .menu_tracks(menu)
+                .iter()
+                .position(|(_, selected)| *selected);
+            if let Some(i) = self.menu_cursor {
+                self.menu_scroll.scroll_to_item(i);
+            }
+            if self.menu == Some(Menu::Queue) {
+                self.queue.open();
+                cx.emit(PlayerEvent::QueueRequest(QueueRequest::Refresh));
+            }
             self.volume_shown = None;
             cx.notify();
             return;
         }
-        self.menu = None;
+        if self.queue.activate(action, cx) {
+            cx.notify();
+            return;
+        }
+        if self.menu.is_some() {
+            self.close_menu();
+        }
         match action {
-            Action::Back => cx.emit(PlayerEvent::Back),
+            Action::Back => {
+                self.countdown = None;
+                self.countdown_paused = false;
+                cx.emit(PlayerEvent::Back)
+            }
             Action::Close => cx.emit(PlayerEvent::Stopped),
             Action::Exit => cx.emit(PlayerEvent::CloseWindow),
             Action::Open => cx.emit(PlayerEvent::OpenFile),
@@ -912,6 +1058,10 @@ impl Player {
                     cx.emit(PlayerEvent::SubtitleAsset(id.clone()));
                 }
             }
+            Action::AnswerQuality(switch) => {
+                self.room.offer = None;
+                cx.emit(PlayerEvent::AnswerQuality(switch));
+            }
             Action::Quality(index) => {
                 if let Some(quality) = self.room.choices.get(index) {
                     cx.emit(PlayerEvent::Quality(quality.clone()));
@@ -919,8 +1069,10 @@ impl Player {
             }
             Action::Load => self.select_subtitle(cx),
             Action::Search => cx.emit(PlayerEvent::SearchSubtitles),
-            Action::PlayIndex(i) => cx.emit(PlayerEvent::PlayIndex(i)),
+            Action::PlayIndex(i) | Action::PlayQueue(i) => cx.emit(PlayerEvent::PlayIndex(i)),
             Action::Queue => cx.emit(PlayerEvent::Queue),
+            Action::RoomLibrary => cx.emit(PlayerEvent::RoomLibrary),
+            Action::AddToQueue(i) => cx.emit(PlayerEvent::QueueRequest(QueueRequest::Add(i))),
             Action::Participants => cx.emit(PlayerEvent::Participants),
             Action::Voice => cx.emit(PlayerEvent::Voice),
             Action::Mic => cx.emit(PlayerEvent::ToggleMic),
@@ -930,12 +1082,26 @@ impl Player {
                 self.shared_controls = !self.shared_controls;
                 cx.emit(PlayerEvent::SharedControls(self.shared_controls));
             }
-            Action::CancelNext => self.countdown = None,
-            Action::PlayNow => {
+            Action::CancelNext => {
                 self.countdown = None;
-                cx.emit(PlayerEvent::Ended);
+                self.countdown_paused = false;
+                self.update_media_controls();
             }
-            Action::Menu(_) => unreachable!(),
+            Action::PlayNow | Action::Finish => {
+                if self.countdown.take().is_none() {
+                    cx.emit(PlayerEvent::Completed);
+                }
+                if self.next.is_some() {
+                    cx.emit(PlayerEvent::Ended);
+                }
+            }
+            Action::Menu(_)
+            | Action::QueueMode(_)
+            | Action::PickQueue
+            | Action::SwitchQueue(_)
+            | Action::CreateSeason
+            | Action::SelectRow(_)
+            | Action::EditQueue(_) => unreachable!(),
         }
         cx.notify();
     }
@@ -946,7 +1112,20 @@ impl Player {
             return;
         }
         let key = stroke.key.as_str();
+        if key == "space"
+            && !self.focus.is_focused(window)
+            && !self.seek_focus.is_focused(window)
+            && !self.volume_focus.is_focused(window)
+        {
+            return;
+        }
         if event.is_held && !matches!(key, "left" | "right" | "up" | "down") {
+            return;
+        }
+        if self.menu_key(key, window, cx) {
+            self.show_controls(cx);
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         let action = match key {
@@ -986,9 +1165,14 @@ impl Player {
                 self.adjust_volume(if key == "up" { 5 } else { -5 }, cx);
                 None
             }
-            "tab" => None,
-            "escape" if self.menu.is_some() => {
-                self.menu = None;
+            "tab" => {
+                if self.controls_visible {
+                    if stroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
                 None
             }
             "escape" if self.countdown.is_some() => Some(Action::CancelNext),
@@ -1019,15 +1203,13 @@ fn output_size(window: &Window) -> (u32, u32) {
 
 impl Player {
     fn show_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bounds = window
-            .display(cx)
-            .map(|display| display.bounds())
+        let display = window.display(cx);
+        let display_id = display.as_ref().map(|display| display.id());
+        let work = display
+            .map(|display| display.visible_bounds())
             .unwrap_or_else(|| window.bounds());
-        let dimensions = size(px(448.), px(252.));
-        let origin = gpui::point(
-            bounds.right() - dimensions.width - px(28.),
-            bounds.bottom() - dimensions.height - px(70.),
-        );
+        let aspect = self.pip_ratio();
+        let bounds = pip::fit(self.pip_bounds, work, aspect);
         let player = cx.entity();
         // Window creation may render synchronously. Wait until this entity is no
         // longer borrowed by the button or key handler.
@@ -1037,9 +1219,11 @@ impl Player {
             }
             let result = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, dimensions))),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    display_id,
                     titlebar: None,
-                    window_min_size: Some(size(px(248.), px(140.))),
+                    window_min_size: Some(size(px(135.), px(135.))),
+                    is_minimizable: false,
                     window_decorations: Some(WindowDecorations::Client),
                     kind: WindowKind::Floating,
                     app_id: Some("BlackPearl".into()),
@@ -1047,8 +1231,19 @@ impl Player {
                 },
                 move |window, cx| {
                     let handle = window.window_handle();
+                    window.set_window_title("BlackPearl · Picture in picture");
+                    pip::set_hints(window, aspect, None);
                     player.update(cx, |this, cx| {
                         this.pip = Some(handle);
+                        this.pip_aspect = aspect;
+                        this.fullscreen = false;
+                        this.pip_bounds = Some(bounds);
+                        cx.observe_window_bounds(window, |player, window, _| {
+                            if player.pip == Some(window.window_handle()) {
+                                player.pip_bounds = Some(window.bounds());
+                            }
+                        })
+                        .detach();
                         cx.observe_window_activation(window, |player, window, cx| {
                             if !window.is_window_active() {
                                 player.voice_key(false, cx)
@@ -1057,6 +1252,7 @@ impl Player {
                         .detach();
                         cx.emit(PlayerEvent::Back);
                         this.focus(window, cx);
+                        this.controls_visible = false;
                         this.sync_subtitle_margin();
                     });
                     let weak = player.downgrade();
@@ -1104,31 +1300,31 @@ impl Player {
         self.episode_action = enabled;
         cx.notify();
     }
-    pub fn set_queue(
+    pub(crate) fn refresh_queue_choices(
         &mut self,
-        rows: Vec<(String, bool)>,
-        detail: String,
-        current: Option<usize>,
-        queue_mode: bool,
+        choices: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        self.queue_rows = rows;
-        self.queue_detail = detail;
-        self.queue_current = current;
-        self.queue_mode = queue_mode;
+        self.queue.data.choices = choices;
+        cx.notify();
+    }
+    pub(crate) fn set_queue(&mut self, data: QueueData, cx: &mut Context<Self>) {
+        self.queue.update(data);
+        cx.notify();
+    }
+    pub(crate) fn queue_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.queue.error = Some(message);
         cx.notify();
     }
     pub fn set_room_status(
         &mut self,
         members: Vec<String>,
-        voice: bool,
-        muted: bool,
+        voice: VoiceStatus,
         shared: bool,
         cx: &mut Context<Self>,
     ) {
         self.members = members;
         self.voice = voice;
-        self.mic_muted = muted;
         self.shared_controls = shared;
         cx.notify();
     }
@@ -1172,13 +1368,18 @@ impl Player {
     pub fn phone_state(&self) -> serde_json::Value {
         use serde_json::json;
         let tracks = |tracks: &[native::Track]| {
-            tracks.iter().map(|track|
-            json!({"id":track.id,"name":languages::label(track),"detail":track.language})).collect::<Vec<_>>()
+            tracks
+                .iter()
+                .map(|track| {
+                    let (name, detail) = languages::parts(track);
+                    json!({"id":track.id, "name":name, "detail":detail})
+                })
+                .collect::<Vec<_>>()
         };
         let selected = |tracks: &[native::Track]| tracks.iter().find(|t| t.selected).map(|t| t.id);
         json!({
             "media":self.session.is_some(),"title":self.title,"detail":self.caption,
-            "playing":!self.paused(),"positionMs":self.position_ms(),"durationMs":self.duration_ms(),
+            "playing":self.intends_playback(),"positionMs":self.position_ms(),"durationMs":self.duration_ms(),
             "volume":self.volume(),"muted":self.muted,"phoneSound":self.phone_sound.is_some(),"loop":match self.repeat{Repeat::Off=>"off",Repeat::All=>"all",Repeat::One=>"one"},
             "shuffle":self.shuffle,"fullscreen":self.fullscreen,
             "hasPrevious":self.can(Action::Previous),"hasNext":self.can(Action::Next),
@@ -1199,8 +1400,9 @@ impl Player {
         }
         let action = match (action, value) {
             ("toggle", _) => Action::Play,
-            ("play", _) if self.paused() => Action::Play,
-            ("pause", _) if !self.paused() => Action::Play,
+            ("play", _) if self.countdown.is_some() && !self.countdown_paused => Action::PlayNow,
+            ("play", _) if !self.intends_playback() => Action::Play,
+            ("pause", _) if self.intends_playback() => Action::Play,
             ("seek-by", Some(delta)) => {
                 return self.user_seek(self.position_ms().saturating_add(delta), cx);
             }

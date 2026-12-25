@@ -3,7 +3,10 @@
 mod capture;
 mod control;
 mod echo;
+mod fourier;
+mod guard;
 mod mix;
+mod native;
 mod processing;
 pub(crate) use capture::{Capture, Framer};
 pub(super) use control::Control;
@@ -29,6 +32,8 @@ use tokio::sync::mpsc;
 pub(crate) const RATE: u32 = 48000;
 pub(crate) const FRAME: usize = 960;
 pub(crate) type Frame = [f32; FRAME];
+const BLOCK: usize = FRAME / 2;
+type Block = [f32; BLOCK];
 const END: u8 = 1;
 const SILENT: u8 = 2;
 const LISTEN_ONLY: &str =
@@ -73,11 +78,13 @@ struct Shared {
     no_input: AtomicBool,
     failed: Arc<AtomicBool>,
     mix: Mutex<mix::Mix>,
+    calibration: Mutex<processing::Calibration>,
     volume: AtomicU16,
     gains: [AtomicU16; 256],
     epoch: Instant,
     spoken: [AtomicU64; 256],
     local_spoken: AtomicU64,
+    peak: AtomicU16,
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -86,11 +93,13 @@ impl Default for Shared {
             no_input: Default::default(),
             failed: Default::default(),
             mix: Default::default(),
+            calibration: Default::default(),
             volume: AtomicU16::new(100),
             gains: std::array::from_fn(|_| AtomicU16::new(100)),
             epoch: Instant::now(),
             spoken: std::array::from_fn(|_| AtomicU64::new(0)),
             local_spoken: Default::default(),
+            peak: Default::default(),
         }
     }
 }
@@ -119,6 +128,7 @@ impl Shared {
 pub(super) struct Devices {
     input: String,
     output: String,
+    calibration: String,
     shared: Arc<Shared>,
 }
 pub(super) struct Audio {
@@ -253,12 +263,16 @@ pub(crate) fn loopback(device: &cpal::Device, reference: SyncSender<Frame>) -> R
 
 fn microphone(
     name: &str,
+    calibration: &str,
     shared: Arc<Shared>,
     tx: mpsc::Sender<Vec<u8>>,
     mut echo: echo::Echo,
 ) -> Result<Stream> {
     let mic = device(name, true)?;
     let mut capture = Capture::new()?;
+    let level = processing::Calibration::load(mic.name().unwrap_or_default(), calibration);
+    capture.processor.restore(&level);
+    *shared.calibration.lock().unwrap() = level;
     let (send, receive) = sync_channel::<(u32, Frame)>(16);
     let mut framer = Framer::default();
     let mut previous = shared.state.load(Ordering::Acquire);
@@ -299,15 +313,22 @@ fn microphone(
                     last = Some(generation);
                 }
                 let state = Transmit::read(generation);
-                echo.process(&mut frame, state.mode);
                 if !state.enabled() {
+                    echo.process(&mut frame, Processing::Off);
                     continue;
                 }
-                let (speech, _) = capture.frame(frame, state, |packet| {
+                echo.process(&mut frame, state.mode);
+                let (speech, level) = capture.frame(frame, state, |packet| {
                     if generation == shared.state.load(Ordering::Acquire) {
                         let _ = tx.try_send(packet.to_vec());
                     }
                 });
+                shared
+                    .peak
+                    .fetch_max((level * 100.).round() as u16, Ordering::Relaxed);
+                if let Some(learned) = capture.processor.learned() {
+                    shared.calibration.lock().unwrap().learned = Some(learned);
+                }
                 if speech || state.ptt {
                     shared.local_spoken.store(shared.now(), Ordering::Relaxed);
                 }
@@ -342,7 +363,14 @@ impl Audio {
             loopback.is_none().then_some(reference),
         )?;
         output.play()?;
-        let input = microphone(&devices.input, shared.clone(), tx, echo).ok();
+        let input = microphone(
+            &devices.input,
+            &devices.calibration,
+            shared.clone(),
+            tx,
+            echo,
+        )
+        .ok();
         if input.is_none() {
             shared.no_input.store(true, Ordering::Release);
             shared.update(|s| s.muted = true);

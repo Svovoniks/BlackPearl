@@ -1,9 +1,13 @@
+mod menu;
+mod pills;
+mod queue;
 use super::*;
 use crate::theme::{BODY_FONT, icon};
 use gpui::{
     Div, FontWeight, Hsla, MouseButton, MouseMoveEvent, ObjectFit, ScrollEvent, SharedString,
     Stateful, div, img, linear_color_stop, linear_gradient, relative, rgb, rgba,
 };
+pub(super) use menu::MenuMotion;
 
 const INK: u32 = 0xf4f4f7;
 const MUTED: u32 = 0xb4b6c2;
@@ -11,7 +15,6 @@ const PANEL: u32 = 0x111116d9;
 const LINE: u32 = 0xffffff1f;
 const DOCK_HEIGHT: f32 = 66.;
 const DOCK_BOTTOM: f32 = 16.;
-const FLYOUT_BOTTOM: f32 = DOCK_BOTTOM + DOCK_HEIGHT + 8.;
 const VOLUME_BOTTOM: f32 = DOCK_BOTTOM + 8. + 1. + 28. + 8.;
 const VOLUME_HEIGHT: f32 = 136.;
 
@@ -29,7 +32,10 @@ fn glass() -> Div {
         .h(px(28.))
         .rounded(px(14.))
         .border_1()
-        .border_color(rgba(LINE))
+        .border_color(rgba(0xffffff08))
+        .shadow(vec![
+            gpui::BoxShadow::new(px(0.), px(1.), rgba(0xffffff28).into()).inset(),
+        ])
         .bg(linear_gradient(
             180.,
             linear_color_stop(rgba(0xffffff21), 0.),
@@ -37,12 +43,11 @@ fn glass() -> Div {
         ))
 }
 fn header_chip() -> Div {
-    row()
-        .h(px(28.))
-        .rounded(px(14.))
-        .border_1()
-        .border_color(rgba(LINE))
-        .bg(rgba(PANEL))
+    glass().bg(linear_gradient(
+        180.,
+        linear_color_stop(rgba(0x202028e6), 0.),
+        linear_color_stop(rgba(0x0e0e12dc), 1.),
+    ))
 }
 fn fade(angle: f32) -> gpui::Background {
     linear_gradient(
@@ -68,32 +73,51 @@ struct Layout {
     dock_width: f32,
     dock_left: f32,
     seek_width: f32,
-    details: bool,
-    labels: bool,
-    overflow: bool,
+    output_width: f32,
+    shuffle: bool,
     episode_end: bool,
 }
 impl Layout {
-    fn new(w: f32, h: f32, room: bool, episode_end: bool) -> Self {
-        let dock_width = (w - 32.).clamp(1., 1010.);
+    fn new(w: f32, h: f32, episode_end: bool) -> Self {
+        let dock_width = (w - if h < 420. { 20. } else { 32. }).clamp(1., 1010.);
+        let output_width: f32 = 64.
+            + if dock_width >= 500. { 34. } else { 0. }
+            + if dock_width >= 520. { 30. } else { 0. };
+        // The episode button and output group share the rightmost column.
+        let end_column = if episode_end {
+            10. + output_width.max(114f32)
+        } else {
+            0.
+        };
         Self {
             width: w,
             height: h,
             dock_width,
             dock_left: (w - dock_width) * 0.5,
-            seek_width: (dock_width - 34. - if episode_end { 129. } else { 0. }).max(1.),
-            details: dock_width >= 900. && !room,
-            labels: dock_width >= if room { 910. } else { 800. },
-            overflow: dock_width < if room { 685. } else { 610. },
+            seek_width: (dock_width - 34. - end_column).max(1.),
+            output_width,
+            shuffle: false,
             episode_end,
         }
+    }
+    fn dock_bottom(self) -> f32 {
+        if self.height < 420. { 8. } else { DOCK_BOTTOM }
+    }
+    fn flyout_bottom(self) -> f32 {
+        self.dock_bottom() + DOCK_HEIGHT + 8.
+    }
+    fn menu_bottom(self) -> f32 {
+        // Measured from the top of the 28-DIP pill. The popup's transparent
+        // 12-DIP shadow overhang minus its 4-DIP vertical offset leaves 8.
+        self.dock_bottom() + 1. + 8. + 28. + 8.
     }
     fn position(self, x: f32, duration: i64) -> i64 {
         let ratio = ((x - self.dock_left - 17.) / self.seek_width).clamp(0., 1.);
         (ratio as f64 * duration.max(0) as f64).round() as i64
     }
     fn volume(self, y: f32) -> u8 {
-        let ratio = (self.height - VOLUME_BOTTOM - 14. - y) / (VOLUME_HEIGHT - 28.);
+        let ratio = (self.height - (VOLUME_BOTTOM + self.dock_bottom() - DOCK_BOTTOM) - 14. - y)
+            / (VOLUME_HEIGHT - 28.);
         (ratio.clamp(0., 1.) * 100.).round() as u8
     }
     fn volume_left(self) -> f32 {
@@ -109,10 +133,62 @@ impl Layout {
 }
 
 impl Player {
+    fn hint(&self, action: Action) -> Option<&'static str> {
+        Some(match action {
+            Action::Play if self.intends_playback() => "Pause (Space)",
+            Action::Play => "Play (Space)",
+            Action::Stop => "Stop (S)",
+            Action::Previous => "Previous or restart (P)",
+            Action::Next => "Next (N)",
+            Action::Sound if self.phone_sound.is_some() => "Play sound here",
+            Action::Sound if self.muted => "Unmute (M)",
+            Action::Sound => "Mute (M)",
+            Action::Shuffle if self.shuffle => "Turn shuffle off (R)",
+            Action::Shuffle => "Turn shuffle on (R)",
+            Action::Repeat => match self.repeat {
+                Repeat::One => "Loop one (L)",
+                Repeat::All => "Loop all (L)",
+                Repeat::Off => "Loop off (L)",
+            },
+            Action::Back => "Back",
+            Action::Minimize => "Minimize",
+            Action::Maximize => "Maximize or restore",
+            Action::Exit => "Close window",
+            Action::Fullscreen if self.fullscreen => "Exit fullscreen (Esc)",
+            Action::Fullscreen => "Fullscreen (F)",
+            Action::Pip if self.pip.is_some() => "Back to the full player (Esc or double-click)",
+            Action::Pip => "Picture in picture (I)",
+            Action::Menu(Menu::Audio) if self.state.audio.is_empty() => "No audio tracks",
+            Action::Menu(Menu::Audio) => "Audio track",
+            Action::Menu(Menu::Subtitles) => "Subtitles",
+            Action::Menu(Menu::Queue) => "Queue",
+            Action::PickQueue => "Choose a queue",
+            Action::Queue => "Manage queues",
+            Action::Menu(Menu::Participants) => "Participants and voice chat",
+            Action::Menu(Menu::Quality) => "Stream quality",
+            Action::Menu(Menu::More) => "More",
+            Action::CancelNext => "Stay on this episode (Esc)",
+            Action::PlayNow => "Play the next episode now",
+            Action::Finish if self.has_next => "Next episode",
+            Action::Finish if self.queue.data.series.is_some() => "Mark this episode as watched",
+            Action::Finish => "Mark this movie as watched",
+            Action::Copy => "Copy room code",
+            Action::Mic if self.voice.muted => "Unmute microphone (V)",
+            Action::Mic => "Mute microphone (V)",
+            Action::Voice if self.voice.joining => "Cancel joining voice chat",
+            Action::Voice if self.voice.joined => "Leave voice chat",
+            Action::Voice => "Join voice chat to talk while you watch",
+            Action::Share => "Let everyone in the room play, pause and seek",
+            Action::EditQueue(QueueChange::Earlier(_)) => "Move earlier",
+            Action::EditQueue(QueueChange::Later(_)) => "Move later",
+            Action::EditQueue(QueueChange::Remove(_)) => "Remove from queue",
+            _ => return None,
+        })
+    }
     fn button(&self, action: Action, cx: &Context<Self>) -> Stateful<Div> {
         let enabled = self.can(action);
         let hover: Hsla = match action {
-            Action::Play | Action::PlayNow => rgb(0xffffff).into(),
+            Action::Play | Action::PlayNow | Action::AnswerQuality(true) => rgb(0xffffff).into(),
             Action::Exit => rgb(0xc42b1c).into(),
             _ => rgba(0xffffff21).into(),
         };
@@ -126,16 +202,40 @@ impl Player {
             .h(px(24.))
             .flex_none()
             .rounded(px(12.))
-            .when(!enabled, |el| el.opacity(0.36))
+            .when_some(self.hint(action), |d, text| {
+                d.aria_label(text).when(self.menu.is_none(), |d| {
+                    let player = cx.entity();
+                    d.tooltip(move |_, cx| {
+                        cx.new(|cx| {
+                            cx.observe(&player, |_, _, cx| cx.notify()).detach();
+                            ControlHint(player.clone(), action)
+                        })
+                        .into()
+                    })
+                })
+            })
+            .when(!enabled && !matches!(action, Action::Menu(_)), |el| {
+                el.opacity(0.36)
+            })
             .when(enabled, |el| {
                 el.cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|d| d.bg(self.theme.accent.opacity(0.35)))
                     .hover(move |el| el.bg(hover))
                     .active(move |el| el.bg(pressed))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus, cx);
-                        this.activate(action, window, cx);
-                        cx.stop_propagation();
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            let action = match action {
+                                Action::SelectRow(i) if event.click_count() >= 2 => {
+                                    Action::PlayIndex(i)
+                                }
+                                _ => action,
+                            };
+                            this.activate(action, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
             })
     }
     fn segment(&self, action: Action, code: u32, cx: &Context<Self>) -> Stateful<Div> {
@@ -152,7 +252,13 @@ impl Player {
         self.button(action, cx)
             .w(px(if play { 38. } else { 30. }))
             .when(on, |el| el.bg(self.theme.accent.opacity(0.14)))
-            .when(play, |el| el.bg(rgb(INK)))
+            .when(play, |el| {
+                el.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0xffffff), 0.),
+                    linear_color_stop(rgb(0xccccd1), 1.),
+                ))
+            })
             .child(icon(code, 13., color))
     }
 
@@ -164,6 +270,8 @@ impl Player {
     ) -> impl IntoElement + use<> {
         let full = window.is_fullscreen();
         let room = self.in_room;
+        let compact = layout.width < 720.;
+        let tiny = layout.width < 560.;
         let title = if self.title.is_empty() {
             "BlackPearl player"
         } else {
@@ -174,8 +282,8 @@ impl Player {
             .top_0()
             .left_0()
             .w_full()
-            .h(px(61.))
-            .pb(px(15.))
+            .h(px(if layout.height < 420. { 47. } else { 61. }))
+            .pb(px(if layout.height < 420. { 1. } else { 15. }))
             .pl(px(9.))
             .gap(px(6.))
             .bg(fade(180.))
@@ -226,13 +334,13 @@ impl Player {
                             }),
                     ),
             );
-        if layout.width >= if room { 990. } else { 590. } {
+        if layout.height >= 300. {
             let (color, text): (Hsla, &str) = if !room {
                 (rgb(0x6b6d7a).into(), "Local playback")
             } else if !self.state.ready {
-                (rgb(0xf4b964).into(), "Buffering…")
+                (rgb(0xe0a84a).into(), "Buffering…")
             } else {
-                (self.theme.success, "Connected")
+                (rgb(0x3fb97a).into(), "Connected")
             };
             bar = bar.child(
                 header_chip()
@@ -241,20 +349,28 @@ impl Player {
                     .text_size(px(11.5))
                     .text_color(rgb(0xd9dae2))
                     .child(div().size(px(7.)).rounded_full().bg(color))
-                    .child(text),
+                    .when(!compact, |d| d.child(text)),
             );
         }
-        if room && self.is_host && layout.width >= 860. {
+        if room && layout.height >= 300. {
             bar = bar.child(
                 header_chip().child(
                     self.button(Action::Share, cx)
                         .px(px(10.))
                         .gap(px(6.))
-                        .child(icon(0xe716, 11., self.theme.accent))
-                        .child(if self.shared_controls {
-                            "Everyone can control"
-                        } else {
-                            "Only you can control"
+                        .child(icon(
+                            if self.shared_controls { 0xe785 } else { 0xe72e },
+                            11.,
+                            self.theme.accent,
+                        ))
+                        .when(!compact, |d| {
+                            d.child(if self.shared_controls {
+                                "Everyone can control"
+                            } else if self.is_host {
+                                "Only you control"
+                            } else {
+                                "Streamer controls"
+                            })
                         }),
                 ),
             );
@@ -264,27 +380,63 @@ impl Player {
                 .flex_none()
                 .p(px(1.))
                 .when(room, |el| {
-                    el.when(self.voice, |el| {
+                    el.when(self.voice.joined, |el| {
                         el.child(
-                            self.segment(Action::Mic, 0xe720, cx)
-                                .when(self.mic_muted, |el| el.bg(self.theme.danger.opacity(0.33))),
+                            self.segment(
+                                Action::Mic,
+                                if self.voice.muted { 0xec54 } else { 0xe720 },
+                                cx,
+                            )
+                            .when(self.voice.muted, |el| {
+                                el.bg(self.theme.danger.opacity(0.33))
+                            }),
                         )
                     })
                     .child(
                         self.button(Action::Voice, cx)
                             .gap(px(6.))
                             .px(px(10.))
-                            .child(icon(0xe95b, 13., rgb(MUTED).into()))
-                            .child("Voice"),
+                            .child(icon(
+                                if self.voice.joined { 0xe778 } else { 0xe95b },
+                                13.,
+                                rgb(MUTED).into(),
+                            ))
+                            .when(layout.width >= 1000., |d| {
+                                d.child(if self.voice.joining {
+                                    "Joining…"
+                                } else if self.voice.joined {
+                                    "Leave voice"
+                                } else {
+                                    "Voice"
+                                })
+                            })
+                            .when(self.voice.others > 0, |d| {
+                                d.child(
+                                    center()
+                                        .h(px(16.))
+                                        .min_w(px(16.))
+                                        .px(px(5.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(0x3fb97a))
+                                        .text_color(rgb(0x0b0b0e))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(self.voice.others.to_string()),
+                                )
+                            }),
                     )
                     .child(self.segment(Action::Copy, 0xe71b, cx))
-                    .child(self.button(Action::Leave, cx).px(px(10.)).child("Leave"))
+                    .child(
+                        self.button(Action::Leave, cx)
+                            .px(px(10.))
+                            .child(if compact { "Leave" } else { "Leave room" }),
+                    )
                 })
                 .when(!room, |el| {
                     el.child(
                         self.button(Action::Close, cx)
                             .px(px(10.))
-                            .child("Close player"),
+                            .child(if compact { "Close" } else { "Close player" }),
                     )
                 }),
         );
@@ -302,9 +454,13 @@ impl Player {
                 ),
                 (Action::Exit, 0xe8bb),
             ] {
+                if tiny && action != Action::Exit {
+                    continue;
+                }
                 caption = caption.child(
                     self.button(action, cx)
-                        .size(px(46.))
+                        .h(px(46.))
+                        .w(px(if compact { 40. } else { 46. }))
                         .rounded_none()
                         .child(icon(code, 10., rgb(INK).into())),
                 );
@@ -318,51 +474,6 @@ impl Player {
         )
     }
 
-    fn pill(
-        &self,
-        action: Action,
-        code: u32,
-        text: &'static str,
-        detail: Option<String>,
-        layout: Layout,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let selected = matches!(action,Action::Menu(menu) if self.menu==Some(menu));
-        glass()
-            .flex_none()
-            .when(selected, |el| {
-                el.border_color(self.theme.accent.opacity(0.65))
-                    .bg(self.theme.accent.opacity(0.18))
-            })
-            .child(
-                self.button(action, cx)
-                    .h(px(26.))
-                    .px(px(if layout.labels { 11. } else { 8. }))
-                    .gap(px(7.))
-                    .child(icon(
-                        code,
-                        13.,
-                        if selected {
-                            self.theme.accent
-                        } else {
-                            rgb(MUTED).into()
-                        },
-                    ))
-                    .when(layout.labels && !text.is_empty(), |el| {
-                        el.child(text)
-                            .when_some(detail.filter(|_| layout.details), |el, s| {
-                                el.child(
-                                    div()
-                                        .max_w(px(64.))
-                                        .text_color(rgb(MUTED))
-                                        .truncate()
-                                        .child(s),
-                                )
-                            })
-                            .child(icon(0xe70e, 8., rgb(MUTED).into()))
-                    }),
-            )
-    }
     fn timeline(&self, layout: Layout, cx: &Context<Self>) -> impl IntoElement + use<> {
         let position = self.scrub.unwrap_or(self.position_ms());
         let fraction = (position as f64 / self.duration_ms().max(1) as f64).clamp(0., 1.) as f32;
@@ -379,10 +490,25 @@ impl Player {
             .w(px(layout.seek_width + 12.))
             .when(enabled, |el| {
                 el.cursor_pointer()
+                    .track_focus(&self.seek_focus)
+                    .focus_visible(|d| d.rounded(px(10.)).bg(self.theme.accent.opacity(0.25)))
+                    .on_key_down(
+                        cx.listener(|this, event, _, cx| this.slider_key(Drag::Time, event, cx)),
+                    )
+                    .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                        if matches!(
+                            event.keystroke.key.as_str(),
+                            "left" | "right" | "up" | "down" | "home" | "end"
+                        ) {
+                            this.commit_keyboard_seek(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.menu = None;
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            window.focus(&this.seek_focus, cx);
+                            this.close_menu();
                             this.drag = Some(Drag::Time);
                             this.scrub =
                                 Some(layout.position(event.position.x.into(), this.duration_ms()));
@@ -405,6 +531,18 @@ impl Player {
                     .h(px(3.))
                     .bg(rgba(0xffffff40)),
             )
+            .when_some(self.room.buffered, |d, end| {
+                let fraction = (end as f64 / self.duration_ms().max(1) as f64).clamp(0., 1.) as f32;
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .w(px(layout.seek_width * fraction))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgba(0xffffff88)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -441,19 +579,25 @@ impl Player {
             .child(slider)
             .when(layout.episode_end, |el| {
                 el.child(
-                    self.button(Action::PlayNow, cx)
-                        .w(px(119.))
-                        .bg(rgba(LINE))
-                        .child(if self.has_next {
-                            "Next episode →"
-                        } else {
-                            "Finish ✓"
-                        }),
+                    center()
+                        .flex_none()
+                        .w(px(layout.output_width.max(114.)))
+                        .child(
+                            self.button(Action::Finish, cx)
+                                .px(px(9.))
+                                .bg(rgba(LINE))
+                                .child(if self.has_next {
+                                    "Next episode →"
+                                } else {
+                                    "Finish ✓"
+                                }),
+                        ),
                 )
             })
     }
     fn dock(
         &self,
+        pills: Vec<pills::Pill>,
         layout: Layout,
         window: &Window,
         cx: &Context<Self>,
@@ -481,7 +625,7 @@ impl Player {
                 .when(width >= 540., |el| {
                     el.child(self.segment(Action::Stop, 0xee95, cx))
                 })
-                .when(width >= 610., |el| {
+                .when(layout.shuffle, |el| {
                     el.child(self.segment(Action::Shuffle, 0xe8b1, cx))
                 })
                 .when(width >= 580., |el| {
@@ -494,97 +638,49 @@ impl Player {
                     .px(px(10.))
                     .text_size(px(11.5))
                     .text_color(rgb(0xd9dae2))
-                    .child(format!(
-                        "{} / {}",
-                        time(self.scrub.unwrap_or(self.position_ms())),
-                        time(self.duration_ms())
-                    )),
+                    .child(self.dock_time()),
             );
         }
-        let selected =
-            |choices: &[native::Track]| choices.iter().find(|t| t.selected).map(languages::label);
-        let mut pills = center().flex_1().gap(px(6.));
-        if !layout.overflow {
-            pills = pills
-                .child(self.pill(
-                    Action::Menu(Menu::Audio),
-                    0xe7f6,
-                    "Audio",
-                    selected(&self.state.audio),
-                    layout,
-                    cx,
-                ))
-                .child(self.pill(
-                    Action::Menu(Menu::Subtitles),
-                    0xe7f0,
-                    "Subtitles",
-                    selected(&self.state.subtitles).or_else(|| Some("Off".into())),
-                    layout,
-                    cx,
-                ))
-                .child(self.pill(
-                    Action::Menu(Menu::Queue),
-                    0xe8fd,
-                    "Queue",
-                    (!self.queue_detail.is_empty()).then(|| self.queue_detail.clone()),
-                    layout,
-                    cx,
-                ))
-                .when(self.in_room, |el| {
-                    el.child(self.pill(
-                        Action::Menu(Menu::Participants),
-                        0xe716,
-                        "Participants",
-                        None,
-                        layout,
-                        cx,
-                    ))
-                })
-                .when(self.in_room && !self.room.choices.is_empty(), |el| {
-                    el.child(self.pill(
-                        Action::Menu(Menu::Quality),
-                        0xe7f4,
-                        "Quality",
-                        Some(self.room.quality.clone()),
-                        layout,
-                        cx,
-                    ))
-                });
-        } else {
-            pills = pills.child(self.pill(Action::Menu(Menu::More), 0xe712, "", None, layout, cx));
-        }
+        let pills = center()
+            .flex_1()
+            .gap(px(6.))
+            .children(pills.into_iter().map(|p| self.pill(p, layout, cx)));
         let volume_icon = if self.phone_sound.is_some() {
             0xe8ea
-        } else if self.muted || self.volume == 0 {
+        } else if self.muted {
             0xe74f
         } else {
-            0xe992 + u32::from((self.volume - 1) / 25)
+            match self.volume {
+                0 => 0xe992,
+                1..=33 => 0xe993,
+                34..=66 => 0xe994,
+                _ => 0xe995,
+            }
         };
-        let volume =
-            row()
-                .id("volume-group")
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.volume_hover(*hovered, cx);
-                }))
-                .child(self.segment(Action::Sound, volume_icon, cx).when_some(
-                    self.phone_sound.clone(),
-                    |el, phone| {
-                        el.tooltip(move |_, cx| cx.new(|_| PhoneHint(phone.clone())).into())
-                    },
-                ))
-                .when(width >= 500., |el| {
-                    el.child(
-                        div()
-                            .w(px(34.))
-                            .text_size(px(10.5))
-                            .text_color(rgb(MUTED))
-                            .child(if self.phone_sound.is_some() {
-                                "Phone".to_owned()
-                            } else {
-                                format!("{}%", if self.muted { 0 } else { self.volume })
-                            }),
-                    )
-                });
+        let volume = row()
+            .id("volume-group")
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.volume_hover(*hovered, cx);
+            }))
+            .child(
+                self.segment(Action::Sound, volume_icon, cx)
+                    .track_focus(&self.mute_focus),
+            )
+            .when(width >= 500., |el| {
+                el.child(
+                    div()
+                        .w(px(34.))
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child(if self.phone_sound.is_some() {
+                            "Phone".to_owned()
+                        } else if self.muted {
+                            "Muted".to_owned()
+                        } else {
+                            format!("{}%", self.volume)
+                        }),
+                )
+            });
         let output = glass()
             .flex_none()
             .p(px(1.))
@@ -606,8 +702,8 @@ impl Player {
             .absolute()
             .bottom_0()
             .w_full()
-            .pt(px(40.))
-            .pb(px(DOCK_BOTTOM))
+            .pt(px(if layout.height < 420. { 12. } else { 40. }))
+            .pb(px(layout.dock_bottom()))
             .bg(fade(0.))
             .child(
                 column()
@@ -656,8 +752,11 @@ impl Player {
         };
         center()
             .id("volume-slider")
+            .track_focus(&self.volume_focus)
+            .focus_visible(|d| d.border_color(self.theme.accent))
+            .on_key_down(cx.listener(|this, event, _, cx| this.slider_key(Drag::Volume, event, cx)))
             .absolute()
-            .bottom(px(VOLUME_BOTTOM))
+            .bottom(px(VOLUME_BOTTOM + layout.dock_bottom() - DOCK_BOTTOM))
             .left(px(layout.volume_left()))
             .w(px(40.))
             .h(px(VOLUME_HEIGHT))
@@ -674,7 +773,8 @@ impl Player {
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.volume_hover(*hovered, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.volume_focus, cx);
                     this.drag = Some(Drag::Volume);
                     this.set_volume(layout.volume(event.position.y.into()), cx);
                     cx.stop_propagation();
@@ -718,33 +818,49 @@ impl Player {
             )
             .child(div().flex_1().min_w_0().truncate().child(text))
     }
-    fn popup(&self, menu: Menu, layout: Layout, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let width = (if menu == Menu::Queue { 360. } else { 300. } as f32).min(layout.width - 24.);
-        let origin = match menu {
-            Menu::Audio => 0.45,
-            Menu::Subtitles => 0.58,
-            Menu::Queue => 0.69,
-            Menu::Participants => 0.74,
-            Menu::Quality => 0.8,
-            Menu::More => 0.57,
-        };
-        let left = (layout.dock_left + layout.dock_width * origin - width / 2.)
-            .clamp(10., (layout.width - width - 10.).max(10.));
+    fn track_row(
+        &self,
+        action: Action,
+        track: &native::Track,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (name, detail) = languages::parts(track);
+        self.menu_row(action, name, None, track.selected, cx)
+            .when(!detail.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(146.))
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(detail),
+                )
+            })
+    }
+    fn popup(
+        &self,
+        menu: Menu,
+        layout: Layout,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let width = match menu {
+            Menu::Queue => 380f32,
+            Menu::Participants => 360.,
+            _ => 300.,
+        }
+        .min(layout.width - 24.);
         let mut list = column()
             .id("player-choices")
-            .max_h(px((layout.height - 230.).clamp(72., 320.)))
+            .track_scroll(&self.menu_scroll)
+            .max_h(px((layout.height
+                - if menu == Menu::Subtitles { 230. } else { 146. })
+            .clamp(64., 320.)))
             .overflow_y_scroll();
         let mut tail = column().w_full().flex_none();
         let title = match menu {
             Menu::Audio => {
                 for track in &self.state.audio {
-                    list = list.child(self.menu_row(
-                        Action::Audio(track.id),
-                        languages::label(track),
-                        None,
-                        track.selected,
-                        cx,
-                    ));
+                    list = list.child(self.track_row(Action::Audio(track.id), track, cx));
                 }
                 if self.state.audio.is_empty() {
                     list = list.child(quiet("No audio tracks."));
@@ -772,13 +888,7 @@ impl Player {
                     if self.in_room && track.external.is_some() {
                         continue;
                     }
-                    list = list.child(self.menu_row(
-                        Action::Subtitle(track.id),
-                        languages::label(track),
-                        None,
-                        track.selected,
-                        cx,
-                    ));
+                    list = list.child(self.track_row(Action::Subtitle(track.id), track, cx));
                 }
                 if self.in_room {
                     for (i, (id, name, _)) in self.room.assets.iter().enumerate() {
@@ -816,34 +926,81 @@ impl Player {
                 "Subtitles"
             }
             Menu::Queue => {
-                if self.queue_rows.is_empty() {
-                    list = list.child(quiet("Queue is empty."));
-                }
-                for (index, (name, _)) in self.queue_rows.iter().enumerate() {
-                    list = list.child(self.menu_row(
-                        Action::PlayIndex(index),
-                        name.clone(),
-                        None,
-                        self.queue_current == Some(index),
-                        cx,
-                    ));
-                }
-                tail = tail.child(self.menu_row(
-                    Action::Queue,
-                    "Manage queues".into(),
-                    Some(0xe8fd),
-                    false,
-                    cx,
-                ));
-                if self.queue_mode {
-                    "Queue"
-                } else if self.queue_rows.is_empty() {
-                    "Off"
-                } else {
-                    "Episodes"
-                }
+                list = column()
+                    .id("player-choices")
+                    .flex_none()
+                    .child(self.queue_popup(layout, cx));
+                ""
             }
             Menu::Participants => {
+                let status = if self.voice.joining {
+                    "Joining…".into()
+                } else if self.voice.others > 0 {
+                    format!(
+                        "{} in voice",
+                        self.voice.others + usize::from(self.voice.joined)
+                    )
+                } else if self.voice.joined {
+                    "You’re in voice".into()
+                } else {
+                    "No one in voice".into()
+                };
+                list = list.child(
+                    row()
+                        .p(px(10.))
+                        .mb(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(14.))
+                        .bg(rgb(0x23242e))
+                        .child(
+                            center()
+                                .size(px(32.))
+                                .rounded(px(11.))
+                                .bg(self.theme.accent.opacity(0.14))
+                                .child(icon(0xe95b, 15., self.theme.accent)),
+                        )
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Voice chat"))
+                                .child(
+                                    div()
+                                        .text_color(rgb(MUTED))
+                                        .text_size(px(11.5))
+                                        .truncate()
+                                        .child(status),
+                                ),
+                        )
+                        .when(self.voice.joined, |d| {
+                            d.child(self.button(Action::Mic, cx).size(px(32.)).child(icon(
+                                if self.voice.muted { 0xec54 } else { 0xe720 },
+                                14.,
+                                if self.voice.muted {
+                                    self.theme.danger
+                                } else {
+                                    rgb(INK).into()
+                                },
+                            )))
+                        })
+                        .child(
+                            self.button(Action::Voice, cx)
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(8.))
+                                .bg(rgba(LINE))
+                                .when(!self.voice.joined && !self.voice.joining, |d| {
+                                    d.bg(self.theme.accent).text_color(self.theme.accent_ink)
+                                })
+                                .child(if self.voice.joining {
+                                    "Cancel"
+                                } else if self.voice.joined {
+                                    "Leave"
+                                } else {
+                                    "Join"
+                                }),
+                        ),
+                );
                 for name in &self.members {
                     list = list.child(
                         row()
@@ -856,39 +1013,18 @@ impl Player {
                     );
                 }
                 tail = tail
-                    .child(
-                        self.menu_row(
-                            Action::Voice,
-                            if self.voice {
-                                "Leave voice"
-                            } else {
-                                "Join voice"
-                            }
-                            .into(),
-                            Some(0xe95b),
+                    .when(!self.is_host, |d| {
+                        d.child(self.menu_row(
+                            Action::RoomLibrary,
+                            "Room library".into(),
+                            Some(0xe8f1),
                             false,
                             cx,
-                        ),
-                    )
-                    .when(self.voice, |el| {
-                        el.child(
-                            self.menu_row(
-                                Action::Mic,
-                                if self.mic_muted {
-                                    "Unmute microphone"
-                                } else {
-                                    "Mute microphone"
-                                }
-                                .into(),
-                                Some(0xe720),
-                                false,
-                                cx,
-                            ),
-                        )
+                        ))
                     })
                     .child(self.menu_row(
                         Action::Participants,
-                        "Room & chat".into(),
+                        "Room settings".into(),
                         Some(0xe716),
                         false,
                         cx,
@@ -910,15 +1046,21 @@ impl Player {
                         cx,
                     ));
                 }
+                if !self.is_host {
+                    tail = tail.child(quiet("Whoever is streaming chooses the quality."));
+                } else if let Some((_, text)) = &self.room.offer {
+                    tail = tail.child(quiet(text));
+                }
                 "Stream quality"
             }
             Menu::More => {
+                let rows = self.folded_rows(cx);
+                if !rows.is_empty() {
+                    list = list
+                        .children(rows)
+                        .child(div().h(px(1.)).my(px(4.)).mx(px(6.)).bg(rgba(LINE)));
+                }
                 for (action, name, code) in [
-                    (Action::Menu(Menu::Audio), "Audio", 0xe7f6),
-                    (Action::Menu(Menu::Subtitles), "Subtitles", 0xe7f0),
-                    (Action::Menu(Menu::Queue), "Queue", 0xe8fd),
-                    (Action::Menu(Menu::Participants), "Participants", 0xe716),
-                    (Action::Menu(Menu::Quality), "Stream quality", 0xe7f4),
                     (Action::Stop, "Stop", 0xee95),
                     (Action::Shuffle, "Shuffle", 0xe8b1),
                     (
@@ -932,11 +1074,8 @@ impl Player {
                     ),
                     (Action::Pip, "Picture in picture", 0xe8a7),
                 ] {
-                    if (action == Action::Menu(Menu::Participants) && !self.in_room)
-                        || (action == Action::Menu(Menu::Quality)
-                            && (!self.in_room || self.room.choices.is_empty()))
-                        || (action == Action::Stop && layout.dock_width >= 540.)
-                        || (action == Action::Shuffle && layout.dock_width >= 610.)
+                    if (action == Action::Stop && layout.dock_width >= 540.)
+                        || (action == Action::Shuffle && layout.shuffle)
                         || (action == Action::Repeat && layout.dock_width >= 580.)
                         || (action == Action::Pip && layout.dock_width >= 520.)
                     {
@@ -953,42 +1092,85 @@ impl Player {
                 "More"
             }
         };
-        column()
-            .absolute()
-            .bottom(px(FLYOUT_BOTTOM))
-            .left(px(left))
-            .w(px(width))
+        let content = column()
+            .id("player-menu")
+            .max_h(px((layout.height - layout.menu_bottom() - 10.).max(48.)))
+            .overflow_y_scroll()
             .rounded(px(14.))
-            .shadow_lg()
+            .px(px(4.))
+            .py(px(6.))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .when(!title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+            })
+            .child(div().relative().child(list).when(menu != Menu::Queue, |d| {
+                d.child(crate::scrollbar::slim(
+                    "player-choices-scroll",
+                    &self.menu_scroll,
+                    self.theme,
+                ))
+            }))
+            .child(tail);
+        self.menu_motion.wrap(content, menu, layout, width, window)
+    }
+    fn quality_card(&self, target: &str, explanation: &str, cx: &Context<Self>) -> Div {
+        column()
+            .w_full()
+            .px(px(14.))
+            .py(px(12.))
+            .bg(rgba(PANEL))
             .border_1()
             .border_color(rgba(LINE))
-            .p(px(8.))
-            .bg(rgba(0x17181ff7))
+            .rounded(px(16.))
             .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_color(rgb(MUTED))
+                    .text_size(px(10.))
+                    .text_color(self.theme.accent)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .mb(px(3.))
+                    .child("Stream quality"),
             )
-            .child(list)
-            .child(tail)
+            .child(div().text_size(px(12.5)).child(explanation.to_owned()))
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(4.))
+                    .mt(px(10.))
+                    .child(
+                        self.button(Action::AnswerQuality(false), cx)
+                            .h(px(26.))
+                            .px(px(12.))
+                            .child("Not now"),
+                    )
+                    .child(
+                        self.button(Action::AnswerQuality(true), cx)
+                            .h(px(26.))
+                            .px(px(12.))
+                            .bg(rgb(INK))
+                            .text_color(rgb(0x111216))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Switch to {target}")),
+                    ),
+            )
     }
+
     fn up_next(&self, layout: Layout, pip: bool, cx: &Context<Self>) -> Div {
         let (Some(start), Some((title, episode, art))) = (self.countdown, self.next.as_ref())
         else {
             return div();
         };
-        let elapsed = self
-            .countdown_paused
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(start);
-        let remaining = COUNTDOWN.saturating_sub(elapsed).as_secs_f32();
-        let width = if pip { layout.width } else { 340. };
-        let bottom = if pip { 0. } else { FLYOUT_BOTTOM };
+        let remaining = COUNTDOWN.saturating_sub(start.elapsed()).as_secs_f32();
         let meter = div()
             .h(px(3.))
             .rounded_full()
@@ -1001,6 +1183,54 @@ impl Player {
                     .bg(self.theme.accent)
                     .w(relative(remaining / COUNTDOWN.as_secs_f32())),
             );
+        if pip {
+            return column()
+                .absolute()
+                .bottom_0()
+                .w_full()
+                .bg(rgba(0x17181ff2))
+                .occlude()
+                .child(
+                    row()
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .py(px(6.))
+                        .gap(px(4.))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(self.theme.accent)
+                                        .truncate()
+                                        .child("Up next"),
+                                )
+                                .child(div().truncate().child(episode.clone())),
+                        )
+                        .child(
+                            self.button(Action::CancelNext, cx)
+                                .size(px(30.))
+                                .child(icon(0xe711, 11., rgb(INK).into())),
+                        )
+                        .child(
+                            self.button(Action::PlayNow, cx)
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .bg(self.theme.accent)
+                                .text_color(self.theme.accent_ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(layout.width >= 210., |d| d.child("Play now"))
+                                .when(layout.width < 210., |d| {
+                                    d.child(icon(0xf5b0, 11., self.theme.accent_ink))
+                                }),
+                        ),
+                )
+                .when(!self.countdown_paused, |d| d.child(meter));
+        }
         let choices = row()
             .gap(px(6.))
             .child(
@@ -1015,31 +1245,11 @@ impl Player {
                     .gap(px(7.))
                     .text_color(rgb(0x111216))
                     .child(icon(0xf5b0, 10., rgb(0x111216).into()))
-                    .child(if pip { "Play" } else { "Play now" }),
+                    .child("Play now"),
             );
-        let count = format!("{} s", remaining.ceil() as u32);
-        if pip {
-            return column()
-                .absolute()
-                .bottom_0()
-                .w_full()
-                .bg(rgba(0x17181ff2))
-                .occlude()
-                .child(
-                    row()
-                        .p(px(6.))
-                        .gap(px(6.))
-                        .child(div().flex_1().truncate().child(episode.clone()))
-                        .child(count)
-                        .child(choices),
-                )
-                .child(meter);
-        }
+        let count = format!("{}s", remaining.ceil() as u32);
         column()
-            .absolute()
-            .bottom(px(bottom))
-            .left(px((layout.width - width) / 2.))
-            .w(px(width))
+            .w_full()
             .p(px(11.))
             .bg(rgba(PANEL))
             .border_1()
@@ -1087,13 +1297,13 @@ impl Player {
                             ),
                     ),
             )
-            .child(meter)
+            .when(!self.countdown_paused, |d| d.child(meter))
             .child(
                 row()
                     .justify_between()
                     .child(div().text_color(rgb(0xa9abb8)).text_size(px(11.5)).child(
-                        if self.countdown_paused.is_some() {
-                            "Paused".into()
+                        if self.countdown_paused {
+                            "Autoplay paused".into()
                         } else {
                             format!("Playing in {count}")
                         },
@@ -1185,7 +1395,7 @@ impl Player {
         let y: f32 = event.position.y.into();
         self.over_controls = self.pip.is_none()
             && (y < 61.
-                || (y >= layout.height - DOCK_HEIGHT - DOCK_BOTTOM
+                || (y >= layout.height - DOCK_HEIGHT - layout.dock_bottom()
                     && x >= layout.dock_left
                     && x <= layout.dock_left + layout.dock_width));
         self.show_controls(cx);
@@ -1230,7 +1440,8 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        if self.menu.take().is_some() {
+        if self.menu.is_some() {
+            self.close_menu();
             cx.notify();
             return;
         }
@@ -1312,22 +1523,24 @@ impl Player {
             .left_0()
             .size_full()
             .bg(rgba(0x00000066))
-            .child(
-                self.button(Action::Play, cx)
-                    .occlude()
-                    .size(px(52.))
-                    .rounded_full()
-                    .bg(rgb(INK))
-                    .child(icon(
-                        if self.intends_playback() {
-                            0xf8ae
-                        } else {
-                            0xf5b0
-                        },
-                        21.,
-                        rgb(0x111216).into(),
-                    )),
-            )
+            .when(self.countdown.is_none(), |d| {
+                d.child(
+                    self.button(Action::Play, cx)
+                        .occlude()
+                        .size(px(52.))
+                        .rounded_full()
+                        .bg(rgb(INK))
+                        .child(icon(
+                            if self.intends_playback() {
+                                0xf8ae
+                            } else {
+                                0xf5b0
+                            },
+                            21.,
+                            rgb(0x111216).into(),
+                        )),
+                )
+            })
             .child(
                 self.button(Action::Pip, cx)
                     .occlude()
@@ -1358,22 +1571,38 @@ impl Render for Player {
             self.viewport_height = viewport.height.into();
             self.sync_subtitle_margin();
         }
-        let near_end = self.episode_action
-            && self.music.is_none()
-            && !self.state.audio_only
-            && self.countdown.is_none();
-        let mut layout = Layout::new(
-            viewport.width.into(),
-            viewport.height.into(),
-            self.in_room,
-            near_end,
-        );
-        if self.in_room && !self.room.choices.is_empty() && layout.dock_width < 1000. {
-            layout.labels = false;
-        }
+        let near_end = self.episode_action && self.music.is_none() && !self.state.audio_only;
+        let mut layout = Layout::new(viewport.width.into(), viewport.height.into(), near_end);
+        let pills = if self.controls_visible && !pip {
+            self.fit_pills(&mut layout, window)
+        } else {
+            Vec::new()
+        };
+        let edge = pip
+            .then(|| resize_edge(window.mouse_position(), viewport))
+            .flatten();
         let mut root = div()
+            .when_some(edge, |d, edge| {
+                use gpui::{CursorStyle::*, ResizeEdge::*};
+                d.cursor(match edge {
+                    TopLeft | BottomRight => ResizeUpLeftDownRight,
+                    TopRight | BottomLeft => ResizeUpRightDownLeft,
+                    Left | Right => ResizeLeftRight,
+                    Top | Bottom => ResizeUpDown,
+                })
+            })
             .id("player")
             .track_focus(&self.focus)
+            .tab_group()
+            .tab_stop(false)
+            .on_mouse_exit(cx.listener(|this, _, window, cx| {
+                this.over_controls = false;
+                this.volume_hovered = false;
+                if this.pip == Some(window.window_handle()) {
+                    this.controls_visible = false;
+                    cx.notify();
+                }
+            }))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1388,9 +1617,12 @@ impl Render for Player {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(
-                cx.listener(move |this, event, _, cx| this.move_pointer(layout, event, cx)),
-            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if pip && edge != resize_edge(event.position, viewport) {
+                    cx.notify();
+                }
+                this.move_pointer(layout, event, cx)
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event, _, cx| this.finish_drag(layout, event, cx)),
@@ -1422,13 +1654,13 @@ impl Render for Player {
             }
             root = root.child(surface);
         }
-        if self.controls_visible {
+        if self.controls_visible && (!pip || window.is_window_hovered()) {
             if pip {
                 root = root.child(self.pip_controls(cx));
             } else {
                 root = root
                     .child(self.header(layout, window, cx))
-                    .child(self.dock(layout, window, cx));
+                    .child(self.dock(pills, layout, window, cx));
                 if window.is_fullscreen() {
                     root = root.child(
                         center().absolute().top(px(75.)).w_full().child(
@@ -1447,11 +1679,71 @@ impl Render for Player {
                 }
             }
         }
-        if self.countdown.is_some() {
-            root = root.child(self.up_next(layout, pip, cx));
+        if self.in_room && !self.room.notices.is_empty() {
+            root = root.child(
+                column()
+                    .absolute()
+                    .items_start()
+                    .gap(px(5.))
+                    .left(px(9.))
+                    .max_w(px((layout.width - 18.).max(1.)))
+                    .top(px(if self.controls_visible && !pip {
+                        54.
+                    } else {
+                        9.
+                    }))
+                    .children(
+                        self.room
+                            .notices
+                            .iter()
+                            .rev()
+                            .take(if pip { 1 } else { 3 })
+                            .rev()
+                            .map(|notice| {
+                                header_chip()
+                                    .px(px(10.))
+                                    .max_w_full()
+                                    .child(div().min_w_0().truncate().child(notice.clone()))
+                            }),
+                    ),
+            );
         }
-        if !pip && let Some(menu) = self.menu {
-            root = root.child(self.popup(menu, layout, cx));
+        if pip && self.countdown.is_some() {
+            root = root.child(self.up_next(layout, true, cx));
+        }
+        if !pip {
+            let offer = self
+                .room
+                .offer
+                .as_ref()
+                .filter(|_| self.in_room && self.is_host);
+            if offer.is_some() || self.countdown.is_some() {
+                let width = (layout.width - 16.).clamp(240., 340.);
+                let bottom = if self.controls_visible {
+                    layout.flyout_bottom()
+                } else {
+                    layout.dock_bottom()
+                };
+                root = root.child(
+                    column()
+                        .absolute()
+                        .bottom(px(bottom))
+                        .left(px((layout.width - width) / 2.))
+                        .w(px(width))
+                        .gap(px(8.))
+                        .when_some(offer, |d, (target, text)| {
+                            d.child(self.quality_card(target, text, cx))
+                        })
+                        .when(self.countdown.is_some(), |d| {
+                            d.child(self.up_next(layout, false, cx))
+                        }),
+                );
+            }
+            if let Some(menu) = self.menu {
+                root = root.child(self.popup(menu, layout, window, cx));
+            } else if let Some(folding) = self.menu_motion.folding(window) {
+                root = root.child(folding);
+            }
         }
         root
     }
@@ -1463,10 +1755,10 @@ fn resize_edge(
 ) -> Option<gpui::ResizeEdge> {
     use gpui::ResizeEdge::*;
     match (
-        p.x < px(6.),
-        p.y < px(6.),
-        p.x > view.width - px(6.),
-        p.y > view.height - px(6.),
+        p.x < px(8.),
+        p.y < px(8.),
+        p.x > view.width - px(8.),
+        p.y > view.height - px(8.),
     ) {
         (true, true, _, _) => Some(TopLeft),
         (_, true, true, _) => Some(TopRight),
@@ -1480,9 +1772,17 @@ fn resize_edge(
     }
 }
 
-struct PhoneHint(String);
-impl Render for PhoneHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+struct ControlHint(gpui::Entity<Player>, Action);
+impl Render for ControlHint {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let player = self.0.read(cx);
+        let text = if self.1 == Action::Sound
+            && let Some(phone) = &player.phone_sound
+        {
+            format!("The sound is playing on {phone}. Press to hear it here (M)")
+        } else {
+            player.hint(self.1).unwrap_or_default().to_owned()
+        };
         div()
             .rounded(px(7.))
             .bg(rgb(0x17181f))
@@ -1491,10 +1791,7 @@ impl Render for PhoneHint {
             .px(px(10.))
             .py(px(6.))
             .max_w(px(280.))
-            .child(format!(
-                "The sound is playing on {}. Press to hear it here (M)",
-                self.0
-            ))
+            .child(text)
     }
 }
 
@@ -1506,7 +1803,7 @@ mod tests {
         for scale in [1., 1.25, 1.5, 1.75] {
             let w = 1920. / scale;
             let h = 1080. / scale;
-            let layout = Layout::new(w, h, false, false);
+            let layout = Layout::new(w, h, false);
             assert_eq!(layout.position(0., 2000), 0);
             assert_eq!(layout.position(w * 0.5, 2000), 1000);
             assert_eq!(layout.position(w, 2000), 2000);

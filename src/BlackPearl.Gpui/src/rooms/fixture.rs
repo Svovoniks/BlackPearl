@@ -122,6 +122,7 @@ impl Client {
         let (tx, updates) = async_channel::bounded(128);
         let request = start(
             Entry {
+                cache_dir: std::env::temp_dir(),
                 address: address.into(),
                 room: (!host).then(|| CODE.to_owned()),
                 key: None,
@@ -335,6 +336,36 @@ async fn two_clients_stream_seek_and_change_roles() {
             })),
         ))
         .await;
+        loop {
+            if let Update::Browser(Some(visitor)) = alice.next().await
+                && let Some(view) = &visitor.view
+            {
+                assert_eq!(visitor.name, "Bob");
+                assert_eq!(view.selected_id.as_deref(), Some("video-id"));
+                assert_eq!(view.scroll_fraction, 0.5);
+                assert_eq!(
+                    visitor.offers.mirror(view).unwrap().entries[0].id,
+                    "video-id"
+                );
+                break;
+            }
+        }
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-pointer").with(&json!({
+                "x":0.27,"y":0.5,"cardId":"video-id","cardX":0.75,"cardY":0.33
+            })),
+        ))
+        .await;
+        loop {
+            if let Update::Pointer(peer, Some(pointer)) = alice.next().await {
+                assert_eq!(peer, BOB);
+                assert_eq!(pointer.card_id.as_deref(), Some("video-id"));
+                assert_eq!(pointer.card_x, 0.75);
+                break;
+            }
+        }
+
         bob.send(Command::Catalog(
             ALICE.into(),
             Wire::new("catalog-draw")
@@ -422,6 +453,11 @@ async fn two_clients_stream_seek_and_change_roles() {
         ))
         .await;
         assert_eq!(alice.opened().await, path);
+        let progress = loop {
+            if let Update::Buffer(progress) = bob.next().await {
+                break progress;
+            }
+        };
         let source = bob.opened().await;
         alice.send(Command::Share(None)).await;
         loop {
@@ -440,6 +476,27 @@ async fn two_clients_stream_seek_and_change_roles() {
             .unwrap();
         assert_eq!(resp.status(), 206);
         assert_eq!(&resp.bytes().await.unwrap()[..], &bytes[333..=215555]);
+        // The first HTTP range ends before the final block. Only a ready
+        // player triggers read-ahead, even if it is paused. Replace the
+        // host's bytes to prove a later seek comes from the guest buffer.
+        progress.set_player(true, 10_000);
+        timeout(Duration::from_secs(5), async {
+            while progress.until_ms(0, 10_000) != Some(10_000) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("file was not buffered to its end");
+        std::fs::write(file.path(), vec![0; bytes.len()]).unwrap();
+        let replay = client
+            .get(&source)
+            .header("Range", "bytes=32767-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 206);
+        assert_eq!(&replay.bytes().await.unwrap()[..], &bytes[32767..]);
+        std::fs::write(file.path(), &bytes).unwrap();
         let snapshot = bob.until(|s| s.media.is_some()).await;
         let playback = snapshot.playback.unwrap();
         assert!(!playback.playing && playback.wants_playback());
@@ -693,6 +750,11 @@ async fn converted_video_and_sidecar_over_loopback() {
             Some(assets[0].0.as_str())
         );
         alice.send(Command::Quality("480p")).await;
+        let progress = loop {
+            if let Update::Buffer(progress) = bob.next().await {
+                break progress;
+            }
+        };
         let playlist = bob.opened().await;
         assert!(
             playlist.ends_with("video.m3u8"),
@@ -721,6 +783,21 @@ async fn converted_video_and_sidecar_over_loopback() {
                 .status(),
             404
         );
+        let first = client
+            .get(format!("{base}0.ts"))
+            .header("Range", "bytes=0-187")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.bytes().await.unwrap().len(), 188);
+        progress.set_player(true, 5250);
+        timeout(Duration::from_secs(8), async {
+            while progress.until_ms(0, 5250) != Some(5250) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("converted video was not buffered to its end");
         for n in [1, 0] {
             let url = format!("{base}{n}.ts");
             let bytes = client

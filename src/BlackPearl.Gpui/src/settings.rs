@@ -38,6 +38,8 @@ pub fn track_languages() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 pub enum SettingsEvent {
+    UpdateChanged,
+    CloseForUpdate,
     PairPhone,
     CancelPairing,
     ThemeChanged,
@@ -296,6 +298,14 @@ impl Settings {
         .detach();
         self.acquisition = Some(acquisition);
         self.refresh_downloads(cx);
+    }
+    // The room volume slider has already saved this change. Mirror the
+    // value without issuing a second SettingsEvent back to the room.
+    pub(crate) fn sync_voice_volume(&mut self, value: u16, cx: &mut Context<Self>) {
+        self.values.insert("voiceVolume", value.to_string());
+        if self.section == Section::Voice {
+            cx.notify();
+        }
     }
     pub fn refresh_downloads(&mut self, cx: &mut Context<Self>) {
         for key in ["follow-settings", "follow-checked"] {

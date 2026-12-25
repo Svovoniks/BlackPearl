@@ -78,6 +78,7 @@ impl Snapshot {
         only: Option<&MediaItem>,
     ) -> Result<Vec<Self>> {
         let mut db = library.connect()?;
+        library.expire_metadata(&mut db)?;
         let tx = db.transaction()?;
         ensure!(
             Options::read(&tx)? == *options,

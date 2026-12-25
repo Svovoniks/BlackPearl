@@ -418,7 +418,7 @@ fn account_host(host: &str) -> bool {
 impl Service {
     fn new(mut account: SubtitleAccount, stop: Stop) -> Result<Self> {
         let personal = std::mem::take(&mut account.key);
-        account.key=[personal.as_str(),option_env!("BLACKPEARL_OPENSUBTITLES_API_KEY").unwrap_or("")].into_iter().map(|s|s.trim().trim_matches('\u{feff}').trim()).find(|s|!s.is_empty() && s.len()<=128 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-".contains(&b))).ok_or_else(||anyhow::anyhow!("This build has no OpenSubtitles key. Add your own in Settings › Playback › Online subtitles."))?.into();
+        account.key=[personal.as_str(),crate::bundled_subtitles().unwrap_or("")].into_iter().map(|s|s.trim().trim_matches('\u{feff}').trim()).find(|s|!s.is_empty() && s.len()<=128 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-".contains(&b))).ok_or_else(||anyhow::anyhow!("This build has no OpenSubtitles key. Add your own in Settings › Playback › Online subtitles."))?.into();
         Ok(Self {
             http: client(true)?,
             account,

@@ -23,6 +23,8 @@ pub(crate) struct Options {
     pub refresh_days: i32,
     pub import_missing: bool,
     pub import_upcoming: bool,
+    pub save_nfo: bool,
+    pub combine_show_folders: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -33,6 +35,8 @@ impl Default for Options {
             refresh_days: 7,
             import_missing: false,
             import_upcoming: false,
+            save_nfo: false,
+            combine_show_folders: true,
         }
     }
 }
@@ -83,6 +87,7 @@ pub(crate) struct Title {
     pub runtime: Option<i32>,
     pub ids: HashMap<String, String>,
     pub seasons: BTreeMap<i32, Season>,
+    pub season_count: Option<i32>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -339,6 +344,7 @@ fn tmdb(v: &Value, tv: bool) -> Option<Title> {
             animated,
             ids,
             seasons,
+            season_count: int(&v["number_of_seasons"]),
             name: text(&v[if tv { "name" } else { "title" }])?,
             original: text(
                 &v[if tv {
@@ -400,12 +406,6 @@ fn wiki_pages(value: &Value, ru: bool) -> Vec<Title> {
     });
     static SUFFIX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\s*\([^)]*(?:film|фильм)[^)]*\)\s*$").unwrap());
-    static DATE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)\b(?:is|was)\s+(?:an?\s+)?((?:19|20)\d{2})\b|\b((?:19|20)\d{2})\s*(?:года|г\.)",
-        )
-        .unwrap()
-    });
     static YEAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:category:|категория:фильмы )((?:19|20)\d{2})(?: films| года)$")
             .unwrap()
@@ -429,20 +429,17 @@ fn wiki_pages(value: &Value, ru: bool) -> Vec<Title> {
             let source_title = text(&p["title"])?;
             let id = int(&p["pageid"]).filter(|n| *n > 0)?;
             let overview = text(&p["extract"]);
-            let year = DATE
-                .captures(overview.as_deref().unwrap_or(""))
-                .and_then(|c| c.get(1).or_else(|| c.get(2))?.as_str().parse().ok())
-                .or_else(|| {
-                    let years = categories
-                        .iter()
-                        .filter_map(|s| YEAR.captures(s)?[1].parse::<i32>().ok())
-                        .collect::<std::collections::HashSet<_>>();
-                    if years.len() == 1 {
-                        years.into_iter().next()
-                    } else {
-                        None
-                    }
-                });
+            let year = crate::library::wikipedia_lead_year(overview.as_deref()).or_else(|| {
+                let years = categories
+                    .iter()
+                    .filter_map(|s| YEAR.captures(s)?[1].parse::<i32>().ok())
+                    .collect::<std::collections::HashSet<_>>();
+                if years.len() == 1 {
+                    years.into_iter().next()
+                } else {
+                    None
+                }
+            });
             let cats = categories.join(",").to_lowercase();
             let anime = ["anime films", "japanese animated", "аниме-фильмы"]
                 .iter()
@@ -725,6 +722,36 @@ impl Providers {
         full.date = full.date.or_else(|| candidate.date.clone());
         full.year = full.year.or(candidate.year);
         Ok(full)
+    }
+    pub fn netflix(&self, id: i32) -> Result<bool> {
+        let json = self.tmdb(&format!("movie/{id}/watch/providers"), &[])?;
+        let Some(countries) = json["results"].as_object() else {
+            bail!("Missing streaming providers.");
+        };
+        let mut found = false;
+        for country in countries.values() {
+            ensure!(country.is_object(), "Invalid streaming provider region.");
+            for key in ["flatrate", "ads", "free"] {
+                if let Some(entries) = country.get(key) {
+                    ensure!(entries.is_array(), "Invalid streaming provider list.");
+                    for row in rows(entries) {
+                        let Some(name) = text(&row["provider_name"]) else {
+                            bail!("Missing streaming provider name.");
+                        };
+                        found |= name.to_lowercase().starts_with("netflix");
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+    pub fn episode_groups(&self, id: i32) -> Result<Vec<String>> {
+        let choices = self.tmdb(&format!("tv/{id}/episode_groups"), &[])?;
+        ensure!(choices["results"].is_array(), "Missing episode groups.");
+        Ok(rows(&choices["results"])
+            .filter_map(|g| text(&g["id"]))
+            .map(|id| format!("group:{id}"))
+            .collect())
     }
     pub fn ordered_episodes(&self, details: &mut Title, order: &str) -> Result<()> {
         if order != "dvd" && !order.starts_with("group:") {

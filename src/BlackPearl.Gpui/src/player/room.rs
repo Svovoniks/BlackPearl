@@ -7,12 +7,15 @@ type Asset = (String, String, String);
 
 #[derive(Default)]
 pub(super) struct Room {
+    pub notices: Vec<String>,
+    pub buffered: Option<i64>,
     pub can_change: bool,
     audio: Option<i32>,
     subtitles: Option<i32>,
     pub assets: Vec<Asset>,
     pub active: Option<String>,
     pub quality: String,
+    pub offer: Option<(&'static str, String)>,
     pub choices: Vec<String>,
     applied: bool,
 }
@@ -36,6 +39,16 @@ fn ordinal(tracks: &[Track], id: i64) -> Option<i32> {
 }
 
 impl Player {
+    pub(crate) fn set_room_progress(
+        &mut self,
+        notices: Vec<String>,
+        buffered: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.room.notices = notices;
+        self.room.buffered = buffered;
+        cx.notify();
+    }
     pub fn set_room_tracks(
         &mut self,
         audio: Option<i32>,
@@ -61,7 +74,14 @@ impl Player {
         self.apply_tracks(cx);
         cx.notify();
     }
-    pub fn set_room_quality(&mut self, current: &str, choices: Vec<&str>, cx: &mut Context<Self>) {
+    pub fn set_room_quality(
+        &mut self,
+        current: &str,
+        choices: Vec<&str>,
+        offer: Option<(&'static str, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.room.offer = offer;
         self.room.quality = current.to_string();
         self.room.choices = choices.into_iter().map(str::to_string).collect();
         cx.notify();

@@ -6,7 +6,9 @@ mod details;
 mod grid;
 mod home;
 mod inspector;
+mod metadata;
 mod search;
+pub(crate) use metadata::MetadataEdit;
 
 use crate::{
     input::{InputEvent, TextInput},
@@ -63,6 +65,8 @@ pub enum BrowseEvent {
     SetWatched(Vec<String>, bool),
     QueueMany(Vec<String>),
     FixMatch(String),
+    ExportNfo(String),
+    EditMetadata(Vec<String>, MetadataEdit),
     Acquire(String, Option<i32>),
     Follow(String),
     Version(String, String),
@@ -79,6 +83,11 @@ enum Menu {
     Mystery(usize),
     Continue { slot: usize, keyboard: bool },
     Card(usize),
+    AddQueue(usize),
+    AddSelected,
+    Versions(usize),
+    Numbering(usize),
+    Selection,
 }
 
 #[derive(Clone)]
@@ -100,6 +109,7 @@ impl Route {
 pub struct Browse {
     theme: Theme,
     db: Catalog,
+    queues: Entity<crate::queues::Queues>,
     acquisition: Option<Entity<crate::acquisition::Acquisition>>,
     cards: Vec<Card>,
     route: Route,
@@ -114,6 +124,7 @@ pub struct Browse {
     pill_bounds: ControlBounds,
     menu: Option<(Menu, Point<Pixels>)>,
     menu_index: usize,
+    menu_highlight: bool,
     menu_scroll: ScrollHandle,
     selection: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -188,7 +199,12 @@ fn quiet(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
 }
 
 impl Browse {
-    pub fn new(theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        theme: Theme,
+        queues: Entity<crate::queues::Queues>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             let mut input = TextInput::new("Search your library", theme, cx);
             input.set_borderless(true, cx);
@@ -218,6 +234,7 @@ impl Browse {
         Self {
             theme,
             db: Catalog::default(),
+            queues,
             acquisition: None,
             cards: vec![],
             route: Route::new(Location::new(BrowsePage::Home)),
@@ -232,6 +249,7 @@ impl Browse {
             pill_bounds: Default::default(),
             menu: None,
             menu_index: 0,
+            menu_highlight: false,
             menu_scroll: ScrollHandle::new(),
             selection: BTreeSet::new(),
             anchor: None,
@@ -418,6 +436,7 @@ impl Browse {
     ) {
         self.menu = Some((menu, p));
         self.menu_index = 0;
+        self.menu_highlight = !matches!(menu, Menu::Card(_) | Menu::AddSelected | Menu::Selection);
         self.menu_scroll = ScrollHandle::new();
         self.focus.focus(window, cx);
         cx.notify();

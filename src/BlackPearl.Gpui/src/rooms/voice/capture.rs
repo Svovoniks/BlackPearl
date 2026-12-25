@@ -38,7 +38,7 @@ impl Framer {
 pub(crate) struct Capture {
     encoder: Encoder,
     sequence: u16,
-    processor: Processor,
+    pub(super) processor: Processor,
     previous: VecDeque<Frame>,
     hangover: u8,
     open: bool,
@@ -80,7 +80,7 @@ impl Capture {
         self.previous.clear();
         self.open = false;
         self.hangover = 0;
-        self.processor = Default::default();
+        self.processor.reset();
     }
 
     // The local settings test consumes the exact same encoded packets.
@@ -101,6 +101,10 @@ impl Capture {
             self.hangover.saturating_sub(1)
         };
         if !self.open && (self.hangover != 0 || state.always) {
+            if speech && !state.ptt {
+                self.processor
+                    .restore_onset(&mut self.previous, &mut samples);
+            }
             self.open = true;
             let _ = self.encoder.reset_state();
             while let Some(early) = self.previous.pop_front() {

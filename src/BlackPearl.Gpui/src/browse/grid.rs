@@ -635,15 +635,15 @@ impl Browse {
                     .absolute()
                     .inset_0()
                     .rounded(px(12.))
-                    .bg(rgba(0x00000055))
-                    .border_2()
+                    .bg(rgba(0x00000066))
+                    .border(px(3.))
                     .border_color(t.accent)
                     .child(
                         center()
                             .rounded_full()
-                            .size(px(38.))
+                            .size(px(40.))
                             .bg(t.accent)
-                            .child(icon(0xe73e, 19., t.accent_ink)),
+                            .child(icon(0xe73e, 18., t.accent_ink)),
                     ),
             );
         } else if !m.is_music() && !m.is_virtual {
@@ -693,7 +693,7 @@ impl Browse {
             .p(px(6.))
             .rounded(px(12.))
             .hover(move |s| s.bg(t.surface))
-            .when(self.cursor == Some(index), |s| s.bg(t.hover))
+            .when(!selected && self.cursor == Some(index), |s| s.bg(t.hover))
             .child(poster)
             .child(
                 semibold(c.title.clone(), 14., t.ink)
@@ -809,9 +809,53 @@ impl Browse {
         self.cursor = Some(i);
         cx.notify();
     }
+    pub(super) fn selection_actions(&self) -> [(&'static str, BrowseEvent, bool); 5] {
+        let ids: Vec<String> = self.selection.iter().flat_map(|&i| self.ids(i)).collect();
+        let playable = !ids.is_empty();
+        let removal = self.removable(self.selection.iter().copied());
+        let removable = !removal.is_empty();
+        let watchable = self
+            .selection
+            .iter()
+            .map(|&i| &self.cards[i])
+            .filter(|card| {
+                !self.db.items[card.main].is_music()
+                    && card.members.iter().any(|&id| !self.db.items[id].is_virtual)
+            });
+        let can_watch = watchable.clone().any(|card| !card.watched);
+        let can_reset = watchable
+            .clone()
+            .any(|card| card.watched || card.progress > 0.);
+        let watch_ids: Vec<_> = watchable
+            .flat_map(|c| c.files.iter())
+            .filter_map(|&i| {
+                let m = &self.db.items[i];
+                (!m.is_virtual).then(|| m.id.clone())
+            })
+            .collect();
+        [
+            ("Play all", BrowseEvent::PlayAll(ids.clone()), playable),
+            ("Add to queue", BrowseEvent::QueueMany(ids), playable),
+            (
+                "Mark as watched",
+                BrowseEvent::SetWatched(watch_ids.clone(), true),
+                can_watch,
+            ),
+            (
+                "Mark as unwatched",
+                BrowseEvent::SetWatched(watch_ids, false),
+                can_reset,
+            ),
+            (
+                "Remove from library…",
+                BrowseEvent::Remove(removal),
+                removable,
+            ),
+        ]
+    }
+
     fn selection_bar(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let ids: Vec<String> = self.selection.iter().flat_map(|&i| self.ids(i)).collect();
         row()
             .flex_none()
             .mt(px(10.))
@@ -826,39 +870,60 @@ impl Browse {
             .shadow(t.poster())
             .child(semibold(format!("{} selected", self.selection.len()), 14., t.ink).mr(px(8.)))
             .child(
-                row().flex_1().flex_wrap().gap(px(6.)).children(
-                    [
-                        ("Play all", BrowseEvent::PlayAll(ids.clone())),
-                        ("Remove from library", BrowseEvent::Remove(ids.clone())),
-                        ("Add to queue", BrowseEvent::QueueMany(ids.clone())),
-                        (
-                            "Mark as watched",
-                            BrowseEvent::SetWatched(ids.clone(), true),
-                        ),
-                        (
-                            "Mark as unwatched",
-                            BrowseEvent::SetWatched(ids.clone(), false),
-                        ),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, (label, event))| {
-                        control(("selection", n), t)
-                            .bg(t.surface)
-                            .px(px(12.))
-                            .child(label)
-                            .when(ids.is_empty(), |s| s.opacity(0.45))
-                            .when(!ids.is_empty(), |s| {
-                                s.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.clear_selection(cx);
-                                    cx.emit(event.clone());
-                                }))
-                            })
-                    }),
-                ),
+                row()
+                    .flex_1()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .items_start()
+                    .children(self.selection_actions().into_iter().enumerate().map(
+                        |(n, (label, event, enabled))| {
+                            let icon_code = match n {
+                                0 => Some(0xf5b0),
+                                1 => Some(0xe710),
+                                _ => None,
+                            };
+                            let enabled = enabled
+                                && (n != 1 || self.queues.read(cx).local_choices().is_some());
+                            control_base(("selection", n), t)
+                                .map(t.pebble(false, enabled))
+                                .gap(px(9.))
+                                .when_some(icon_code, |button, glyph| {
+                                    button.child(icon(glyph, 12., t.ink))
+                                })
+                                .child(label.trim_end_matches('…'))
+                                .when(!enabled, |s| s.opacity(0.45))
+                                .when(enabled, |s| {
+                                    s.on_click(cx.listener(
+                                        move |this, click: &ClickEvent, window, cx| {
+                                            if matches!(event, BrowseEvent::QueueMany(_)) {
+                                                this.show_menu(
+                                                    Menu::AddSelected,
+                                                    click.position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                cx.emit(event.clone());
+                                            }
+                                        },
+                                    ))
+                                })
+                        },
+                    ))
+                    .child(
+                        quiet("selection-more", t)
+                            .size(px(40.))
+                            .child(icon(0xe712, 14., t.ink))
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.show_menu(Menu::Selection, event.position(), window, cx);
+                            })),
+                    )
+                    .pb(px(8.)),
             )
             .child(
                 quiet("clear-selection", t)
+                    .size(px(32.))
+                    .mr(px(6.))
                     .child(icon(0xe711, 12., t.ink))
                     .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
             )

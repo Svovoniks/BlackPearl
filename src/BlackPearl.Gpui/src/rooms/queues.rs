@@ -258,7 +258,7 @@ impl Rooms {
         self.send(Command::Send(wire), cx);
     }
     pub fn share_queues(&mut self, state: Value, cx: &mut Context<Self>) {
-        if self.streaming() {
+        if self.streaming() && self.sender.is_some() {
             self.send(Command::Queues(Request::Share(state)), cx);
         }
     }

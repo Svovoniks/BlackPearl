@@ -113,44 +113,68 @@ pub(super) fn redirect(source: &Url, response: &Response) -> Result<Url> {
 }
 
 struct Gate {
-    next: Mutex<Option<Instant>>,
-    millis: u64,
+    state: Mutex<GateState>,
+    max_active: usize,
+}
+struct GateState {
+    next: Option<Instant>,
+    active: usize,
+    interval: u64,
+}
+struct Lease<'a>(&'a Gate);
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active -= 1;
+    }
 }
 impl Gate {
-    const fn new(millis: u64) -> Self {
+    const fn new(millis: u64, max_active: usize) -> Self {
         Self {
-            next: Mutex::new(None),
-            millis,
+            state: Mutex::new(GateState {
+                next: None,
+                active: 0,
+                interval: millis,
+            }),
+            max_active,
         }
     }
-    fn enter(&self, stop: &Stop) -> Result<()> {
+    fn enter(&self, stop: &Stop) -> Result<Lease<'_>> {
         loop {
+            stop.check()?;
             let wait = {
-                let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                if let Some(at) = *next
+                if let Some(at) = state.next
                     && now < at
                 {
                     at - now
+                } else if state.active == self.max_active {
+                    Duration::from_millis(35)
                 } else {
-                    *next = Some(now + Duration::from_millis(self.millis));
-                    return Ok(());
+                    state.active += 1;
+                    state.next = Some(now + Duration::from_millis(state.interval));
+                    return Ok(Lease(self));
                 }
             };
             stop.wait(wait)?;
         }
     }
     fn backoff(&self, seconds: u64) {
-        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.interval = (state.interval + 100).min(1500);
         let until = Instant::now() + Duration::from_secs(seconds.min(3600));
-        if next.is_none_or(|n| n < until) {
-            *next = Some(until)
+        if state.next.is_none_or(|n| n < until) {
+            state.next = Some(until);
         }
     }
 }
-static TMDB: Gate = Gate::new(100);
-static TVMAZE: Gate = Gate::new(550);
-static WIKI: Gate = Gate::new(350);
+static TMDB: Gate = Gate::new(100, 2);
+static TVMAZE: Gate = Gate::new(550, 2);
+static WIKI: Gate = Gate::new(350, 1);
 
 fn normalize_key(value: &str) -> Option<&str> {
     let mut s = value.trim().trim_matches('\u{feff}').trim();
@@ -174,6 +198,7 @@ pub(crate) struct Network {
     key: Option<String>,
     fresh: bool,
     scope: String,
+    requests: Mutex<std::collections::HashMap<String, Arc<Mutex<bool>>>>,
     #[cfg(test)]
     fixtures: Option<std::collections::HashMap<String, Value>>,
 }
@@ -181,7 +206,7 @@ pub(crate) struct Network {
 impl Network {
     pub fn new(root: PathBuf, stop: Stop, key: String, fresh: bool, scope: String) -> Result<Self> {
         let key = if key.trim().is_empty() {
-            normalize_key(option_env!("BLACKPEARL_TMDB_API_KEY").unwrap_or(""))
+            normalize_key(crate::bundled_tmdb().unwrap_or(""))
         } else {
             Some(normalize_key(&key).ok_or_else(|| anyhow::anyhow!("Check the saved TMDB key."))?)
         }
@@ -193,6 +218,7 @@ impl Network {
             http: client(false)?,
             fresh,
             scope,
+            requests: Default::default(),
             #[cfg(test)]
             fixtures: None,
         })
@@ -204,6 +230,7 @@ impl Network {
         fixtures: impl IntoIterator<Item = (&'static str, Value)>,
     ) {
         self.key = has_key.then(|| "fixture".into());
+        self.requests.lock().unwrap().clear();
         self.fixtures = Some(
             fixtures
                 .into_iter()
@@ -259,9 +286,7 @@ impl Network {
                     _ => bail!("Unsupported metadata provider."),
                 })
             };
-            if let Some(gate) = gate {
-                gate.enter(&self.stop)?
-            }
+            let lease = gate.map(|g| g.enter(&self.stop)).transpose()?;
             self.stop.check()?;
             let response = request.send().map_err(|error| {
                 if error.is_timeout() {
@@ -285,6 +310,8 @@ impl Network {
                     gate.backoff(delay);
                 }
                 if attempts < 2 && delay <= 10 {
+                    drop(response);
+                    drop(lease);
                     attempts += 1;
                     self.stop.wait(Duration::from_secs(delay))?;
                     continue;
@@ -308,7 +335,26 @@ impl Network {
             .root
             .join("metadata-http-cache")
             .join(format!("gpui-{name}.json"));
-        if !self.fresh
+        // Serialize only identical requests. A manual refresh ignores old
+        // files once, then can share this run's successful responses.
+        let slot = self
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name)
+            .or_default()
+            .clone();
+        let mut fetched = loop {
+            self.stop.check()?;
+            match slot.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.stop.wait(Duration::from_millis(25))?
+                }
+            }
+        };
+        if (!self.fresh || *fetched)
             && recent(&cache, if aliases { 7 * 86400 } else { 3600 })
             && let Ok(file) = fs::File::open(&cache)
             && let Ok(data) = limited(file, 10 << 20)
@@ -325,11 +371,30 @@ impl Network {
             "Provider reported an error."
         );
         if cacheable(&json) {
-            let _ = atomic(&cache, &data);
+            *fetched = atomic(&cache, &data).is_ok();
         }
         Ok(json)
     }
 
+    // This is a public, fixed dump. Never send an API credential, library
+    // title or file path. Redirects are disabled for the shared client.
+    pub(super) fn anime_titles(&self) -> Result<Vec<u8>> {
+        self.stop.check()?;
+        #[cfg(test)]
+        if self.fixtures.is_some() {
+            bail!("Offline title index unavailable.");
+        }
+        let response = self
+            .http
+            .get("https://anidb.net/api/anime-titles.xml.gz")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()?
+            .error_for_status()?;
+        ensure!(response.status().is_success(), "Title index unavailable.");
+        let data = limited(response, 16 * 1024 * 1024)?;
+        self.stop.check()?;
+        Ok(data)
+    }
     pub fn artwork(&self, source: &str, replace: bool) -> Result<PathBuf> {
         self.stop.check()?;
         let url = Url::parse(source)?;
@@ -391,7 +456,7 @@ fn recent(path: &Path, secs: u64) -> bool {
                 .is_some_and(|d| d.as_secs() < secs)
     })
 }
-fn atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(super) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
     let mut file = NamedTempFile::new_in(dir)?;
@@ -449,6 +514,29 @@ mod tests {
         }
         assert!(limited(&[1, 2, 3][..], 2).is_err());
         assert!(!cacheable(&serde_json::json!({"results":[]})));
+    }
+    #[test]
+    fn a_refresh_reuses_only_successes_obtained_during_this_run() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = Url::parse("https://api.tvmaze.com/shows/1")?;
+        let mut net = Network::new(
+            dir.path().to_owned(),
+            Stop::default(),
+            String::new(),
+            true,
+            String::new(),
+        )?;
+        net.offline(false, [("/shows/1", serde_json::json!({"id":1}))]);
+        assert_eq!(net.json(url.clone())?["id"], 1);
+        net.fixtures.as_mut().unwrap().clear();
+        assert_eq!(net.json(url.clone())?["id"], 1);
+        net.offline(false, [("/shows/1", serde_json::json!({"id":2}))]);
+        assert_eq!(net.json(url.clone())?["id"], 2);
+        net.offline(false, [("/shows/1", serde_json::json!([]))]);
+        assert!(net.json(url.clone())?.as_array().unwrap().is_empty());
+        net.fixtures.as_mut().unwrap().clear();
+        assert!(net.json(url).is_err());
+        Ok(())
     }
     #[test]
     fn verifies_pixels_converts_webp_and_rejects_oversized_images() {
