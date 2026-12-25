@@ -18,6 +18,14 @@ A paired phone can keep accessing the library after the last window closes if en
 
 Use stable Rust with Cargo, a C/C++ toolchain, CMake and PowerShell 7. The manifest pins GPUI and gpui_platform to 0.3.0. On Windows, install the Windows SDK, resource compiler and Visual Studio C++ build tools. On Linux, install pkg-config, ALSA, Opus, X11/XCB, Wayland and xkbcommon development packages, Vulkan drivers and Noto Sans and Noto Serif. The app builds its own SQLite.
 
+### Windows rendering
+
+Native Windows builds compile the Direct3D shaders with the SDK's `fxc.exe`. For a cross-build, copy the 16 `.cso` files from the matching native build's `target/debug/build/gpui_renderer_d3d11-*/out` directory and set `GPUI_SHADERS_DIR` to their absolute directory on the build host. Regenerate them whenever the renderer's HLSL changes. The build checks the bytecode headers and sizes because GPUI 0.3.0 can otherwise link a debug executable with empty shaders that never opens a window.
+
+Verify a Windows package on a Windows desktop with `./scripts/dev-launch.ps1 -Gpui -Exe <extracted-executable> -Scratch`. Check that the launcher reports a frame and that the window responds to clicks. A cross-build alone does not exercise the graphics driver.
+
+### Media and build commands
+
 Playback uses libmpv 2 with the software rendering API. On Linux the loader looks for `libmpv.so.2`. On Windows use `libmpv-2.dll` or `mpv-2.dll` beside the executable. Install FFmpeg and ffprobe for file technical details, track discovery, conversions and subtitle detection. They may be placed beside the executable, under its `ffmpeg` directory, or on PATH. For offline language detection on untagged audio, place whisper.cpp 1.7.6's `whisper-cli` beside the application and the desktop project's pinned multilingual `ggml-tiny-q5_1.bin` under `Models`. Optional Tesseract with trained language data enables recognition of image subtitles. System credential storage is needed for saved provider accounts.
 
 ```sh

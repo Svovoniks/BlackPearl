@@ -75,7 +75,15 @@ $process = [Diagnostics.Process]::Start($start)
 $ready = Join-Path $folder ".blackpearl-$($process.Id).ready"
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while (!(Test-Path $ready) -and !$process.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150 }
-if ($process.HasExited) { throw "Preview exited before the window was ready, code $($process.ExitCode)." }
+if ($process.HasExited) {
+    $failure = Join-Path $folder ".blackpearl-$($process.Id).failed"
+    $reason = if (Test-Path -LiteralPath $failure -PathType Leaf) {
+        $message = Get-Content -LiteralPath $failure -Raw
+        Remove-Item -LiteralPath $failure -Force
+        " $message"
+    }
+    throw "Preview exited before the window was ready, code $($process.ExitCode).$reason"
+}
 if (!(Test-Path $ready)) { throw "No frame from process $($process.Id) after $WaitSeconds seconds." }
 $commit = git -C $Root rev-parse --short HEAD
 $dirty = if (git -C $Root status --porcelain) { ' plus uncommitted changes' } else { '' }

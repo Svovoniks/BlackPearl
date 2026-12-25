@@ -25,6 +25,23 @@ function Test-WindowsX64([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
+# -Exe can point at a binary built before the build.rs check. A cross-build
+# with GPUI's placeholder shaders is a valid PE with no DXBC containers.
+function Test-EmbeddedShaders([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $buffer = [byte[]]::new(1MB)
+        $tail = ''
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $chunk = $tail + [Text.Encoding]::Latin1.GetString($buffer, 0, $read)
+            # Four-byte signature, 16-byte digest and container version 1.
+            if ($chunk -cmatch '(?s)DXBC.{16}\x01\x00\x00\x00') { return $true }
+            $tail = $chunk.Substring([Math]::Max(0, $chunk.Length - 23))
+        }
+        return $false
+    } finally { $stream.Dispose() }
+}
+
 $files = [ordered]@{
     'blackpearl.exe' = $Exe
     'libmpv-2.dll' = Join-Path $MediaDirectory 'libmpv-2.dll'
@@ -52,6 +69,9 @@ foreach ($entry in $files.GetEnumerator()) {
     if ($entry.Key -match '\.(exe|dll)$' -and !(Test-WindowsX64 $entry.Value)) {
         throw "$($entry.Key) must be a Windows x64 binary."
     }
+}
+if (!(Test-EmbeddedShaders $Exe)) {
+    throw 'The preview has no embedded Direct3D shaders. Rebuild with the Windows SDK or set GPUI_SHADERS_DIR for a cross-build.'
 }
 foreach ($notice in Get-ChildItem -LiteralPath $MediaDirectory -File) {
     if ($notice.Name -match '^(LICENSE|COPYING|NOTICE)([-.][A-Za-z0-9._-]+)?$' -and !$files.Contains($notice.Name)) {

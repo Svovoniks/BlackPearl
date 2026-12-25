@@ -172,6 +172,18 @@ impl Options {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if let Err(error) = &result
+        && env::var_os("BLACKPEARL_DEV_LAUNCH").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && let Ok(exe) = env::current_exe()
+    {
+        let file = exe.with_file_name(format!(".blackpearl-{}.failed", std::process::id()));
+        let _ = std::fs::write(file, format!("{error:#}"));
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let mut options = Options::parse()?;
     if let Some(command) = options.downloads.clone()
         && acquisition::background::dispatch(&options.data, command)?
@@ -200,6 +212,8 @@ fn main() -> Result<()> {
         options.background = phone::background::Window::claim(&options.data);
     }
     let library = Library::open(&options.data)?;
+    let startup = std::rc::Rc::new(std::cell::Cell::new(Ok(())));
+    let outcome = startup.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         theme::initialize_fonts(cx);
         input::bind_keys(cx);
@@ -210,7 +224,7 @@ fn main() -> Result<()> {
             }
         })
         .detach();
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(640.))),
@@ -230,9 +244,17 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| shell::Shell::new(library, options, handoff, window, cx)),
-        )
-        .detach_and_log_err(cx);
+        );
+        // A failed renderer never fires on_window_closed. End the event loop
+        // and return the error to the launcher instead of idling without UI.
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                outcome.set(Err(error.context("Could not open the BlackPearl window")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
-    Ok(())
+    startup.replace(Ok(()))
 }
