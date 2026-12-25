@@ -529,7 +529,7 @@ impl Shell {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke;
         if key.key == "escape" && self.page != Page::Player {
-            self.back(window, cx);
+            self.back(true, window, cx);
         } else if self.dialog || self.queues.read(cx).is_offering() {
             return;
         } else if key.key == "tab" && self.page != Page::Player {
@@ -549,7 +549,7 @@ impl Shell {
                 _ => return,
             }
         } else if key.modifiers.alt && key.key == "left" {
-            self.back(window, cx);
+            self.back(false, window, cx);
         } else {
             return;
         }

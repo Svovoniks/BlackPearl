@@ -126,6 +126,8 @@ pub struct Settings {
     mode: usize,
     locale_refresh: Option<Task<()>>,
     rules: Vec<Rule>,
+    last_rule_audio: gpui::FocusHandle,
+    reveal_new_rule: bool,
     explain: bool,
     accounts: accounts::Accounts,
     voice: voice::Voice,
@@ -236,6 +238,8 @@ impl Settings {
             mode: 0,
             locale_refresh: None,
             rules,
+            last_rule_audio: cx.focus_handle().tab_stop(true),
+            reveal_new_rule: false,
             explain: false,
             accounts: Default::default(),
             voice: Default::default(),
@@ -344,6 +348,7 @@ impl Settings {
             self.apply_fields(cx);
         }
         self.menu = None;
+        self.reveal_new_rule = false;
         self.folders.manual = None;
         self.voice.stop();
         self.close_pairing(cx);

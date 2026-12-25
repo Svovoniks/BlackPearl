@@ -164,6 +164,7 @@ impl Settings {
             160.,
             None,
             true,
+            None,
             cx,
             move |s| {
                 choices(target, &s.priority(target))
@@ -188,8 +189,9 @@ impl Settings {
             .child(label_text(label).w(px(width)))
             .child(chips)
     }
-    fn languages(&self, cx: &Context<Self>) -> Div {
+    fn languages(&mut self, cx: &Context<Self>) -> Div {
         let t = self.theme;
+        let reveal = std::mem::take(&mut self.reveal_new_rule);
         let mut panel=self.card().child(title("Languages"))
             .child(self.hint("BlackPearl picks the first language each video has, in this order.").mb(px(16.)))
             .child(self.priority_row(Priority::Audio,cx)).child(self.priority_row(Priority::Subtitles,cx))
@@ -197,7 +199,12 @@ impl Settings {
                 .child(label_text("Subtitle exceptions"))
                 .child(self.hint("Override the subtitle list for specific audio languages — for example, when the audio is English, show no subtitles.").mt(px(2.)).mb(px(12.))));
         for (i, rule) in self.rules.iter().enumerate() {
-            let audio = &rule.audio_language;
+            let audio = if rule.audio_language.is_empty() {
+                String::new()
+            } else {
+                language(&rule.audio_language)
+            };
+            let last = i + 1 == self.rules.len();
             panel = panel.child(
                 col()
                     .bg(t.well)
@@ -210,15 +217,12 @@ impl Settings {
                             .flex_wrap()
                             .mb(px(8.))
                             .child(self.hint("When the audio is").w(px(140.)))
-                            .child(self.picker(
+                            .child(self.picker_button(
                                 ("rule", i),
                                 200.,
-                                if audio.is_empty() {
-                                    "".to_owned()
-                                } else {
-                                    language(audio)
-                                },
+                                Some(audio.into()),
                                 true,
+                                last.then_some(&self.last_rule_audio),
                                 cx,
                                 |_| track_languages().map(|p| p.1.to_owned()).collect(),
                                 move |s, choice, cx| {
@@ -239,10 +243,33 @@ impl Settings {
                                 },
                             )),
                     )
-                    .child(self.priority_row(Priority::Exception(i), cx)),
+                    .child(self.priority_row(Priority::Exception(i), cx))
+                    .when(last && reveal, |rule| {
+                        // Reveal the whole draft once, including a wrapped subtitle row.
+                        let scroll = self.scroll[Section::Playback as usize].clone();
+                        col()
+                            .child(rule)
+                            .on_children_prepainted(move |bounds, w, _| {
+                                let Some(row) = bounds.first() else { return };
+                                let viewport = scroll.bounds();
+                                let delta = (row.bottom() - viewport.bottom())
+                                    .max(px(0.))
+                                    .min(row.top() - viewport.top());
+                                if delta != px(0.) {
+                                    scroll.set_offset(scroll.offset() - point(px(0.), delta));
+                                    w.request_animation_frame();
+                                }
+                            })
+                    }),
             );
         }
-        panel.child(row().child(self.action("exception",true,cx,|s,_,_|{s.rules.push(Rule::default());Ok(())})
+        let add = self.action("exception", true, cx, |s, window, cx| {
+            s.rules.push(Rule::default());
+            s.reveal_new_rule = true;
+            s.last_rule_audio.focus(window, cx);
+            Ok(())
+        });
+        panel.child(row().child(add
             .flex().items_center().h(px(40.)).gap(px(8.)).ml(px(-12.)).px(px(11.)).rounded(px(12.))
             .text_color(t.muted).hover(|d| d.bg(t.hover)).child(icon(0xe710,12.,t.muted)).child("Add exception")))
             .child(self.disclosure("how", "How language preferences work", self.explain, cx, |s| s.explain = !s.explain).mt(px(8.)))
@@ -277,7 +304,7 @@ impl Settings {
         )
         .child(label)
     }
-    pub(super) fn playback(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn playback(&mut self, window: &Window, cx: &Context<Self>) -> Div {
         col().child(self.languages(cx)).child(self.subtitle_card(window, cx))
             .child(self.card().child(title("Streaming buffer")).child(self.hint("Playback starts as soon as a few seconds are ready. BlackPearl keeps downloading the rest of the video ahead of where you are, also while it is paused, so an uneven connection has time to catch up. During a connection interruption, playback continues for as long as buffered video lasts.")))
             .child(self.card().child(row().gap(px(14.)).flex_wrap().child(col().flex_1().min_w(px(195.))

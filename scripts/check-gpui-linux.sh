@@ -91,6 +91,15 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     click 480 72; capture downloads
     click 282 224; click 282 424; click 430 344; capture countdown
     click 590 72; capture profile
+    # Add focuses the new audio picker. Escape from an option must return
+    # focus to the picker, and a second Escape must leave Settings open.
+    click 780 70; click 336 426
+    xdotool key --delay 240 Return Tab Escape Escape Return
+    sleep 0.3; xdotool type English; xdotool key Return; sleep 0.35
+    xdotool windowsize "$wid" "$(scale 1280)" "$(scale 600)"
+    sleep 0.35; click 336 528
+    xdotool key Return; sleep 0.3; xdotool type French; xdotool key Return
+    move 215 365; capture exceptions
     click 274 72
     xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
     capture short
@@ -103,12 +112,20 @@ assert rows.execute("select value from settings where key='railCollapsed'").fetc
 prefs = json.loads(rows.execute("select value from settings where key='follow-settings'").fetchone()[0])
 assert prefs['enabled'] and prefs['countdown'] and prefs['desktopIcon'], prefs
 assert not rows.execute("select value from settings where key='gpui-follow-desktop'").fetchall()
+rules = json.loads(rows.execute("select value from settings where key='subtitleLanguageRules'").fetchone()[0])
+assert rules == [dict(audioLanguage=code, languages=[]) for code in ('en', 'fr')], rules
 screens = list(root.glob('*.png'))
-assert len(screens)==17
+assert len(screens)==18
 # WPF paints the brand and page heading on the same 36 DIP baseline.
 # Sample the letters without descenders. Fallback fonts and hinting can
 # move the final row of ink one physical pixel either way.
 scale = float(root.name)
+# The bottom of the new row must be visible. Without BringIntoView its
+# "Show subtitles in" label falls below the 600 DIP window's scroll area.
+box = ':'.join(str(round(n*scale)) for n in (110, 19, 284, 536))
+label = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(root / 'exceptions.png'),
+                                 '-vf', 'crop='+box, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+assert sum(min(label[i:i+3]) > 160 for i in range(0, len(label), 3)) > 100 * scale**2, root
 screen = root / 'library.png'
 width = struct.unpack('>I', screen.read_bytes()[16:20])[0]
 rgb = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(screen),

@@ -260,7 +260,7 @@ impl Shell {
         }
     }
 
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn back(&mut self, escape: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.acquisition.update(cx, |a, cx| a.back(cx)) {
             return;
         }
@@ -280,6 +280,11 @@ impl Shell {
             }
             Page::Browse(_) => {
                 self.browse.update(cx, |b, cx| b.back(window, cx));
+            }
+            Page::Settings if escape => {
+                // Tab can move focus from the search field into the list of choices.
+                self.settings
+                    .update(cx, |s, cx| s.dismiss_picker(window, cx));
             }
             Page::Welcome => {}
             _ => self.navigate(Page::Browse(BrowsePage::Home), window, cx),

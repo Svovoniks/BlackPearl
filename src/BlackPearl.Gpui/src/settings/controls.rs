@@ -39,6 +39,7 @@ pub(super) fn title(text: impl Into<SharedString>) -> Div {
 }
 type Choose = dyn Fn(&mut Settings, usize, &mut Context<Settings>) -> Result<()>;
 pub(super) struct Menu {
+    trigger: Option<gpui::FocusHandle>,
     target: Bounds<Pixels>,
     entries: Vec<String>,
     visible: Vec<usize>,
@@ -301,7 +302,16 @@ impl Settings {
         entries: impl Fn(&Self) -> Vec<String> + 'static,
         choose: impl Fn(&mut Self, usize, &mut Context<Self>) -> Result<()> + 'static,
     ) -> Div {
-        self.picker_button(id, width, Some(label.into()), enabled, cx, entries, choose)
+        self.picker_button(
+            id,
+            width,
+            Some(label.into()),
+            enabled,
+            None,
+            cx,
+            entries,
+            choose,
+        )
     }
     // An add-language prompt is a compact action, not a selected value.
     #[allow(clippy::too_many_arguments)]
@@ -311,6 +321,7 @@ impl Settings {
         width: f32,
         selection: Option<SharedString>,
         enabled: bool,
+        focus: Option<&gpui::FocusHandle>,
         cx: &Context<Self>,
         entries: impl Fn(&Self) -> Vec<String> + 'static,
         choose: impl Fn(&mut Self, usize, &mut Context<Self>) -> Result<()> + 'static,
@@ -326,18 +337,30 @@ impl Settings {
             .action(id, enabled, cx, move |s, w, cx| {
                 let entries = entries(s);
                 let search = cx.new(|cx| TextInput::new("Search", s.theme, cx));
-                cx.subscribe(&search, |s, _, event: &InputEvent, cx| {
-                    let Some(menu) = s.menu.as_mut() else { return };
+                let trigger = w.focused(cx);
+                cx.subscribe_in(&search, w, |s, source, event: &InputEvent, w, cx| {
+                    let Some(menu) = s.menu.as_mut().filter(|m| &m.search == source) else {
+                        return;
+                    };
                     match event {
                         InputEvent::Changed(query) => {
                             menu.visible = matching_entries(&menu.entries, query);
                             menu.highlight = 0;
                             menu.scroll.scroll_to_item(0);
+                            cx.notify();
                         }
-                        InputEvent::Submit => s.select_highlighted(cx),
-                        InputEvent::Escape => s.menu = None,
+                        InputEvent::Escape => s.dismiss_picker(w, cx),
+                        InputEvent::Submit => {
+                            let index = menu.visible.get(menu.highlight).copied();
+                            let choose = menu.choose.clone();
+                            s.dismiss_picker(w, cx);
+                            if let Some(index) = index
+                                && let Err(e) = choose(s, index, cx)
+                            {
+                                s.message(e, cx);
+                            }
+                        }
                     }
-                    cx.notify();
                 })
                 .detach();
                 search.update(cx, |input, cx| input.focus(w, cx));
@@ -348,6 +371,7 @@ impl Settings {
                 let scroll = ScrollHandle::new();
                 scroll.scroll_to_item(highlight);
                 s.menu = Some(Menu {
+                    trigger,
                     target: prev.get(),
                     visible: (0..entries.len()).collect(),
                     entries,
@@ -358,6 +382,7 @@ impl Settings {
                 });
                 Ok(())
             })
+            .when_some(focus, |button, handle| button.track_focus(handle))
             .flex()
             .w_full()
             .min_w_0()
@@ -387,14 +412,13 @@ impl Settings {
             })
             .child(button)
     }
-    fn select_highlighted(&mut self, cx: &mut Context<Self>) {
-        if let Some(menu) = self.menu.take()
-            && let Some(&index) = menu.visible.get(menu.highlight)
-            && let Err(e) = (menu.choose)(self, index, cx)
-        {
-            self.message(e, cx);
+    pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(trigger) = menu.trigger {
+                trigger.focus(window, cx);
+            }
+            cx.notify();
         }
-        cx.notify();
     }
     pub(super) fn popup(
         &self,
@@ -412,7 +436,13 @@ impl Settings {
             options = options.child(
                 self.action(("option", index), true, cx, {
                     let choose = menu.choose.clone();
-                    move |s, _, cx| choose(s, index, cx)
+                    let trigger = menu.trigger.clone();
+                    move |s, window, cx| {
+                        if let Some(trigger) = &trigger {
+                            trigger.focus(window, cx);
+                        }
+                        choose(s, index, cx)
+                    }
                 })
                 .flex_none()
                 .rounded(px(8.))
