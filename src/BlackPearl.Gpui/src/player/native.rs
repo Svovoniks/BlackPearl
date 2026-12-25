@@ -33,6 +33,11 @@ struct EndFile {
     error: c_int,
 }
 #[repr(C)]
+struct FrameInfo {
+    flags: u64,
+    target_time: i64,
+}
+#[repr(C)]
 struct Param(c_int, Handle);
 impl Param {
     const END: Self = Self(0, ptr::null_mut());
@@ -108,6 +113,7 @@ api! {
     render_context_create: (*mut Handle, Handle, *mut Param) -> c_int,
     render_context_set_update_callback: (Handle, Option<unsafe extern "C" fn(Handle)>, Handle),
     render_context_update: (Handle) -> u64,
+    render_context_get_info: (Handle, Param) -> c_int,
     render_context_render: (Handle, *mut Param) -> c_int,
     render_context_free: (Handle),
 }
@@ -141,6 +147,13 @@ pub struct Track {
     pub language: String,
     pub external: Option<String>,
     pub bitmap: bool,
+}
+
+pub(super) fn bitmap_subtitle(codec: &str) -> bool {
+    matches!(
+        codec,
+        "hdmv_pgs_subtitle" | "pgssub" | "dvd_subtitle" | "dvdsub" | "dvb_subtitle" | "xsub"
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -439,15 +452,7 @@ impl Client {
             let selected = get("selected") == "yes"
                 && (kind != "sub" || self.property("sub-visibility") != "no");
             let external = (get("external") == "yes").then(|| get("external-filename"));
-            let bitmap = matches!(
-                get("codec").as_str(),
-                "hdmv_pgs_subtitle"
-                    | "pgssub"
-                    | "dvd_subtitle"
-                    | "dvdsub"
-                    | "dvb_subtitle"
-                    | "xsub"
-            );
+            let bitmap = bitmap_subtitle(&get("codec"));
             list.push(Track {
                 status: LanguageStatus::Tagged,
                 id,
@@ -653,6 +658,7 @@ impl Renderer {
     }
     fn run(self, rx: Receiver<()>) -> Result<()> {
         let mut last = 0;
+        let mut decoded = false;
         while rx.recv().is_ok() && !self.output.stop.load(Ordering::Acquire) {
             let size = self.output.size.load(Ordering::Relaxed);
             let flags = unsafe { (self.api.render_context_update)(self.handle) };
@@ -660,6 +666,20 @@ impl Renderer {
                 continue;
             }
             last = size;
+            if !decoded {
+                // mpv requests a redraw when the render surface is created,
+                // before it has a picture. Never replace a held image with
+                // that blank surface. NEXT_FRAME_INFO describes the pending
+                // frame, so query it before consuming the update in render.
+                let mut info = FrameInfo {
+                    flags: 0,
+                    target_time: 0,
+                };
+                let param = Param(11, ptr::from_mut(&mut info).cast());
+                // SAFETY: info is live for the synchronous libmpv call.
+                let result = unsafe { (self.api.render_context_get_info)(self.handle, param) };
+                decoded = result < 0 || info.flags & 1 != 0;
+            }
             let width = (size >> 32) as u32;
             let height = size as u32;
             let mut dimensions = [width as c_int, height as c_int];
@@ -679,6 +699,9 @@ impl Renderer {
             self.api.check(unsafe {
                 (self.api.render_context_render)(self.handle, params.as_mut_ptr())
             })?;
+            if !decoded {
+                continue;
+            }
             // bgr0 leaves the high byte undefined. GPUI expects premultiplied BGRA.
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;

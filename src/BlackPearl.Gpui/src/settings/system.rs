@@ -172,20 +172,41 @@ impl Settings {
     }
     pub(super) fn updates_page(&self, cx: &Context<Self>) -> Div {
         let t = self.theme;
-        let status = self.updates.result.clone().unwrap_or_else(||if self.updates.installed {
-            format!("Installed version {}",crate::VERSION)
-        } else {
-            format!("Version {} · This copy runs outside the installed app, so it doesn't update itself.",crate::VERSION)
+        let status = self.updates.result.clone().unwrap_or_else(|| {
+            if self.updates.installed {
+                format!("Installed version {}", crate::VERSION)
+            } else {
+                format!("Version {} · This copy runs outside the installed app, so it doesn't update itself.", crate::VERSION)
+            }
         });
-        let update=self.card()
+        let can_check =
+            self.updates.installed && !self.updates.busy && self.updates.progress.is_none();
+        let check = self
+            .action("check-release", can_check, cx, |s, _, cx| {
+                s.check_updates(true, cx);
+                Ok(())
+            })
+            .flex()
+            .items_center()
+            .min_h(px(40.))
+            .px(px(15.))
+            .gap(px(9.))
+            .map(t.pebble(false, can_check))
+            .child(icon(0xe72c, 13., t.ink))
+            .child("Check for updates");
+        let update_hint = "Checks at startup and every six hours. Updates install only when you click Update. Update preferences save immediately.";
+        let update = self
+            .card()
             .child(title("App updates").mb(px(6.)))
-            .child(self.toggle("autoUpdates","Automatically check for updates",self.updates.installed,cx))
-            .child(self.hint("Checks at startup and every six hours. Updates install only when you click Update. Update preferences save immediately.").mt(px(4.)))
-            .child(row().mt(px(14.)).mb(px(8.)).child(self.action("check-release",self.updates.installed && !self.updates.busy && self.updates.progress.is_none(), cx, |s,_,cx|{
-                s.check_updates(true,cx);Ok(())
-            }).flex().items_center().min_h(px(36.)).px(px(14.)).gap(px(8.)).map(t.pebble(false,self.updates.installed && !self.updates.busy))
-            .child(icon(0xe72c,14.,t.ink)).child("Check for updates")))
-            .child(self.hint(status).text_size(px(14.)));
+            .child(self.toggle(
+                "autoUpdates",
+                "Automatically check for updates",
+                self.updates.installed,
+                cx,
+            ))
+            .child(self.hint(update_hint).mt(px(4.)))
+            .child(row().mt(px(14.)).mb(px(8.)).child(check))
+            .child(self.hint(status).text_size(px(14.)).line_height(px(21.)));
         let policy = self.updates.reporting;
         let can_report = reports::available();
         let enabled = can_report && policy.enabled;
@@ -194,26 +215,64 @@ impl Settings {
         } else {
             "This build doesn't send crash reports."
         };
-        let diagnostics=self.card().child(title("Diagnostics"))
-            .child(self.hint("For connection or playback issues, share logs from both devices. Invitations, credentials and videos are excluded."))
-            .child(row().mt(px(12.)).child(self.button("open-logs","Open logs folder",true,cx,|s,_,cx|{
-                let path=s.root.as_ref().ok_or_else(||anyhow!("No data directory."))?.join("logs");
+        let logs = self
+            .button("open-logs", "Open logs folder", true, cx, |s, _, cx| {
+                let path = s
+                    .root
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("No data directory."))?
+                    .join("logs");
                 std::fs::create_dir_all(&path)?;
                 crate::diagnostics::flush();
-                cx.open_with_system(&path);Ok(())
-            })))
-            .child(self.switch("crash","Send crash reports",enabled,can_report,cx,|s,value,_|s.reporting(Preference::Reports,value)).mt(px(16.)))
+                cx.open_with_system(&path);
+                Ok(())
+            })
+            .min_h(px(40.))
+            .px(px(15.));
+        let crash = self.switch(
+            "crash",
+            "Send crash reports",
+            enabled,
+            can_report,
+            cx,
+            |s, value, _| s.reporting(Preference::Reports, value),
+        );
+        let trail = self.switch(
+            "logs",
+            "Send the app's log",
+            enabled && policy.trail,
+            enabled,
+            cx,
+            |s, value, _| s.reporting(Preference::Log, value),
+        );
+        let names = self.switch(
+            "names",
+            "Include names of files that weren't identified",
+            policy.names,
+            enabled,
+            cx,
+            |s, value, _| s.reporting(Preference::FileNames, value),
+        );
+        let diagnostics_hint = "For connection or playback issues, share logs from both devices. Invitations, credentials and videos are excluded.";
+        let trail_hint = "Crash reports also say what the app did in the minutes before, such as joining a room, connecting a phone or changing a queue. Only the app's own notes, never titles, names, file paths or addresses.";
+        let names_hint = "Adds the names of files BlackPearl couldn't identify so identification can be fixed for them. Folder paths are excluded. Off unless you turn it on.";
+        let diagnostics = self
+            .card()
+            .child(title("Diagnostics"))
+            .child(self.hint(diagnostics_hint))
+            .child(row().mt(px(12.)).child(logs))
+            .child(crash.mt(px(16.)).mb_0())
             .child(self.hint(crash_hint).mt(px(4.)))
-            .child(self.switch("logs","Send the app's log",enabled && policy.trail,enabled,cx,|s,value,_|s.reporting(Preference::Log,value)).mt(px(16.)))
-            .child(self.hint("Crash reports also say what the app did in the minutes before, such as joining a room, connecting a phone or changing a queue. Only the app's own notes, never titles, names, file paths or addresses."))
-            .child(self.switch("names","Include names of files that weren't identified",policy.names,enabled,cx,|s,value,_|s.reporting(Preference::FileNames,value)).mt(px(16.)))
-            .child(self.hint("Adds the names of files BlackPearl couldn't identify so identification can be fixed for them. Folder paths are excluded. Off unless you turn it on."));
+            .child(trail.mt(px(16.)).mb_0())
+            .child(self.hint(trail_hint).mt(px(4.)))
+            .child(names.mt(px(16.)).mb_0())
+            .child(self.hint(names_hint).mt(px(4.)));
         let logo = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../../../BlackPearl.Desktop/Assets/Tmdb.png").to_vec(),
         ));
         let about=self.card().child(title("About"))
-            .child(self.hint("BlackPearl for Windows and Linux, built with Rust and GPUI. Peer connections by WebRTC. Voice chat by Opus and CPAL. Artwork by TVmaze (https://www.tvmaze.com, CC BY-SA), Wikipedia, and TMDB."))
+            .child(self.hint("Video playback by libmpv and FFmpeg. Peer connections by WebRTC. Voice chat by Opus and CPAL. Artwork by TVmaze (https://www.tvmaze.com, CC BY-SA), Wikipedia, and TMDB."))
             .child(img(logo).w(px(200.)).h(px(15.)).mt(px(16.)).mb(px(6.)))
             .child(row().child(self.link("The Movie Database","https://www.themoviedb.org",cx)))
             .child(self.hint("This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.").mt(px(10.)))

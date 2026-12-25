@@ -128,6 +128,7 @@ impl Browse {
                     .ml(px(-6.))
                     .mr(px(-24.))
                     .child(div().h_full().mr(px(24.)).child(posters))
+                    .children(self.guest_overlay(wide, columns, cx))
                     .child(crate::scrollbar::slim(
                         "poster-scrollbar",
                         &handle,
@@ -370,69 +371,34 @@ impl Browse {
     }
     pub(super) fn crumbs(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let loc = &self.route.location;
-        let mut levels: Vec<(String, usize)> = Vec::new();
-        for (i, route) in self.history.iter().enumerate() {
-            let old = &route.location;
-            let label = if let Some(id) = &old.detail {
-                self.db
-                    .by_id
-                    .get(id)
-                    .map(|&i| self.db.items[i].episode_display_title())
-                    .unwrap_or_default()
-            } else if let Some(s) = old.season {
-                season_name(s, false)
-            } else if let Some(title) = old.series.as_deref().and_then(|id| self.db.title(id)) {
-                title.title.clone()
-            } else if old.page == BrowsePage::Library {
-                old.category.label().to_owned()
-            } else {
-                old.page.label().to_owned()
-            };
-            if !label.is_empty() {
-                levels.push((label, i));
-            }
-        }
-        let current = if let Some(id) = &loc.detail {
-            self.db
-                .by_id
-                .get(id)
-                .map(|&i| self.db.items[i].episode_display_title())
-                .unwrap_or_default()
-        } else if let Some(s) = loc.season {
-            season_name(s, self.cards.iter().all(|c| self.db.items[c.main].is_bonus))
-        } else {
-            loc.series
-                .as_deref()
-                .and_then(|id| self.db.title(id))
-                .map(|c| c.title.clone())
-                .unwrap_or_default()
-        };
+        let levels = self.db.trail(&self.route.location);
+        let count = levels.len();
         row()
             .min_w_0()
             .ml(px(-8.))
             .flex_wrap()
-            .children(levels.into_iter().map(|(name, i)| {
+            .children(levels.into_iter().enumerate().map(|(i, (name, location))| {
+                let current = i + 1 == count;
                 row()
+                    .when(i > 0, |el| el.child(icon(0xe76c, 10., t.muted).mx(px(2.))))
                     .child(
                         quiet(("breadcrumb", i), t)
+                            .h(px(32.))
                             .px(px(8.))
-                            .child(serif(name, 17., t.muted).max_w(px(240.)).truncate())
+                            .child(
+                                text(name, 15., if current { t.ink } else { t.muted })
+                                    .when(current, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                    .max_w(px(300.))
+                                    .truncate(),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.history.truncate(i + 1);
-                                this.selection.clear();
-                                this.menu = None;
-                                this.back(window, cx);
+                                this.focus.focus(window, cx);
+                                if !current {
+                                    this.push(location.clone(), cx);
+                                }
                             })),
                     )
-                    .child(icon(0xe76c, 9., t.muted))
             }))
-            .child(
-                serif(current, 17., t.ink)
-                    .ml(px(8.))
-                    .max_w(px(360.))
-                    .truncate(),
-            )
     }
     fn empty(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -694,6 +660,7 @@ impl Browse {
             .rounded(px(12.))
             .hover(move |s| s.bg(t.surface))
             .when(!selected && self.cursor == Some(index), |s| s.bg(t.hover))
+            .when(self.guest_hovered(&m.id), |s| s.bg(t.accent_soft))
             .child(poster)
             .child(
                 semibold(c.title.clone(), 14., t.ink)

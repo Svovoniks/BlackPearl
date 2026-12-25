@@ -10,6 +10,17 @@ pub(super) struct Inspector {
     path: Option<String>,
     loading: bool,
     groups: Vec<Group>,
+    pub(super) tracks: Option<(String, String)>,
+    work: Option<gpui::Task<()>>,
+}
+impl Inspector {
+    pub(super) fn invalidate(&mut self) {
+        self.work = None;
+        self.path = None;
+        self.tracks = None;
+        self.groups.clear();
+        self.loading = false;
+    }
 }
 struct Group {
     title: String,
@@ -92,12 +103,12 @@ fn number(data: &Value) -> Option<f64> {
         .or_else(|| data.as_f64())
         .filter(|v| v.is_finite())
 }
-fn inspect(path: &str) -> Vec<Group> {
+fn inspect(path: &str, video: bool) -> (Vec<Group>, crate::player::DetailTracks) {
     let Ok(meta) = std::fs::metadata(path) else {
-        return vec![];
+        return Default::default();
     };
     if !meta.is_file() {
-        return vec![];
+        return Default::default();
     }
     let json = probe(path);
     let data = json.as_ref().unwrap_or(&Value::Null);
@@ -208,14 +219,16 @@ fn inspect(path: &str) -> Vec<Group> {
         }
         groups.push(group);
     }
-    groups
+    let tracks = if video {
+        crate::player::DetailTracks::read(std::path::Path::new(path), data)
+    } else {
+        Default::default()
+    };
+    (groups, tracks)
 }
 
 impl Browse {
     pub(super) fn load_inspector(&mut self, cx: &mut Context<Self>) {
-        if !self.inspector.expanded {
-            return;
-        }
         let Some(item) = self
             .route
             .location
@@ -225,31 +238,52 @@ impl Browse {
             .map(|&i| &self.db.items[i])
             .filter(|m| !m.is_virtual && !m.path.is_empty())
         else {
+            self.inspector.invalidate();
             return;
         };
-        let path = item.path.clone();
-        let state = &mut self.inspector;
-        if state.path.as_ref() == Some(&path) && (state.loading || !state.groups.is_empty()) {
+        let video = item.available && !item.is_music();
+        if !video && !self.inspector.expanded {
+            self.inspector.invalidate();
             return;
         }
+        let state = &mut self.inspector;
+        if state.path.as_ref() == Some(&item.path) && (state.loading || !state.groups.is_empty()) {
+            return;
+        }
+        let path = item.path.clone();
+        state.invalidate();
         state.path = Some(path.clone());
-        state.groups.clear();
         state.loading = true;
+        let library = self.library.clone();
         let worker = cx.background_executor().spawn(async move {
-            let groups = inspect(&path);
-            (path, groups)
+            let (groups, tracks) = inspect(&path, video);
+            (path, groups, tracks)
         });
-        cx.spawn(async move |this, cx| {
-            let (path, groups) = worker.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.inspector.path.as_ref() == Some(&path) {
+        state.work = Some(cx.spawn(async move |this, cx| {
+            let (path, groups, mut tracks) = worker.await;
+            if this
+                .update(cx, |this, cx| {
                     this.inspector.loading = false;
                     this.inspector.groups = groups;
                     cx.notify();
-                }
-            });
-        })
-        .detach();
+                })
+                .is_err()
+            {
+                return;
+            }
+            tracks
+                .identify(std::path::Path::new(&path), &library, cx, |tracks, cx| {
+                    this.update(cx, |this, cx| {
+                        let labels = tracks.labels();
+                        if this.inspector.tracks != labels {
+                            this.inspector.tracks = labels;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok()
+                })
+                .await;
+        }));
     }
     pub(super) fn inspector_view(&self, m: &MediaItem, cx: &mut Context<Self>) -> Div {
         let t = self.theme;

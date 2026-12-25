@@ -79,6 +79,7 @@ struct Shared {
     failed: Arc<AtomicBool>,
     mix: Mutex<mix::Mix>,
     calibration: Mutex<processing::Calibration>,
+    echo_found: Mutex<Option<bool>>,
     volume: AtomicU16,
     gains: [AtomicU16; 256],
     epoch: Instant,
@@ -94,6 +95,7 @@ impl Default for Shared {
             failed: Default::default(),
             mix: Default::default(),
             calibration: Default::default(),
+            echo_found: Default::default(),
             volume: AtomicU16::new(100),
             gains: std::array::from_fn(|_| AtomicU16::new(100)),
             epoch: Instant::now(),
@@ -272,6 +274,8 @@ fn microphone(
     let mut capture = Capture::new()?;
     let level = processing::Calibration::load(mic.name().unwrap_or_default(), calibration);
     capture.processor.restore(&level);
+    let mut remembered = *shared.echo_found.lock().unwrap();
+    echo.remembered = remembered;
     *shared.calibration.lock().unwrap() = level;
     let (send, receive) = sync_channel::<(u32, Frame)>(16);
     let mut framer = Framer::default();
@@ -307,6 +311,9 @@ fn microphone(
                     continue;
                 }
                 if last != Some(generation) {
+                    if last.is_some() {
+                        echo.reset();
+                    }
                     capture.reset(|packet| {
                         let _ = tx.try_send(packet.to_vec());
                     });
@@ -314,10 +321,14 @@ fn microphone(
                 }
                 let state = Transmit::read(generation);
                 if !state.enabled() {
-                    echo.process(&mut frame, Processing::Off);
+                    capture.process_echo(&mut echo, &mut frame, Processing::Off);
                     continue;
                 }
-                echo.process(&mut frame, state.mode);
+                capture.process_echo(&mut echo, &mut frame, state.mode);
+                if echo.remembered != remembered {
+                    remembered = echo.remembered;
+                    *shared.echo_found.lock().unwrap() = remembered;
+                }
                 let (speech, level) = capture.frame(frame, state, |packet| {
                     if generation == shared.state.load(Ordering::Acquire) {
                         let _ = tx.try_send(packet.to_vec());

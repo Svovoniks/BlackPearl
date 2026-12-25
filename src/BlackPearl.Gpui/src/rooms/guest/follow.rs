@@ -2,14 +2,17 @@
 //! the private view and cursor. The mirror is rebuilt from the same immutable
 //! offer that supplied the guest's pages, without any network reads.
 use super::*;
+use crate::browse::guest::{Cursor, LibraryAction, LibraryActivity, Mirror};
 use catalog::{Pointer, View, Visitor};
+use std::sync::Arc;
+impl EventEmitter<LibraryAction> for Rooms {}
 
 pub(super) struct Follow {
     pub peer: String,
     pub name: String,
     pub view: Option<View>,
     pub pointer: Option<Pointer>,
-    pub scroll: Option<f32>,
+    pub ids: Option<Arc<[String]>>,
     pub task: Option<Task<()>>,
 }
 
@@ -31,9 +34,14 @@ impl Rooms {
         self.guest.follow.is_some()
     }
 
-    pub(in crate::rooms) fn follow_guest(&mut self, cx: &mut Context<Self>) {
-        let Some(visitor) = self.browser.as_ref() else {
-            return;
+    pub(crate) fn follow_guest(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(visitor) = self.browser.as_ref().filter(|v| {
+            v.view.is_some()
+                && self.viewing.is_none()
+                && self.sharing_library()
+                && self.roster.permitted(&v.id)
+        }) else {
+            return false;
         };
         self.guest.reset();
         self.page = None;
@@ -42,7 +50,7 @@ impl Rooms {
             name: visitor.name.clone(),
             view: None,
             pointer: None,
-            scroll: None,
+            ids: None,
             task: None,
         });
         #[cfg(debug_assertions)]
@@ -60,25 +68,64 @@ impl Rooms {
         }
         self.sync_mirror(cx);
         cx.notify();
+        true
+    }
+    pub(crate) fn stop_following(&mut self, cx: &mut Context<Self>) {
+        if self.guest.follow.take().is_some() {
+            cx.notify();
+        }
+    }
+    pub(crate) fn library_permissions(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.saved.iter().position(|r| self.live(r)) {
+            self.selected = i;
+            cx.notify();
+        }
+    }
+    fn sharing_library(&self) -> bool {
+        self.connected()
+            && self
+                .active
+                .as_ref()
+                .and_then(|id| self.details.get(id))
+                .is_some_and(|d| d.share)
+    }
+    pub(crate) fn library_activity(&self) -> Option<LibraryActivity> {
+        let enabled = self.sharing_library();
+        if self.viewing.is_some() || (!self.connected() && !enabled) {
+            return None;
+        }
+        let visitor = self
+            .browser
+            .as_ref()
+            .filter(|v| enabled && self.roster.permitted(&v.id));
+        let follow = self
+            .guest
+            .follow
+            .as_ref()
+            .filter(|f| enabled && self.roster.permitted(&f.peer));
+        Some(activity(enabled, visitor, follow))
     }
     pub(in crate::rooms) fn visitor(&mut self, visitor: Option<Visitor>, cx: &mut Context<Self>) {
-        self.browser = visitor;
+        self.browser = visitor.filter(|v| self.sharing_library() && self.roster.permitted(&v.id));
         self.sync_mirror(cx);
     }
     pub(in crate::rooms) fn guest_pointer(&mut self, id: String, pointer: Option<Pointer>) {
-        if let Some(follow) = self.guest.follow.as_mut().filter(|f| f.peer == id) {
+        if self.browser.as_ref().is_some_and(|v| v.id == id)
+            && self.roster.permitted(&id)
+            && let Some(follow) = self.guest.follow.as_mut().filter(|f| f.peer == id)
+        {
             follow.pointer = pointer;
         }
     }
 
-    fn sync_mirror(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::rooms) fn sync_mirror(&mut self, cx: &mut Context<Self>) {
         let Some(follow) = self.guest.follow.as_mut() else {
             return;
         };
         if self.browser.as_ref().is_some_and(|v| v.id != follow.peer)
             || !self.roster.permitted(&follow.peer)
         {
-            self.close_catalog(cx);
+            self.stop_following(cx);
             return;
         }
         let Some((visitor, view)) = self
@@ -89,74 +136,64 @@ impl Rooms {
             follow.task = None;
             follow.pointer = None;
             follow.view = None;
-            self.page = None;
+            follow.ids = None;
             return;
         };
-        let reload = follow
+        follow.name = visitor.name.clone();
+        let changed = follow
             .view
             .as_ref()
-            .is_none_or(|old| old.browse != view.browse || old.loaded_count != view.loaded_count);
+            .is_none_or(|old| old.browse != view.browse);
+        let reload = changed
+            || follow
+                .view
+                .as_ref()
+                .is_none_or(|old| old.loaded_count != view.loaded_count);
+        if follow.view.is_some() && changed || view.selected_id.is_some() || view.browse.home {
+            follow.pointer = None;
+        }
         follow.view = Some(view.clone());
         if !reload {
-            self.place_mirror(cx);
             return;
         }
-        self.page = None;
-        self.guest.detail = None;
+        follow.ids = None;
+        follow.task = None;
+        if view.browse.home {
+            return;
+        }
         let offers = visitor.offers.clone();
         let view = view.clone();
-        self.location = view.browse.clone();
         self.request += 1;
+        let request = self.request;
         follow.task = Some(cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
-                .spawn(async move { offers.mirror(&view) })
+                .spawn(async move {
+                    offers.mirror(&view).map(|p| {
+                        p.entries
+                            .into_iter()
+                            .map(|c| c.id)
+                            .collect::<Arc<[String]>>()
+                    })
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.following() {
+                if request != this.request {
                     return;
                 }
+                let Some(follow) = this.guest.follow.as_mut() else {
+                    return;
+                };
                 match page {
-                    Ok(page) => {
-                        #[cfg(debug_assertions)]
-                        let page = if this.guest.fixture.is_some() {
-                            let mut page = page;
-                            super::fixture::posters(&mut page);
-                            page
-                        } else {
-                            page
-                        };
-                        this.page = Some(page);
-                        this.place_mirror(cx);
+                    Ok(ids) => {
+                        follow.ids = Some(ids);
+                        cx.notify();
                     }
-                    Err(_) => this.close_catalog(cx),
+                    Err(_) => this.stop_following(cx),
                 }
             });
         }));
     }
-    pub(super) fn place_mirror(&mut self, cx: &mut Context<Self>) {
-        let Some(follow) = self.guest.follow.as_mut() else {
-            return;
-        };
-        let Some(view) = &follow.view else { return };
-        self.guest.detail = view
-            .selected_id
-            .as_ref()
-            .and_then(|id| self.page.as_ref()?.entries.iter().position(|c| c.id == *id));
-        follow.scroll = Some(view.scroll_fraction as f32);
-        cx.notify();
-    }
-    pub(super) fn apply_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.guest.detail.is_some() || self.page.is_none() {
-            return;
-        }
-        if let Some(fraction) = self.guest.follow.as_mut().and_then(|f| f.scroll.take()) {
-            let handle = self.guest.scroll.0.borrow().base_handle.clone();
-            handle.set_offset(point(px(0.), -handle.max_offset().y * fraction));
-            cx.notify();
-        }
-    }
-
     pub(super) fn schedule_view(&mut self, cx: &mut Context<Self>) {
         if self.viewing.is_none() || self.sender.is_none() || self.guest.motion.view_task.is_some()
         {
@@ -250,5 +287,144 @@ impl Rooms {
                 }
             });
         }));
+    }
+}
+
+fn activity(enabled: bool, visitor: Option<&Visitor>, follow: Option<&Follow>) -> LibraryActivity {
+    let mut result = LibraryActivity::default();
+    let visitor = visitor.filter(|_| enabled);
+    let follow = follow.filter(|f| enabled && visitor.is_none_or(|v| f.peer == v.id));
+    if let Some(follow) = follow {
+        result.following = true;
+        result.button = Some("Stop following".into());
+        if visitor.is_none() {
+            result.label = format!(
+                "{} left your library · Following continues when they come back",
+                follow.name
+            );
+            return result;
+        }
+    }
+    let Some(v) = visitor else {
+        result.label = if enabled {
+            "People in the room can browse your library"
+        } else {
+            "People in the room can’t browse your library"
+        }
+        .into();
+        return result;
+    };
+    result.label = format!("{} is browsing your library", v.name);
+    let Some(view) = &v.view else {
+        return result;
+    };
+    let b = &view.browse;
+    let title = b.parent_id.as_ref().and_then(|_| v.offers.location(b).ok());
+    let location = if b.home {
+        "Home"
+    } else if b.unwatched {
+        "Unwatched"
+    } else if let Some(title) = title.as_deref() {
+        title
+    } else {
+        match b.category {
+            1 => "Movies",
+            2 => "Shows",
+            3 => "Anime",
+            _ => "All titles",
+        }
+    };
+    result.label = format!("{} · {location}", v.name);
+    if !b.query.is_empty() {
+        result.label.push_str(" · ");
+        result.label.push_str(&b.query);
+    }
+    let Some(f) = follow else {
+        result.button = Some(format!("Follow {}", v.name));
+        return result;
+    };
+    result.loading = !b.home && f.ids.is_none();
+    if !b.home
+        && let Some(ids) = &f.ids
+    {
+        result.mirror = Some(Mirror {
+            ids: ids.clone(),
+            query: b.query.clone(),
+            category: b.category,
+            series: b.parent_id.clone(),
+            season: b.parent_id.as_ref().and(b.season),
+            selected: view.selected_id.clone(),
+            hovered: view.hovered_id.clone(),
+            fraction: view.scroll_fraction as f32,
+            pointer: f.pointer.as_ref().map(|p| Cursor {
+                grid: (p.x, p.y),
+                card: p.card_id.clone().map(|id| (id, p.card_x, p.card_y)),
+            }),
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn following_is_opt_in_and_private_view_does_not_move_to_a_new_visitor() {
+        let mut visitor = Visitor {
+            id: "guest".into(),
+            name: "Alex".into(),
+            view: Some(View {
+                loaded_count: 1,
+                scroll_fraction: 0.8,
+                hovered_id: Some("movie".into()),
+                browse: Browse {
+                    query: "Harbor".into(),
+                    category: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            offers: catalog::Offers::new(vec![]),
+        };
+        let follow = Follow {
+            peer: visitor.id.clone(),
+            name: visitor.name.clone(),
+            ids: Some(vec!["movie".into()].into()),
+            task: None,
+            pointer: Some(Pointer {
+                x: 0.5,
+                y: 0.25,
+                ..Default::default()
+            }),
+            view: visitor.view.clone(),
+        };
+        let ready = activity(true, Some(&visitor), None);
+        assert_eq!(ready.label, "Alex · Movies · Harbor");
+        assert_eq!(ready.button.as_deref(), Some("Follow Alex"));
+        assert!(ready.mirror.is_none());
+        let shown = activity(true, Some(&visitor), Some(&follow))
+            .mirror
+            .unwrap();
+        assert_eq!(shown.fraction, 0.8);
+        assert_eq!(shown.hovered.as_deref(), Some("movie"));
+        assert_eq!(shown.pointer.unwrap().grid, (0.5, 0.25));
+        let waiting = activity(true, None, Some(&follow));
+        assert_eq!(waiting.button.as_deref(), Some("Stop following"));
+        assert!(waiting.mirror.is_none() && waiting.following);
+        visitor.view.as_mut().unwrap().browse.home = true;
+        assert!(
+            activity(true, Some(&visitor), Some(&follow))
+                .mirror
+                .is_none()
+        );
+        visitor.view.as_mut().unwrap().browse.home = false;
+        visitor.id = "different".into();
+        assert!(
+            activity(true, Some(&visitor), Some(&follow))
+                .mirror
+                .is_none()
+        );
+        assert!(activity(false, None, None).button.is_none());
     }
 }

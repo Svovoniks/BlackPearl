@@ -181,6 +181,13 @@ impl Rooms {
     }
 
     pub(in crate::rooms) fn save_voice_level(&mut self) {
+        let found = *self.voice_control.shared.echo_found.lock().unwrap();
+        if let Some(found) = found {
+            let value = if found { "true" } else { "false" };
+            if self.setting("voiceEchoFound") != value {
+                self.write("voiceEchoFound", value);
+            }
+        }
         let saved = self
             .voice_control
             .shared
@@ -197,6 +204,7 @@ impl Rooms {
     pub(in crate::rooms) fn voice_devices(&mut self, _cx: &mut Context<Self>) -> Devices {
         self.save_voice_level();
         let shared = Arc::new(Shared::default());
+        *shared.echo_found.lock().unwrap() = self.setting("voiceEchoFound").parse().ok();
         let transmit = Transmit {
             ptt: self.setting("voicePushToTalk") == "true",
             always: self.setting("voiceAlwaysOn") == "true",

@@ -522,7 +522,7 @@ impl Catalog {
             .collect()
     }
 
-    fn card(&self, members: Vec<usize>, level: Level) -> Card {
+    pub(super) fn card(&self, members: Vec<usize>, level: Level) -> Card {
         let items = &self.items;
         let main = members[0];
         let m = &items[main];
@@ -741,6 +741,61 @@ impl Catalog {
             .filter(|&i| self.items[i].available && !self.items[i].is_virtual)
             .collect()
     }
+    /// Build the item's location even when opened straight from Home or
+    /// Search. Back still returns to the previous page and scroll offset.
+    pub fn trail(&self, loc: &Location) -> Vec<(String, Location)> {
+        let detail = loc
+            .detail
+            .as_ref()
+            .and_then(|id| self.by_id.get(id))
+            .map(|&i| &self.items[i]);
+        let mut at = Location::new(loc.page);
+        at.search = loc.search.clone();
+        at.category = loc.category;
+        if let Some(m) = detail {
+            at.page = if m.is_music() {
+                BrowsePage::Music
+            } else {
+                BrowsePage::Library
+            };
+            at.category = if m.is_virtual && loc.category == Category::Missing {
+                Category::Missing
+            } else if !m.is_virtual && !m.available {
+                Category::Unavailable
+            } else {
+                Category::for_kind(&m.kind)
+            };
+        }
+        let label = if at.page == BrowsePage::Library {
+            at.category.label()
+        } else {
+            at.page.label()
+        };
+        let mut levels = vec![(label.to_owned(), at.clone())];
+        let id = match detail {
+            Some(m) => m.series.as_ref().map(|_| &m.id),
+            None => loc.series.as_ref(),
+        };
+        if let Some((id, card)) = id.and_then(|id| self.title(id).map(|c| (id, c))) {
+            at.series = Some(id.clone());
+            levels.push((card.title.clone(), at.clone()));
+            let season = detail.map(|m| m.season.unwrap_or(-1)).or(loc.season);
+            if let Some(s) = season.filter(|_| !self.items[card.main].is_music()) {
+                at.season = Some(s);
+                let extras = card
+                    .members
+                    .iter()
+                    .map(|&i| &self.items[i])
+                    .filter(|m| m.season.unwrap_or(-1) == s)
+                    .all(|m| m.is_bonus);
+                levels.push((season_name(s, extras), at));
+            }
+        }
+        if let Some(m) = detail {
+            levels.push((m.episode_display_title(), loc.clone()));
+        }
+        levels
+    }
     pub fn browse(&self, loc: &Location) -> Vec<Card> {
         if let Some(series) = loc.series.as_deref().and_then(|s| self.title(s)) {
             if self.items[series.main].is_music() {
@@ -931,6 +986,32 @@ mod tests {
             matched: true,
             ..Default::default()
         }
+    }
+    #[test]
+    fn detail_trail_uses_the_media_hierarchy_even_when_opened_from_home() {
+        let mut film = ep("film", "", 1, 1);
+        film.kind = "Movie".into();
+        film.series = None;
+        film.episode = None;
+        film.season = None;
+        let mut missing = ep("missing", "Next", 2, 1);
+        missing.is_virtual = true;
+        let db = Catalog::new(vec![film, ep("pilot", "Harbour", 1, 1), missing]);
+        let mut loc = Location::new(BrowsePage::Home);
+        loc.detail = Some("film".into());
+        let trail = db.trail(&loc);
+        assert_eq!(trail[0].0, "Movies");
+        assert_eq!(trail[0].1.page, BrowsePage::Library);
+        assert_eq!(db.browse(&trail[0].1).len(), 1);
+        loc.detail = Some("pilot".into());
+        let trail = db.trail(&loc);
+        assert_eq!(trail[0].0, "Shows");
+        assert_eq!(trail[1].0, "Harbour");
+        assert_eq!(trail[2].0, "Season 1");
+        assert_eq!(db.browse(&trail[2].1)[0].level, Level::File);
+        loc.detail = Some("missing".into());
+        loc.category = Category::Missing;
+        assert_eq!(db.trail(&loc)[0].0, "Missing");
     }
     #[test]
     fn search_requires_one_matching_file_and_preserves_episode_counts() {

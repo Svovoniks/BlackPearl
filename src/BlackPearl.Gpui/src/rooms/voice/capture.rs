@@ -62,6 +62,15 @@ impl Capture {
         })
     }
 
+    pub(crate) fn process_echo(
+        &mut self,
+        echo: &mut super::Echo,
+        frame: &mut Frame,
+        mode: super::Processing,
+    ) {
+        echo.process(frame, mode, &mut self.processor);
+    }
+
     fn send(&mut self, frame: &Frame, flags: u8, sink: &mut impl FnMut(&[u8])) {
         let mut packet = [0; 605];
         packet[0] = 1;

@@ -43,6 +43,19 @@ if [[ -n $media ]]; then
         done < scripts/gpui-tessdata.sha256
         cp src/BlackPearl.Desktop/Models/LICENSE-tesseract.txt "$stage/app/media-licenses/"
     fi
+    if [[ -f $media/libwebrtc-apm.so ]]; then
+        echo "18f83de645f06a991e650bbb4549f6e01f323132f287bb6c42f11b2c9e11cc25  $media/libwebrtc-apm.so" | sha256sum --check
+        cp "$media/libwebrtc-apm.so" "$stage/app/"
+        cp src/BlackPearl.Desktop/Models/LICENSE-webrtc.txt "$stage/app/media-licenses/"
+    fi
+    if [[ -f $media/silero_vad.onnx ]]; then
+        echo "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  $media/silero_vad.onnx" | sha256sum --check
+        echo "a96f132e5eb5ca04e23a7d2fc1078fb95aa591e8d71d0f237702ece3a1e0f4ea  $media/libonnxruntime.so" | sha256sum --check
+        echo "086ec1d5388f64153d9c63470d126693db9a182c8ce236d3a1119068471b8a0d  $media/libonnxruntime_providers_shared.so" | sha256sum --check
+        cp "$media/silero_vad.onnx" "$stage/app/Models/"
+        cp "$media/libonnxruntime.so" "$media/libonnxruntime_providers_shared.so" "$stage/app/"
+        cp "$media/"{LICENSE,NOTICE}-onnxruntime.txt src/BlackPearl.Desktop/Models/LICENSE-silero.txt "$stage/app/media-licenses/"
+    fi
     for filter in rnnoise deepfilter; do
         file="lib$filter.so"
         [[ -f $media/$file ]] || continue

@@ -1,15 +1,6 @@
 use super::*;
 use crate::theme::{DISPLAY_FONT, icon};
 
-fn cursor(t: Theme) -> Div {
-    div()
-        .absolute()
-        .size(px(12.))
-        .rounded_full()
-        .bg(t.accent)
-        .border_2()
-        .border_color(t.ink)
-}
 fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }
@@ -64,26 +55,6 @@ fn tab(b: &Browse) -> &'static str {
 impl Rooms {
     fn guest_header(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        if let Some(follow) = &self.guest.follow {
-            let location = self.page.as_ref().map_or("", |p| p.location.as_str());
-            return row()
-                .flex_none()
-                .w_full()
-                .mb(px(14.))
-                .gap(px(12.))
-                .child(serif(format!("Following {}", follow.name), 20., t.ink).truncate())
-                .child(
-                    text(location.to_string(), 14., t.muted)
-                        .min_w_0()
-                        .flex_1()
-                        .truncate(),
-                )
-                .child(
-                    action("stop-following", t)
-                        .child("Stop following")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_catalog(cx))),
-                );
-        }
         let detail = self.guest.detail.is_some();
         let nested = detail || !self.guest.history.is_empty();
         let mut header = row()
@@ -325,18 +296,11 @@ impl Rooms {
         } else {
             (168., 248.)
         };
-        let followed = self.guest.follow.as_ref();
-        let hovered = followed
-            .and_then(|f| f.view.as_ref())
-            .and_then(|v| v.hovered_id.as_ref())
-            == Some(&card.id);
-        let pointer = followed
-            .and_then(|f| f.pointer.as_ref())
-            .filter(|p| p.card_id.as_ref() == Some(&card.id));
         col()
             .id(("guest-card", index))
             .relative()
-            .when(followed.is_none(), |d| d.tab_stop(true).cursor_pointer())
+            .tab_stop(true)
+            .cursor_pointer()
             .flex_none()
             .w(px(w + 12.))
             .h(px(if home {
@@ -349,11 +313,8 @@ impl Rooms {
             .mr(px(if home { 2. } else { 14. }))
             .p(px(6.))
             .rounded(px(12.))
-            .when(followed.is_none(), |d| {
-                d.hover(move |s| s.bg(t.surface))
-                    .focus_visible(move |s| s.bg(t.hover))
-            })
-            .when(hovered, |d| d.bg(t.accent_soft))
+            .hover(move |s| s.bg(t.surface))
+            .focus_visible(move |s| s.bg(t.hover))
             .child(self.guest_frame(card, w, h))
             .child(
                 text(card.title.clone(), if home { 13. } else { 14. }, t.ink)
@@ -369,23 +330,10 @@ impl Rooms {
                     .truncate()
                     .mx(px(2.)),
             )
-            .when_some(pointer, |d, p| {
-                d.child(
-                    cursor(t)
-                        .left(px(p.card_x * (w + 12.) - 6.))
-                        .top(px(p.card_y * (h + 64.) - 6.)),
-                )
-            })
-            .when(followed.is_none(), |d| {
-                d.on_hover(
-                    cx.listener(move |this, enter: &bool, _, cx| {
-                        this.guest_hover(index, *enter, cx)
-                    }),
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.activate_card(index, window, cx)),
-                )
-            })
+            .on_hover(
+                cx.listener(move |this, enter: &bool, _, cx| this.guest_hover(index, *enter, cx)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.activate_card(index, window, cx)))
     }
     fn guest_details(&self, c: &Card, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -425,42 +373,40 @@ impl Rooms {
                     .mb(px(10.)),
             )
             .child(text(metadata, 14., t.muted).mb(px(24.)))
-            .when(!self.following(), |d| {
-                d.child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            primary("guest-watch", t)
-                                .px(px(20.))
-                                .child(icon(0xf5b0, 14., t.accent))
-                                .child(label)
-                                .when(!self.guest.watching, |s| {
-                                    s.on_click(cx.listener(|this, _, _, cx| this.play_guest(cx)))
-                                }),
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        primary("guest-watch", t)
+                            .px(px(20.))
+                            .child(icon(0xf5b0, 14., t.accent))
+                            .child(label)
+                            .when(!self.guest.watching, |s| {
+                                s.on_click(cx.listener(|this, _, _, cx| this.play_guest(cx)))
+                            }),
+                    )
+                    .when(self.host_queues().is_some(), |row| {
+                        row.child(
+                            action_base("guest-queue", t)
+                                .px(px(16.))
+                                .bg(t.elevated)
+                                .map(t.pebble(false, true))
+                                .child(icon(0xe710, 13., t.ink))
+                                .child("Add to queue")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.host_queues().is_some()
+                                        && let Some(card) = this
+                                            .guest
+                                            .detail
+                                            .and_then(|i| this.page.as_ref()?.entries.get(i))
+                                    {
+                                        cx.emit(RoomEvent::AddToHostQueue(card.id.clone()));
+                                    }
+                                })),
                         )
-                        .when(self.host_queues().is_some(), |row| {
-                            row.child(
-                                action_base("guest-queue", t)
-                                    .px(px(16.))
-                                    .bg(t.elevated)
-                                    .map(t.pebble(false, true))
-                                    .child(icon(0xe710, 13., t.ink))
-                                    .child("Add to queue")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.host_queues().is_some()
-                                            && let Some(card) = this
-                                                .guest
-                                                .detail
-                                                .and_then(|i| this.page.as_ref()?.entries.get(i))
-                                        {
-                                            cx.emit(RoomEvent::AddToHostQueue(card.id.clone()));
-                                        }
-                                    })),
-                            )
-                        }),
-                )
-            })
+                    }),
+            )
             .when_some(self.guest.notice.clone(), |d, n| {
                 d.child(text(n, 14., t.muted).mt(px(12.)))
             })
@@ -589,27 +535,6 @@ impl Rooms {
         let wide = page.entries.first().is_some_and(|c| c.level == "episode");
         let columns = follow::columns(self.guest.width, wide);
         let rows = page.entries.len().div_ceil(columns);
-        let background_pointer = self
-            .guest
-            .follow
-            .as_ref()
-            .and_then(|follow| follow.pointer.as_ref())
-            .filter(|p| {
-                // When the two windows fit different numbers of columns, the
-                // guest's card may be off screen here. Fall back to the grid.
-                let Some(id) = &p.card_id else { return true };
-                let handle = self.guest.scroll.0.borrow().base_handle.clone();
-                let h = if wide { 296. } else { 330. };
-                let top = -f32::from(handle.offset().y);
-                let first = (top / h).floor() as usize * columns;
-                let last = ((top + self.guest.height) / h).ceil() as usize * columns;
-                !page
-                    .entries
-                    .iter()
-                    .skip(first)
-                    .take(last.saturating_sub(first))
-                    .any(|c| &c.id == id)
-            });
         div()
             .id("guest-grid")
             .on_hover(cx.listener(|this, entered: &bool, _, cx| {
@@ -652,30 +577,13 @@ impl Rooms {
                 .track_scroll(&self.guest.scroll)
                 .size_full(),
             )
-            .when_some(background_pointer, |d, p| {
-                d.child(cursor(self.theme).left(relative(p.x)).top(relative(p.y)))
-            })
             .into_any_element()
     }
     pub(in crate::rooms) fn guest_view(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let weak = cx.weak_entity();
         let width = self.guest.width;
-        let height = self.guest.height;
-        let scroll = self
-            .guest
-            .follow
-            .as_ref()
-            .is_some_and(|f| f.scroll.is_some())
-            && self.guest.detail.is_none()
-            && self.page.is_some();
         let main = match self.page.as_ref() {
-            None if self.following() && self.browser.is_none() => text(
-                "Following continues when they return to your library.",
-                14.,
-                t.muted,
-            )
-            .into_any_element(),
             None => text("Loading library…", 14., t.muted).into_any_element(),
             Some(p) if p.entries.is_empty() => text(
                 "No matching titles. Try another search or category.",
@@ -687,9 +595,7 @@ impl Rooms {
                 self.guest_details(c, cx)
             }
             Some(page)
-                if !self.following()
-                    && self.location.home
-                    && page.entries.iter().any(|c| c.home_section.is_some()) =>
+                if self.location.home && page.entries.iter().any(|c| c.home_section.is_some()) =>
             {
                 self.guest_home(page, cx)
             }
@@ -754,26 +660,13 @@ impl Rooms {
                 )
             })
             .on_children_prepainted(move |children, _, cx| {
-                if scroll {
-                    let weak = weak.clone();
-                    cx.defer(move |cx| {
-                        let _ = weak.update(cx, |this, cx| this.apply_scroll(cx));
-                    });
-                }
                 if let Some(bound) = children.first() {
                     let actual = f32::from(bound.size.width);
-                    let grid_height = children.get(1).map_or(0., |b| f32::from(b.size.height));
-                    if actual > 0.
-                        && ((width - actual).abs() > 0.5 || (height - grid_height).abs() > 0.5)
-                    {
+                    if actual > 0. && (width - actual).abs() > 0.5 {
                         let weak = weak.clone();
                         cx.defer(move |cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.guest.width = actual;
-                                this.guest.height = grid_height;
-                                // Reapply the guest's percentage once the new number
-                                // of rows and the new viewport have both been laid out.
-                                this.place_mirror(cx);
                                 cx.notify();
                             });
                         });

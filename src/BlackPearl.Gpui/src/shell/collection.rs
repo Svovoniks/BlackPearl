@@ -18,18 +18,38 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_snapshot(initial, file, true, window, cx);
+    }
+
+    fn load_snapshot(
+        &mut self,
+        initial: bool,
+        file: Option<PathBuf>,
+        backfill: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.load_revision += 1;
         let revision = self.load_revision;
         let db = self.library.clone();
-        let load = cx
-            .background_executor()
-            .spawn(async move { anyhow::Ok((db.all()?, db.folders()?, setting(&db, "rooms"))) });
+        let load = cx.background_executor().spawn(async move {
+            let items = db.all()?;
+            let missing = if backfill {
+                items
+                    .iter()
+                    .filter_map(MediaItem::missing_headers)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            anyhow::Ok((items, db.folders()?, setting(&db, "rooms"), missing))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let snapshot = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
                     match snapshot {
-                        Ok((items, folders, rooms)) => {
+                        Ok((items, folders, rooms, missing)) => {
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
                             let welcome = folders.is_empty()
@@ -47,6 +67,9 @@ impl Shell {
                             );
                             if initial {
                                 s.status = s.library_status.clone();
+                            }
+                            if !missing.is_empty() {
+                                s.backfill_headers(missing, window, cx);
                             }
                             s.items = items;
                             s.browse
@@ -67,6 +90,47 @@ impl Shell {
                     s.open_path(path, window, cx)
                 }
             });
+        })
+        .detach();
+    }
+
+    // Probe in small batches after the initial library has rendered. A
+    // newer snapshot or a closed window cancels the rest of this pass.
+    fn backfill_headers(
+        &self,
+        missing: Vec<crate::library::HeaderProbe>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.load_revision;
+        let library = self.library.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut changed = false;
+            for chunk in missing.chunks(8) {
+                if !this
+                    .update(cx, |s, _| s.load_revision == revision && s.scan.is_none())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                let library = library.clone();
+                let batch = chunk.to_vec();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { library.backfill_headers(&batch) })
+                    .await;
+                match result {
+                    Ok(count) => changed |= count > 0,
+                    Err(_) => break,
+                }
+            }
+            if changed {
+                let _ = this.update_in(cx, |s, w, cx| {
+                    if revision == s.load_revision {
+                        s.load_snapshot(false, None, false, w, cx);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -330,6 +394,17 @@ impl Shell {
                         });
                     })
                     .detach();
+                }
+            }
+            FindSubtitles(id) => {
+                if let Some(item) = self
+                    .item(id)
+                    .filter(|m| m.available && !m.is_virtual && !m.is_music())
+                {
+                    let path = std::path::PathBuf::from(&item.path);
+                    self.dialog = true;
+                    self.lookup
+                        .update(cx, |lookup, cx| lookup.subtitles(path, window, cx));
                 }
             }
             FixMatch(id) => {

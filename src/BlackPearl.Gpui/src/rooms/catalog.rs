@@ -351,7 +351,7 @@ impl Offers {
             paths,
         })
     }
-    fn location(&self, b: &Browse) -> Result<String> {
+    pub(super) fn location(&self, b: &Browse) -> Result<String> {
         ensure!(
             b.category <= 3 && b.page <= 100000 && b.query.encode_utf16().count() <= 100,
             "Invalid library search."

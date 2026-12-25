@@ -959,7 +959,7 @@ impl Render for Rooms {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(debug_assertions)]
         self.open_guest_fixture(cx);
-        if self.viewing.is_some() || self.following() {
+        if self.viewing.is_some() {
             return self.guest_view(cx);
         }
         self.poll_presence(cx);
@@ -1041,10 +1041,20 @@ impl Render for Rooms {
                         .when(b.view.is_some(), |d| {
                             d.child(self.button(
                                 "follow-guest",
-                                "Follow",
+                                if self.following() {
+                                    "Stop following"
+                                } else {
+                                    "Follow"
+                                },
                                 false,
                                 cx,
-                                |this, _, cx| this.follow_guest(cx),
+                                |this, _, cx| {
+                                    if this.following() {
+                                        this.stop_following(cx)
+                                    } else {
+                                        cx.emit(crate::browse::guest::LibraryAction::Follow)
+                                    }
+                                },
                             ))
                         })
                         .child(self.button(

@@ -80,6 +80,58 @@ pub(crate) fn subtitle_language(file: &Path) -> Option<&'static str> {
     None
 }
 
+fn is_subtitle(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "idx"
+            | "sub"
+            | "srt"
+            | "ssa"
+            | "ass"
+            | "smi"
+            | "utf"
+            | "utf8"
+            | "utf-8"
+            | "rt"
+            | "aqt"
+            | "txt"
+            | "usf"
+            | "jss"
+            | "cdg"
+            | "psb"
+            | "mpsub"
+            | "mpl2"
+            | "pjs"
+            | "dks"
+            | "stl"
+            | "vtt"
+            | "sbv"
+            | "ttml"
+    )
+}
+
+pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return vec![];
+    };
+    let prefix = normalized(stem(file));
+    let mut files = Vec::new();
+    for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if is_subtitle(&path)
+                && normalized(stem(&path)).starts_with(&prefix)
+                && !(extension(&path) == "sub" && path.with_extension("idx").is_file())
+                && entry.file_type().is_ok_and(|ty| ty.is_file())
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 #[derive(Default)]
 pub(super) struct Sidecars(HashMap<PathBuf, Vec<(String, Option<&'static str>)>>);
 
@@ -92,33 +144,7 @@ impl Sidecars {
             let mut names = Vec::new();
             for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
                 for path in files.entries(&folder) {
-                    if matches!(
-                        extension(path).as_str(),
-                        "idx"
-                            | "sub"
-                            | "srt"
-                            | "ssa"
-                            | "ass"
-                            | "smi"
-                            | "utf"
-                            | "utf8"
-                            | "utf-8"
-                            | "rt"
-                            | "aqt"
-                            | "txt"
-                            | "usf"
-                            | "jss"
-                            | "cdg"
-                            | "psb"
-                            | "mpsub"
-                            | "mpl2"
-                            | "pjs"
-                            | "dks"
-                            | "stl"
-                            | "vtt"
-                            | "sbv"
-                            | "ttml"
-                    ) {
+                    if is_subtitle(path) {
                         names.push((normalized(stem(path)), subtitle_language(path)));
                     }
                 }
@@ -286,7 +312,7 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
     }
 }
 
-/// Probe newly discovered media on the scan thread only. Restrict ffprobe to
+/// Probe local media on the scan or backfill worker. Restrict ffprobe to
 /// local containers and files, never playlist URLs or network protocols.
 pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
     if item.file_size.unwrap_or_default() < 512 {
@@ -308,7 +334,7 @@ pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
             "-of",
             "json",
             "-show_entries",
-            "format=duration:stream=index,codec_type,width,height:stream_tags=language",
+            "format=duration:stream=index,codec_type,width,height:stream_tags=language:stream_disposition=attached_pic",
             "-i",
         ])
         .arg(&item.path)
@@ -332,9 +358,15 @@ pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
     for stream in data["streams"].as_array()? {
         let prefix = match stream["codec_type"].as_str() {
             Some("video") => {
-                if item.file_video_width.is_none() {
-                    item.file_video_width = stream["width"].as_i64().map(|n| n as i32);
-                    item.file_video_height = stream["height"].as_i64().map(|n| n as i32);
+                if item.file_video_width.is_none()
+                    && stream["disposition"]["attached_pic"].as_i64() != Some(1)
+                    && let (Some(width), Some(height)) =
+                        (stream["width"].as_i64(), stream["height"].as_i64())
+                    && width > 0
+                    && height > 0
+                {
+                    item.file_video_width = Some(width.min(i32::MAX as i64) as i32);
+                    item.file_video_height = Some(height.min(i32::MAX as i64) as i32);
                 }
                 continue;
             }
@@ -349,5 +381,8 @@ pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
         let id = stream["index"].as_i64()?;
         encoded.push(format!("{prefix}{id}={lang}"));
     }
+    // A readable container with no video is different from an offline file.
+    item.file_video_width.get_or_insert(0);
+    item.file_video_height.get_or_insert(0);
     Some(encoded.join(";"))
 }

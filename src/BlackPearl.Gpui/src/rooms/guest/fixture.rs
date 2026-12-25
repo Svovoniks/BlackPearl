@@ -22,6 +22,10 @@ pub(super) fn library() -> Option<Arc<catalog::Offers>> {
     {
         return None;
     }
+    Some(catalog::Offers::new(items()))
+}
+
+fn items() -> Vec<MediaItem> {
     let mut items = vec![];
     for (i, title) in [
         "Amber Island",
@@ -72,7 +76,7 @@ pub(super) fn library() -> Option<Arc<catalog::Offers>> {
             }
         }
     }
-    Some(catalog::Offers::new(items))
+    items
 }
 pub(super) fn posters(page: &mut Page) {
     for c in &mut page.entries {
@@ -107,6 +111,10 @@ pub(super) fn posters(page: &mut Page) {
     }
 }
 impl Rooms {
+    pub(crate) fn follow_fixture(&self) -> Option<Vec<MediaItem>> {
+        (self.guest.fixture.is_some() && self.browser.is_some() && self.sender.is_none())
+            .then(items)
+    }
     pub(in crate::rooms) fn open_guest_fixture(&mut self, cx: &mut Context<Self>) {
         if self.guest.fixture.is_some() && !self.guest.opened && self.sender.is_none() {
             self.guest.opened = true;
@@ -209,18 +217,67 @@ impl Rooms {
                     }
                     return;
                 }
+                // The owner is a second participant, independent of the streamer.
+                // Include a live selection so the actual Permissions route can be tested.
+                let id = "follow-preview".to_string();
+                let code = "0".repeat(24);
+                self.saved = vec![Saved {
+                    id: id.clone(),
+                    name: "Film club".into(),
+                    server: String::new(),
+                    code: code.clone(),
+                    host_key: None,
+                }];
+                self.selected = 0;
+                self.active = Some(id.clone());
+                self.details.insert(
+                    id,
+                    Details {
+                        share: true,
+                        ..Default::default()
+                    },
+                );
+                self.roster.people.push(protocol::Person {
+                    id: "synthetic-local".into(),
+                    name: "Local".into(),
+                    approved: true,
+                    ..Default::default()
+                });
+                self.joined = Some(Welcome {
+                    room: code,
+                    peer: "synthetic-local".into(),
+                    host: false,
+                    owner: false,
+                    host_key: None,
+                    guest_key: None,
+                    ice_servers: vec![],
+                    force_relay: false,
+                });
                 self.browser = Some(catalog::Visitor {
                     id: "synthetic-guest-owner".into(),
                     name: "Alex".into(),
                     view: Some(catalog::View {
+                        browse: match mode.as_str() {
+                            "search" => Browse {
+                                query: "light".into(),
+                                category: 1,
+                                ..Default::default()
+                            },
+                            "season" => Browse {
+                                parent_id: Some("Show-1-1".into()),
+                                season: Some(1),
+                                ..Default::default()
+                            },
+                            _ => Browse::default(),
+                        },
                         loaded_count: 16,
                         scroll_fraction: if mode == "scrolled" { 0.55 } else { 0. },
                         hovered_id: Some("movie-1".into()),
                         selected_id: (mode == "details").then(|| "movie-0".into()),
-                        ..Default::default()
                     }),
                     offers: self.guest.fixture.clone().unwrap(),
                 });
+                cx.notify();
                 return;
             }
             self.host_queues = Some(serde_json::json!({

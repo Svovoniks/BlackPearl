@@ -251,14 +251,15 @@ impl Browse {
             .shadow(t.slab())
             .w(bounds.size.width)
             .h(bounds.size.height)
-            .on_mouse_down_out(
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+            .on_mouse_down_out(cx.listener(
+                move |this, event: &gpui::MouseDownEvent, window, cx| {
                     if !other.is_some_and(|rect| rect.contains(&event.position)) {
+                        crate::input::dismiss_context_click(event, window, cx);
                         this.menu = None;
                         cx.notify();
                     }
-                }),
-            )
+                },
+            ))
             .child(list);
         deferred(anchored().position(bounds.origin).child(frame)).into_any_element()
     }

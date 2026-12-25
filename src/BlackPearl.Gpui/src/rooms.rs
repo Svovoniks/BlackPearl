@@ -5,6 +5,7 @@ mod catalog;
 mod conversion;
 mod guest;
 mod media;
+pub(crate) use media::SwitchLead;
 mod notices;
 mod peer;
 mod protocol;
@@ -36,6 +37,7 @@ pub enum RoomEvent {
         title: String,
         position_ms: i64,
         playing: bool,
+        prepared: Option<SwitchLead>,
     },
     Sync {
         position_ms: i64,
@@ -313,9 +315,6 @@ impl Rooms {
         }
     }
     pub(crate) fn guest_title(&self) -> Option<String> {
-        if self.following() {
-            return Some("Your library".into());
-        }
         let id = self.viewing.as_deref()?;
         Some(self.roster.people.iter().find(|p| p.id == id).map_or_else(
             || "Shared library".to_string(),
@@ -688,7 +687,7 @@ impl Rooms {
     }
     pub fn on_open_queues(&mut self, cx: &mut Context<Self>) {
         self.presence_task = None;
-        if self.host_queues().is_none() {
+        if self.host_queues().is_none() && self.viewing.is_some() {
             self.close_catalog(cx);
         }
     }
@@ -701,7 +700,9 @@ impl Rooms {
     }
     pub fn on_leave(&mut self, cx: &mut Context<Self>) {
         self.presence_task = None;
-        self.close_catalog(cx);
+        if self.viewing.is_some() {
+            self.close_catalog(cx);
+        }
     }
     fn poll_presence(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
@@ -1055,6 +1056,16 @@ impl Rooms {
                 self.state = *state;
                 self.sharing.retain(|id| self.roster.permitted(id));
                 if self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| !self.roster.permitted(&b.id))
+                {
+                    self.browser = None;
+                }
+                if self.following() {
+                    self.sync_mirror(cx);
+                }
+                if self
                     .viewing
                     .as_ref()
                     .is_some_and(|id| !self.roster.permitted(id))
@@ -1147,7 +1158,7 @@ impl Rooms {
                     }
                 }
             }
-            Update::Open(source, media, position_ms, playing) => {
+            Update::Open(source, media, position_ms, playing, prepared) => {
                 self.player_ready = false;
                 self.duration_ms = 0;
                 self.seek_task = None;
@@ -1194,6 +1205,7 @@ impl Rooms {
                     title: media.title,
                     position_ms,
                     playing,
+                    prepared,
                 });
             }
             Update::Voice(joined, muted) => {
@@ -1233,11 +1245,15 @@ impl Rooms {
     }
     fn share_library(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.catalog_task = None;
-        if !enabled && self.following() {
-            self.close_catalog(cx);
-        }
         if !enabled {
-            self.send(Command::Share(None), cx);
+            self.stop_following(cx);
+            self.browser = None;
+            if self.sender.is_some() {
+                self.send(Command::Share(None), cx);
+            }
+            return;
+        }
+        if self.sender.is_none() {
             return;
         }
         let library = self.library.clone();

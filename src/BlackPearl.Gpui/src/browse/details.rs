@@ -1,12 +1,63 @@
 use super::*;
 
-fn languages(codes: &[String]) -> String {
-    codes
-        .iter()
-        .map(|code| search::language(code))
-        .collect::<Vec<_>>()
-        .join(", ")
+// WPF sizes the frame to the scaled image. Its 230 × 340 box is only
+// visible when there is no artwork.
+fn poster_size(image: Option<(i32, i32)>, available: f32) -> (f32, f32) {
+    let Some((w, h)) = image.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (230., 340.);
+    };
+    let (w, h) = (w as f32, h as f32);
+    let scale = (available.clamp(230., 400.) / w).min(345. / h);
+    (w * scale, h * scale)
 }
+
+fn quality_label(w: i32, h: i32) -> Option<&'static str> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // Account for films encoded without the letterbox bars.
+    Some(match i64::from(h).max((i64::from(w) * 9 + 15) / 16) {
+        4000.. => "8K",
+        2000.. => "4K",
+        1300.. => "QHD",
+        1000.. => "FHD",
+        700.. => "HD",
+        _ => "SD",
+    })
+}
+
+fn quality_plate(m: &MediaItem, t: Theme) -> Option<Div> {
+    if m.is_music() || m.is_virtual {
+        return None;
+    }
+    let label = quality_label(m.file_video_width?, m.file_video_height?)?;
+    let colors = match label {
+        "8K" => Some([(0xdcc6ff, 0xa283e0), (0x8e6bd0, 0x6a47ae)]),
+        "4K" => Some([(0xf8de80, 0xd6a73a), (0xd2a12c, 0xa47610)]),
+        "QHD" => Some([(0xd8e8f7, 0x97b7d4), (0x6f94ba, 0x4c7096)]),
+        "FHD" => Some([(0xf0f2f5, 0xafb7c0), (0x89929c, 0x5e6772)]),
+        "HD" => Some([(0xebb78c, 0xb3774a), (0xc27f4e, 0x93562b)]),
+        _ => None,
+    };
+    Some(
+        center()
+            .flex_none()
+            .rounded(px(4.))
+            .px(px(5.))
+            .h(px(19.))
+            .bg(t.muted)
+            .when_some(colors, |el, stops| {
+                let (top, bottom) = stops[usize::from(t.light)];
+                el.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(gpui::rgb(top), 0.),
+                    linear_color_stop(gpui::rgb(bottom), 1.),
+                ))
+            })
+            .child(text(label, 12., t.canvas).font_weight(FontWeight::BLACK)),
+    )
+}
+
 fn extension(m: &MediaItem) -> String {
     m.path
         .rsplit_once('.')
@@ -70,7 +121,12 @@ fn summary(m: &MediaItem) -> String {
     }
 }
 impl Browse {
-    pub(super) fn details(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn details(
+        &self,
+        i: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let m = &self.db.items[i];
         let film = m
@@ -96,18 +152,6 @@ impl Browse {
         if versions.len() > 1 {
             metadata.push(version_label(&self.db.items, i, &versions));
         }
-        if let (Some(w), Some(h)) = (m.file_video_width, m.file_video_height) {
-            let quality = if w >= 3800 || h >= 2100 {
-                "4K"
-            } else if w >= 1880 || h >= 1050 {
-                "1080p"
-            } else if w >= 1250 || h >= 700 {
-                "720p"
-            } else {
-                "SD"
-            };
-            metadata.push(quality.to_owned());
-        }
         let header = col()
             .flex_1()
             .min_w_0()
@@ -118,36 +162,27 @@ impl Browse {
             .child(
                 serif(m.episode_display_title(), 38., t.ink)
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(48.))
                     .mb(px(10.)),
             )
             .child(
-                text(
-                    metadata
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    14.,
-                    t.muted,
-                )
-                .mb(px(24.)),
+                row()
+                    .flex_wrap()
+                    .gap_x(px(11.))
+                    .child(text(
+                        metadata
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        14.,
+                        t.muted,
+                    ))
+                    .children(quality_plate(m, t))
+                    .mb(px(25.)),
             );
         let mut content = header;
-        if !m.is_music()
-            && (m.tracks_known || !m.audio_languages.is_empty() || !m.subtitle_languages.is_empty())
-        {
-            let audio = if m.audio_languages.is_empty() {
-                "Unknown".into()
-            } else {
-                languages(&m.audio_languages)
-            };
-            let subs = if !m.subtitle_languages.is_empty() {
-                languages(&m.subtitle_languages)
-            } else if m.has_subtitles {
-                "Unknown".into()
-            } else {
-                "None".into()
-            };
+        if let Some((audio, subs)) = self.inspector.tracks.clone() {
             content = content.child(
                 col()
                     .mt(px(-12.))
@@ -159,7 +194,30 @@ impl Browse {
                             row()
                                 .items_start()
                                 .child(semibold(label, 14., t.muted).w(px(82.)))
-                                .child(text(value, 14., t.muted).flex_1())
+                                .child(
+                                    row()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap_x(px(8.))
+                                        .child(text(value, 14., t.muted))
+                                        .when(label == "Subtitles", |row| {
+                                            row.child(
+                                                text("Find online", 14., t.accent)
+                                                    .id("detail-find-subtitles")
+                                                    .tab_index(0)
+                                                    .cursor_pointer()
+                                                    .underline()
+                                                    .focus_visible(crate::theme::keyboard_focus(
+                                                        t.accent,
+                                                    ))
+                                                    .on_click(self.emit(
+                                                        BrowseEvent::FindSubtitles(m.id.clone()),
+                                                        cx,
+                                                    )),
+                                            )
+                                        }),
+                                )
                         },
                     )),
             );
@@ -305,17 +363,19 @@ impl Browse {
             text(summary(m), 15., t.muted)
                 .max_w(px(720.))
                 .line_height(px(24.))
-                .mt(px(16.)),
+                .mt(px(22.)),
         );
-        let landscape = m.episode_poster.is_some() || m.generated_episode_poster.is_some();
-        let dims = if landscape && self.width > 850. {
-            (400., 225.)
-        } else if m.is_music() {
-            (230., 230.)
-        } else {
-            (230., 340.)
-        };
-        let poster = self.frame(episode_art(m), m.shown_title(), dims.0, dims.1, false);
+        let art = episode_art(m);
+        let image = art.and_then(|path| {
+            let resource = gpui::Resource::Path(PathBuf::from(path).into());
+            let size = window
+                .use_asset::<gpui::ImgResourceLoader>(&resource, cx)?
+                .ok()?
+                .size(0);
+            Some((size.width.0, size.height.0))
+        });
+        let dims = poster_size(image, self.width - 300.);
+        let poster = self.frame(art, m.shown_title(), dims.0, dims.1, true);
         let mut footer = col()
             .border_t_1()
             .border_color(t.line)
@@ -358,7 +418,7 @@ impl Browse {
                 col()
                     .max_w(px(1100.))
                     .mx_auto()
-                    .pr(px(8.))
+                    .pr(px(5.))
                     .pb(px(24.))
                     .child(self.crumbs(cx).mb(px(24.)))
                     .child(
@@ -371,5 +431,41 @@ impl Browse {
                     .child(footer),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poster_follows_real_artwork_instead_of_the_placeholder() {
+        for (source, expected) in [
+            (None, (230., 340.)),
+            (Some((0, 0)), (230., 340.)),
+            (Some((256, 256)), (345., 345.)),
+            (Some((600, 900)), (230., 345.)),
+            (Some((1920, 1080)), (400., 225.)),
+        ] {
+            assert_eq!(poster_size(source, 900.), expected);
+        }
+        assert_eq!(poster_size(Some((800, 400)), 300.), (300., 150.));
+    }
+
+    #[test]
+    fn plate_handles_widescreen_crops_and_failed_probes() {
+        for (w, h, expected) in [
+            (7680, 3200, "8K"),
+            (3840, 1600, "4K"),
+            (3440, 1440, "QHD"),
+            (1920, 800, "FHD"),
+            (1440, 1080, "FHD"),
+            (1280, 536, "HD"),
+            (640, 480, "SD"),
+        ] {
+            assert_eq!(quality_label(w, h), Some(expected));
+        }
+        assert!(quality_label(0, 1080).is_none());
+        assert!(quality_label(1920, 0).is_none());
     }
 }

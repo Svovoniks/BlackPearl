@@ -182,7 +182,7 @@ fn record(name: &str, out: &Device, settings: Transmit, state: &Arc<Test>) -> Re
         );
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(mut frame) => {
-                echo.process(&mut frame, settings.mode);
+                capture.process_echo(&mut echo, &mut frame, settings.mode);
                 recording.push(frame, settings, &mut capture, &mut decoder, state)?;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,

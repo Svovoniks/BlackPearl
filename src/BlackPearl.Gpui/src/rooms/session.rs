@@ -3,7 +3,7 @@
 use super::catalog::{Catalog, Offers};
 use super::{cache, conversion, queues};
 use super::{
-    media::{Bridge, Local},
+    media::{Bridge, Local, Switch, SwitchLead},
     peer::{self, Peer},
     protocol::*,
     voice::{Audio, Devices},
@@ -279,7 +279,7 @@ pub(super) enum Update {
     Catalog(String, Wire),
     Joined(Welcome),
     State(Box<Snapshot>, Box<Snapshot>, i64),
-    Open(String, Media, i64, bool),
+    Open(String, Media, i64, bool, Option<SwitchLead>),
     Stop,
     Status(String),
     Voice(bool, bool),
@@ -340,6 +340,8 @@ pub(super) async fn run(
         local: None,
         pending: None,
         bridge: None,
+        switch: None,
+        lead: Default::default(),
         buffers: Default::default(),
         microphone,
         audio: None,
@@ -379,6 +381,23 @@ pub(super) async fn run(
                     session.update(Update::Quality(prepared.class,prepared.notice,prepared.failed)).await?;
                     session.publish().await?;
                 }
+            },
+            start=async {
+                session.switch.as_mut().unwrap().wait(
+                    session.bridge.as_ref().unwrap(),
+                    session.state.playback.as_ref().unwrap(),
+                    &session.clock,
+                    &session.lead,
+                ).await
+            }, if session.switch.is_some()=>{
+                session.bridge = Some(session.switch.take().unwrap().bridge);
+                let playback = session.state.playback.as_ref().unwrap();
+                session.open_media(
+                    session.state.media.as_ref().unwrap(),
+                    start.unwrap_or_else(|| playback.target(session.clock.now())),
+                    playback.playing,
+                    start.map(|_| session.lead.clone()),
+                ).await?;
             },
             Some(event)=peers.recv()=>{
                 let id=event.peer.clone();
@@ -427,6 +446,8 @@ pub(super) struct Session {
     local: Option<Arc<Local>>,
     pending: Option<(Arc<Local>, i64, Instant)>,
     bridge: Option<Bridge>,
+    switch: Option<Switch>,
+    lead: SwitchLead,
     buffers: cache::Buffers,
     microphone: mpsc::Sender<Vec<u8>>,
     audio: Option<Audio>,
@@ -475,6 +496,7 @@ impl Session {
                 claimed: false,
             });
         }
+        self.switch = None;
         self.me = me;
         self.entry.key = self
             .me
@@ -732,6 +754,7 @@ impl Session {
                 });
                 self.attempts.retain(|id, _| self.roster.permitted(id));
                 if role_changed {
+                    self.switch = None;
                     self.local = None;
                     if self.restore.is_none() {
                         self.conversion = None;
@@ -910,6 +933,7 @@ impl Session {
         }
         let _ = self.tx.try_send(Update::Sharing(id.into(), false));
         if self.roster.host() == Some(id) {
+            self.switch = None;
             if let Some(bridge) = &self.bridge {
                 bridge.pipe.send_replace(None);
             }
@@ -1101,88 +1125,138 @@ impl Session {
     async fn apply(&mut self, state: Snapshot) -> Result<()> {
         let before = self.state.media.as_ref().map(|m| &m.id);
         let video_changed = state.media.as_ref().map(|m| &m.id) != before;
-        let new_stream = !self.me.host && state.stream != self.state.stream;
-        // A preparing announcement precedes the converter's first offer. It
-        // has no media ranges yet, so defer opening until the real offer.
-        let preparing = !self.me.host && state.stream.as_ref().is_some_and(|s| s.preparing);
-        let open =
-            !preparing && (video_changed || new_stream || self.me.host == self.bridge.is_some());
         if let Some(media) = &state.media {
-            let mut source = None;
+            let stream = state.stream.as_ref();
+            let preparing = !self.me.host && stream.is_some_and(|s| s.preparing);
+            // Compare with the source actually playing. A preparing offer or a
+            // withdrawn switch should never reopen an unchanged original.
+            if self.me.host
+                || state.playback.is_none()
+                || self
+                    .switch
+                    .as_ref()
+                    .is_some_and(|s| !s.bridge.matches(media, stream))
+            {
+                self.switch = None;
+            }
+            let mut open = if self.me.host {
+                video_changed || self.bridge.is_some()
+            } else {
+                !preparing
+                    && self.switch.is_none()
+                    && self
+                        .bridge
+                        .as_ref()
+                        .is_none_or(|b| !b.matches(media, stream))
+            };
             if open {
-                self.bridge = None;
                 if self.me.host {
-                    source = Some(
-                        self.local
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("No local video selected."))?
-                            .path
-                            .clone(),
-                    );
+                    self.bridge = None;
                 } else {
-                    let link = self.stream().and_then(|p| p.media.clone());
+                    // Share the live peer link across both bridges, including
+                    // upgrades to an isolated media channel during preparation.
+                    let pipe = self
+                        .bridge
+                        .as_ref()
+                        .map(|b| b.pipe.clone())
+                        .unwrap_or_else(|| {
+                            tokio::sync::watch::channel(self.stream().and_then(|p| p.media.clone()))
+                                .0
+                        });
                     let store = self
                         .buffers
-                        .open(&self.entry.cache_dir, media, state.stream.as_ref())
+                        .open(&self.entry.cache_dir, media, stream)
                         .await;
-                    let progress = Arc::new(cache::Progress::default());
-                    let bridge = Bridge::new(
-                        media.clone(),
-                        state.stream.clone(),
-                        link,
-                        store,
-                        progress.clone(),
-                    )
-                    .await?;
-                    self.update(Update::Buffer(progress)).await?;
-                    source = Some(bridge.source.clone());
-                    self.bridge = Some(bridge);
+                    let bridge =
+                        Bridge::new(media.clone(), state.stream.clone(), pipe, store).await?;
+                    if stream.is_some()
+                        && state.playback.is_some()
+                        && self
+                            .bridge
+                            .as_ref()
+                            .is_some_and(|b| b.matches(media, None) && b.ready())
+                    {
+                        self.switch = Some(Switch::new(bridge));
+                        open = false;
+                    } else {
+                        self.bridge = Some(bridge);
+                    }
                 }
             }
-            if !preparing && (open || self.state.media != state.media) {
-                if let Some(bridge) = &self.bridge {
-                    bridge
-                        .assets
-                        .send_replace(media.subtitles.clone().unwrap_or_default());
-                }
-                let assets = media
-                    .subtitles
-                    .iter()
-                    .flatten()
-                    .enumerate()
-                    .filter_map(|(i, sub)| {
-                        if !matches!(
-                            sub.extension.to_ascii_lowercase().as_str(),
-                            ".srt" | ".ass" | ".ssa" | ".sub"
-                        ) {
-                            return None;
-                        }
-                        let path = if let Some(bridge) = &self.bridge {
-                            bridge.subtitle_url(i, sub)
-                        } else {
-                            self.local.as_ref()?.subtitles.get(&sub.id)?.clone()
-                        };
-                        Some((sub.id.clone(), sub.title.clone(), path))
-                    })
-                    .collect();
-                self.update(Update::Assets(assets)).await?;
-            }
-            if let Some(source) = source {
+            if open {
                 let playback = state.playback.as_ref();
-                self.update(Update::Open(
-                    source,
-                    media.clone(),
+                self.open_media(
+                    media,
                     playback.map_or(0, |p| p.target(self.clock.now())),
                     playback.is_some_and(|p| p.playing),
-                ))
+                    None,
+                )
                 .await?;
+            } else if !preparing && self.state.media != state.media {
+                self.update_assets(media).await?;
             }
         } else if before.is_some() {
+            self.switch = None;
             self.bridge = None;
             self.update(Update::Stop).await?;
         }
         self.state = state;
         self.report().await
+    }
+    async fn open_media(
+        &self,
+        media: &Media,
+        position: i64,
+        playing: bool,
+        prepared: Option<SwitchLead>,
+    ) -> Result<()> {
+        let source = if let Some(bridge) = &self.bridge {
+            self.update(Update::Buffer(bridge.progress())).await?;
+            bridge.source.clone()
+        } else {
+            self.local
+                .as_ref()
+                .ok_or_else(|| anyhow!("No local video selected."))?
+                .path
+                .clone()
+        };
+        self.update_assets(media).await?;
+        self.update(Update::Open(
+            source,
+            media.clone(),
+            position,
+            playing,
+            prepared,
+        ))
+        .await
+    }
+    async fn update_assets(&self, media: &Media) -> Result<()> {
+        if let Some(bridge) = &self.bridge {
+            bridge
+                .assets
+                .send_replace(media.subtitles.clone().unwrap_or_default());
+        }
+        let assets = media
+            .subtitles
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, sub)| {
+                if !matches!(
+                    sub.extension.to_ascii_lowercase().as_str(),
+                    ".srt" | ".ass" | ".ssa" | ".sub"
+                ) {
+                    return None;
+                }
+                let path = if let Some(bridge) = &self.bridge {
+                    bridge.subtitle_url(i, sub)
+                } else {
+                    self.local.as_ref()?.subtitles.get(&sub.id)?.clone()
+                };
+                Some((sub.id.clone(), sub.title.clone(), path))
+            })
+            .collect();
+        self.update(Update::Assets(assets)).await
     }
     async fn report(&self) -> Result<()> {
         self.update(Update::State(

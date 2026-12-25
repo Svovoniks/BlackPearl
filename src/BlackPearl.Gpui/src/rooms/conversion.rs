@@ -1,6 +1,6 @@
 //! A converted offer uses the same stream/<id>/<index>[/size] resources
-//! as the desktop client. Encode on demand, so a seek never has to wait for
-//! an entire film. Only one encoder runs per offer, shared by every viewer.
+//! as the desktop client. One encoder per offer gives viewer reads priority
+//! over a bounded five-minute window of speculative work.
 use super::{
     media::Local,
     protocol::{MAX_TIME, Media, Stream, Track, Tracks},
@@ -45,7 +45,10 @@ fn command(path: &Path) -> Command {
     cmd
 }
 fn run(cmd: &mut Command, cancel: &AtomicBool, limit: u64) -> Result<bool> {
-    ensure!(!cancel.load(Ordering::Acquire), "Conversion stopped.");
+    run_until(cmd, || cancel.load(Ordering::Acquire), limit)
+}
+fn run_until(cmd: &mut Command, stopped: impl Fn() -> bool, limit: u64) -> Result<bool> {
+    ensure!(!stopped(), "Conversion stopped.");
     let mut child = cmd
         .spawn()
         .map_err(|_| anyhow!("FFmpeg could not start."))?;
@@ -54,7 +57,7 @@ fn run(cmd: &mut Command, cancel: &AtomicBool, limit: u64) -> Result<bool> {
         if let Some(result) = child.try_wait()? {
             return Ok(result.success());
         }
-        if start.elapsed().as_secs() >= limit || cancel.load(Ordering::Acquire) {
+        if start.elapsed().as_secs() >= limit || stopped() {
             let _ = child.kill();
             let _ = child.wait();
             bail!("The converter did not finish in time.");
@@ -395,10 +398,7 @@ impl Prepared {
             graph,
             audio,
             path: file.path.clone(),
-            cache: Mutex::new(Cache {
-                pieces: VecDeque::new(),
-                codec,
-            }),
+            cache: Mutex::new(Cache::new(codec)),
             cancel,
             failed: AtomicBool::new(false),
         }));
@@ -406,10 +406,105 @@ impl Prepared {
     }
 }
 
-struct Cache {
-    pieces: VecDeque<(u64, Arc<Vec<u8>>)>,
-    codec: &'static str,
+const AHEAD: u64 = 75;
+const NEAR: u64 = 10;
+const MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PIECE: u64 = 256 * 1024 * 1024;
+
+struct Piece {
+    path: tempfile::TempPath,
+    length: u64,
 }
+
+type Waiting = (u64, tokio::sync::oneshot::Sender<Arc<Piece>>);
+struct Cache {
+    pieces: VecDeque<(u64, Arc<Piece>)>,
+    bytes: u64,
+    codec: &'static str,
+    viewers: usize,
+    waiting: VecDeque<Waiting>,
+    active: Option<(u64, Arc<AtomicBool>)>,
+    ahead: std::ops::Range<u64>,
+    anchor: u64,
+    running: bool,
+}
+
+impl Cache {
+    fn new(codec: &'static str) -> Self {
+        Self {
+            pieces: VecDeque::new(),
+            bytes: 0,
+            codec,
+            viewers: 0,
+            waiting: VecDeque::new(),
+            active: None,
+            ahead: 0..0,
+            anchor: 0,
+            running: false,
+        }
+    }
+    fn get(&self, index: u64) -> Option<Arc<Piece>> {
+        self.pieces
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, p)| p.clone())
+    }
+    fn demand(&mut self, index: u64, count: u64) {
+        self.waiting.retain(|(_, tx)| !tx.is_closed());
+        let end = (index + AHEAD + 1).min(count);
+        if self.ahead.end == 0 || self.anchor.abs_diff(index) > NEAR {
+            self.ahead = index + 1..end;
+            self.anchor = index;
+        } else {
+            self.ahead.end = self.ahead.end.max(end);
+            self.anchor = self.anchor.max(index);
+        }
+        // Interrupt a speculative encode when a viewer seeks outside the
+        // nearby pieces. An actual viewer waiting on it keeps its turn.
+        if let Some((current, stop)) = &self.active
+            && (index < *current || index > *current + NEAR)
+            && !self
+                .waiting
+                .iter()
+                .any(|(n, tx)| n == current && !tx.is_closed())
+            && self.get(index).is_none()
+        {
+            stop.store(true, Ordering::Release);
+        }
+    }
+    fn next(&mut self) -> Option<u64> {
+        self.waiting.retain(|(_, tx)| !tx.is_closed());
+        if let Some((index, _)) = self.waiting.front() {
+            return Some(*index);
+        }
+        while let Some(index) = self.ahead.next() {
+            if self.get(index).is_none() {
+                return Some(index);
+            }
+        }
+        None
+    }
+    fn publish(&mut self, index: u64, piece: Arc<Piece>) {
+        self.bytes += piece.length;
+        self.pieces.push_back((index, piece.clone()));
+        // Keep the five-minute window plus a small history for interleaved
+        // range reads. In-flight readers own a lease even after eviction.
+        while self.pieces.len() > AHEAD as usize + 12 || self.bytes > MAX_BYTES {
+            let (_, old) = self.pieces.pop_front().unwrap();
+            self.bytes -= old.length;
+        }
+        let mut remaining = VecDeque::new();
+        for (wanted, tx) in self.waiting.drain(..) {
+            if wanted == index {
+                let _ = tx.send(piece.clone());
+            } else if !tx.is_closed() {
+                remaining.push_back((wanted, tx));
+            }
+        }
+        self.waiting = remaining;
+    }
+}
+
 pub(super) struct Converter {
     pub stream: Stream,
     tool: PathBuf,
@@ -425,13 +520,32 @@ impl Converter {
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
-    fn encode(&self, index: u64, codec: &str) -> Result<Vec<u8>> {
+    pub fn viewer(&self, joined: bool) {
+        let mut cache = self.cache.lock().unwrap();
+        if joined {
+            cache.viewers += 1;
+        } else {
+            cache.viewers = cache.viewers.saturating_sub(1);
+            if cache.viewers == 0 {
+                cache.ahead = 0..0;
+                cache.waiting.clear();
+                if let Some((_, stop)) = &cache.active {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+    fn encode(&self, index: u64, codec: &str, stop: &AtomicBool) -> Result<Piece> {
         let start = index * self.stream.segment_ms;
         let target = self.stream.video_kbps;
         let mut cmd = command(&self.tool);
         cmd.current_dir(self.dir.path()).args([
             "-loglevel",
             "error",
+            "-threads",
+            "2",
+            "-filter_complex_threads",
+            "2",
             "-protocol_whitelist",
             "file,pipe",
             "-ss",
@@ -460,7 +574,7 @@ impl Converter {
                 "48000",
             ]);
         }
-        cmd.args(["-sn", "-dn", "-c:v", codec]);
+        cmd.args(["-sn", "-dn", "-c:v", codec, "-threads:v", "2"]);
         if codec == "libx264" {
             cmd.args(["-preset", "veryfast", "-crf", "22", "-sc_threshold", "0"]);
         } else {
@@ -468,12 +582,20 @@ impl Converter {
         }
         // With -copyts, -to uses absolute source timestamps. Limit the
         // input duration instead, and retain PTS across independent seeks.
-        let output = self.dir.path().join("segment.ts");
+        let output = tempfile::NamedTempFile::new_in(self.dir.path())?;
+        ensure!(
+            super::cache::free_bytes(output.as_file(), self.dir.path())
+                .is_none_or(|n| n > super::cache::RESERVE + MAX_PIECE),
+            "The disk has no room to convert the video."
+        );
+        let output = output.into_temp_path();
         cmd.args([
             "-maxrate",
             &format!("{target}k"),
             "-bufsize",
             &format!("{}k", target * 2),
+            "-fs",
+            &MAX_PIECE.to_string(),
             "-output_ts_offset",
             "10",
             "-muxdelay",
@@ -486,42 +608,116 @@ impl Converter {
             "mpegts",
         ])
         .arg(&output);
-        ensure!(run(&mut cmd, &self.cancel, 60)?, "Video conversion failed.");
-        let size = output.metadata()?.len();
         ensure!(
-            (1..=256 * 1024 * 1024).contains(&size),
+            run_until(
+                &mut cmd,
+                || self.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire),
+                60
+            )?,
+            "Video conversion failed."
+        );
+        let length = output.metadata()?.len();
+        ensure!(
+            (1..MAX_PIECE).contains(&length),
             "Empty or oversized stream segment."
         );
-        let bytes = fs::read(&output)?;
-        let _ = fs::remove_file(output);
-        Ok(bytes)
+        Ok(Piece {
+            path: output,
+            length,
+        })
     }
-    fn piece(&self, index: u64) -> Result<Arc<Vec<u8>>> {
+
+    // One worker owns FFmpeg. It returns when the window is full, on loss
+    // of the last viewer, or on cancellation. The cache mutex is never
+    // held while encoding, so a hit or a seek need not wait for FFmpeg.
+    fn pump(self: Arc<Self>) {
+        loop {
+            let (index, mut codec, stop) = {
+                let mut cache = self.cache.lock().unwrap();
+                if self.cancel.load(Ordering::Acquire) || cache.viewers == 0 {
+                    cache.waiting.clear();
+                    cache.running = false;
+                    return;
+                }
+                let Some(index) = cache.next() else {
+                    cache.running = false;
+                    return;
+                };
+                let stop = Arc::new(AtomicBool::new(false));
+                cache.active = Some((index, stop.clone()));
+                (index, cache.codec, stop)
+            };
+            let stopped = || self.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
+            let mut encoded = self.encode(index, codec, &stop);
+            if encoded.is_err() && codec != "libx264" && !stopped() {
+                codec = "libx264";
+                encoded = self.encode(index, codec, &stop);
+            }
+            let mut cache = self.cache.lock().unwrap();
+            cache.active = None;
+            if stopped() {
+                continue;
+            }
+            match encoded {
+                Ok(piece) => {
+                    cache.codec = codec;
+                    cache.publish(index, Arc::new(piece));
+                }
+                Err(_) => {
+                    // A speculative failure must not interrupt playback of
+                    // an earlier segment. Retry it only on actual demand.
+                    cache.ahead = 0..0;
+                    if cache
+                        .waiting
+                        .iter()
+                        .any(|(i, tx)| *i == index && !tx.is_closed())
+                    {
+                        self.failed.store(true, Ordering::Release);
+                        cache.waiting.clear();
+                        cache.running = false;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    async fn piece(self: &Arc<Self>, index: u64, probe: bool) -> Result<Arc<Piece>> {
         ensure!(index < self.stream.segments, "Unknown piece");
-        let mut cache = self.cache.lock().unwrap();
-        ensure!(
-            !self.failed() && !self.cancel.load(Ordering::Acquire),
-            "Conversion stopped."
-        );
-        if let Some((_, piece)) = cache.pieces.iter().find(|(i, _)| *i == index) {
-            return Ok(piece.clone());
-        }
-        let mut result = self.encode(index, cache.codec);
-        if result.is_err() && cache.codec != "libx264" && !self.cancel.load(Ordering::Acquire) {
-            cache.codec = "libx264";
-            result = self.encode(index, cache.codec);
-        }
-        if result.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        let piece = Arc::new(result?);
-        if cache.pieces.len() >= 12 {
-            cache.pieces.pop_front();
-        }
-        cache.pieces.push_back((index, piece.clone()));
-        Ok(piece)
+        let rx = {
+            let mut cache = self.cache.lock().unwrap();
+            ensure!(
+                cache.viewers > 0 && !self.failed() && !self.cancel.load(Ordering::Acquire),
+                "Conversion stopped."
+            );
+            let hit = cache.get(index);
+            if probe || hit.is_none() {
+                cache.demand(index, self.stream.segments);
+            }
+            let rx = if hit.is_none() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                cache.waiting.push_back((index, tx));
+                Some(rx)
+            } else {
+                None
+            };
+            if !cache.running && (rx.is_some() || !cache.ahead.is_empty()) {
+                cache.running = true;
+                let converter = self.clone();
+                tokio::task::spawn_blocking(move || converter.pump());
+            }
+            if let Some(hit) = hit {
+                return Ok(hit);
+            }
+            rx.unwrap()
+        };
+        rx.await.map_err(|_| anyhow!("Conversion stopped."))
     }
-    pub fn read(&self, resource: &str, offset: u64, count: usize) -> Result<Vec<u8>> {
+    pub async fn read(
+        self: &Arc<Self>,
+        resource: &str,
+        offset: u64,
+        count: usize,
+    ) -> Result<Vec<u8>> {
         let mut parts = resource.split('/');
         ensure!(
             parts.next() == Some("stream") && parts.next() == Some(&self.stream.id),
@@ -536,15 +732,26 @@ impl Converter {
             Some("size") if parts.next().is_none() && offset == 0 && count == 8 => true,
             _ => bail!("Invalid resource"),
         };
-        let piece = self.piece(index)?;
+        ensure!(
+            (1..=super::media::CHUNK).contains(&count),
+            "Invalid stream range"
+        );
+        let piece = self.piece(index, size).await?;
         if size {
-            return Ok((piece.len() as u64).to_le_bytes().to_vec());
+            return Ok(piece.length.to_le_bytes().to_vec());
         }
-        let start = usize::try_from(offset)?;
-        Ok(piece
-            .get(start..start.saturating_add(count))
-            .ok_or_else(|| anyhow!("Invalid stream range"))?
-            .to_vec())
+        ensure!(
+            offset.saturating_add(count as u64) <= piece.length,
+            "Invalid stream range"
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut file = fs::File::open(&piece.path)?;
+            file.seek(std::io::SeekFrom::Start(offset))?;
+            let mut bytes = vec![0; count];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await?
     }
 }
 
@@ -749,5 +956,160 @@ mod tests {
         assert_eq!(probe.plan(&media, "720p", true).unwrap().video_kbps, 1900);
         media.length = 1_000_000;
         assert!(probe.plan(&media, "480p", false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod read_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn only_active_demand_advances_the_five_minute_window() {
+        let mut cache = Cache::new("libx264");
+        assert_eq!(cache.next(), None);
+        cache.demand(0, 500);
+        for n in 1..=75 {
+            assert_eq!(cache.next(), Some(n));
+        }
+        assert_eq!(cache.next(), None);
+        cache.demand(0, 500);
+        assert_eq!(cache.next(), None);
+        cache.demand(1, 500);
+        assert_eq!(cache.next(), Some(76));
+        assert_eq!(cache.next(), None);
+        cache.demand(497, 500);
+        assert_eq!(cache.next(), Some(498));
+        assert_eq!(cache.next(), Some(499));
+        assert_eq!(cache.next(), None);
+        cache.demand(20, 500);
+        assert_eq!(cache.next(), Some(21));
+    }
+
+    #[test]
+    fn a_seek_interrupts_speculation_but_keeps_another_viewers_request() {
+        let mut cache = Cache::new("libx264");
+        let interrupted = Arc::new(AtomicBool::new(false));
+        cache.active = Some((7, interrupted.clone()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cache.waiting.push_back((7, tx));
+        cache.demand(105, 300);
+        assert!(!interrupted.load(Ordering::Acquire));
+        drop(rx);
+        cache.demand(110, 300);
+        assert!(interrupted.load(Ordering::Acquire));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        cache.waiting.push_back((130, tx));
+        assert_eq!(cache.next(), Some(130));
+    }
+
+    #[test]
+    fn eviction_caps_both_disk_space_and_file_count_and_preserves_in_flight_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let piece = |length| -> Result<_> {
+            Ok(Arc::new(Piece {
+                path: tempfile::NamedTempFile::new_in(dir.path())?.into_temp_path(),
+                length,
+            }))
+        };
+        let mut cache = Cache::new("libx264");
+        // Simulate the byte accounting without allocating a half gigabyte.
+        cache.publish(0, piece(MAX_PIECE - 1)?);
+        let reading = cache.get(0).unwrap();
+        let file = reading.path.to_path_buf();
+        cache.publish(1, piece(MAX_PIECE - 1)?);
+        cache.publish(2, piece(100)?);
+        assert!(cache.get(0).is_none() && cache.bytes <= MAX_BYTES);
+        assert!(file.exists());
+        drop(reading);
+        assert!(!file.exists());
+        for index in 3..100 {
+            cache.publish(index, piece(10)?);
+        }
+        assert_eq!(cache.pieces.len(), 87);
+        assert_eq!(cache.bytes, 870);
+        drop(cache);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264 and room for the stream cache"]
+    async fn synthetic_movie_prefetches_then_goes_idle_and_cancels() -> Result<()> {
+        let tool = ffmpeg()?;
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("sample.mkv");
+        let generated = command(&tool)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=96x64:rate=5:duration=800",
+                "-threads",
+                "1",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&input)
+            .status()?;
+        assert!(generated.success());
+        let converter = Arc::new(Converter {
+            stream: Stream {
+                id: "test".into(),
+                media_id: "example".into(),
+                quality: "480p".into(),
+                height: 480,
+                video_kbps: 1400,
+                duration_ms: 800_000,
+                segment_ms: SEGMENT,
+                segments: 200,
+                preparing: false,
+            },
+            tool,
+            path: input.to_string_lossy().into_owned(),
+            dir,
+            graph: "[0:V:0]format=yuv420p[out]".into(),
+            audio: None,
+            cache: Mutex::new(Cache::new("libx264")),
+            cancel: Default::default(),
+            failed: Default::default(),
+        });
+        let idle = || async {
+            tokio::time::timeout(Duration::from_secs(40), async {
+                while converter.cache.lock().unwrap().running {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        converter.viewer(true);
+        assert!(converter.cache.lock().unwrap().pieces.is_empty());
+        let size = converter.read("stream/test/0/size", 0, 8).await?;
+        assert!(u64::from_le_bytes(size.try_into().unwrap()) > 188);
+        idle().await;
+        {
+            let cache = converter.cache.lock().unwrap();
+            assert_eq!(cache.pieces.len(), 76);
+            assert!(cache.get(75).is_some() && cache.get(76).is_none());
+            assert!(cache.bytes < MAX_BYTES);
+        }
+        let bytes = converter.read("stream/test/75", 0, 188).await?;
+        assert_eq!(bytes[0], 0x47);
+        converter.read("stream/test/119/size", 0, 8).await?;
+        // Seek again while the preceding window is filling. Foreground
+        // requests for a single piece share one completed output.
+        let (first, second) = tokio::join!(converter.piece(153, true), converter.piece(153, true));
+        assert!(Arc::ptr_eq(&first?, &second?));
+        converter.viewer(false);
+        idle().await;
+        assert!(!converter.failed());
+        assert!(converter.read("stream/test/119", 0, 188).await.is_err());
+        converter.viewer(true);
+        converter.read("stream/test/165/size", 0, 8).await?;
+        converter.cancel.store(true, Ordering::Release);
+        idle().await;
+        assert!(!converter.failed());
+        assert!(converter.cache.lock().unwrap().get(199).is_none());
+        Ok(())
     }
 }

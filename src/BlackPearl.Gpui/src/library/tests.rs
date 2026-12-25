@@ -570,6 +570,29 @@ fn probe_real_silent_containers_when_ffmpeg_is_installed() -> Result<()> {
     assert_eq!((track.season, track.episode), (Some(2), Some(3)));
     assert_eq!(track.queue_title(), "Silence · Testing");
     assert_eq!(track.caption(), "Testing · Quiet · 0:02");
+    // An imported desktop row can already have track languages and a
+    // runtime but no picture size, even when its file has not changed.
+    f.library.connect()?.execute(
+        "UPDATE media SET json=json_remove(json, '$.fileVideoHeight', '$.fileVideoWidth', '$.fileWriteTime') WHERE id=?1",
+        [&video.id],
+    )?;
+    let legacy = f.library.all()?;
+    let probes: Vec<_> = legacy
+        .iter()
+        .filter_map(MediaItem::missing_headers)
+        .collect();
+    assert_eq!(probes.len(), 1);
+    assert_eq!(f.library.backfill_headers(&probes)?, 1);
+    let filled = f.library.all()?;
+    let restored = filled.iter().find(|item| item.id == video.id).unwrap();
+    assert_eq!(
+        (restored.file_video_width, restored.file_video_height),
+        (Some(144), Some(80))
+    );
+    assert_eq!(restored.file_runtime_minutes, video.file_runtime_minutes);
+    assert_eq!(restored.audio_languages, video.audio_languages);
+    assert!(filled.iter().all(|item| item.missing_headers().is_none()));
+    f.library.save(video)?;
     assert_eq!(f.library.scan()?.updated, 0);
     Ok(())
 }

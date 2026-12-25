@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-const RESERVE: u64 = 4 * 1024 * 1024 * 1024;
+pub(super) const RESERVE: u64 = 4 * 1024 * 1024 * 1024;
 const SPACE_CHECK: u64 = 256 * CHUNK as u64;
 const MEMORY: usize = 16 * 1024 * 1024;
 const MAX_AHEAD: usize = 256 * 1024 * 1024;
@@ -96,12 +96,12 @@ impl Progress {
 }
 
 #[cfg(target_os = "linux")]
-fn free_bytes(file: &File, _: &Path) -> Option<u64> {
+pub(super) fn free_bytes(file: &File, _: &Path) -> Option<u64> {
     let space = rustix::fs::fstatvfs(file).ok()?;
     Some(space.f_bavail.saturating_mul(space.f_frsize))
 }
 #[cfg(windows)]
-fn free_bytes(_: &File, dir: &Path) -> Option<u64> {
+pub(super) fn free_bytes(_: &File, dir: &Path) -> Option<u64> {
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
     let path = HSTRING::from(dir.as_os_str());
     let mut available = 0;
@@ -110,7 +110,7 @@ fn free_bytes(_: &File, dir: &Path) -> Option<u64> {
     Some(available)
 }
 #[cfg(not(any(target_os = "linux", windows)))]
-fn free_bytes(_: &File, _: &Path) -> Option<u64> {
+pub(super) fn free_bytes(_: &File, _: &Path) -> Option<u64> {
     None
 }
 

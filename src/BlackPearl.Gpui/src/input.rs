@@ -15,6 +15,16 @@ use gpui::{
 
 use unicode_segmentation::*;
 
+// WPF's ContextMenu captures the outside press. A left click only dismisses
+// it, while another right click can open a different card's context menu.
+// Dropdowns such as adjacent search filters have separate dismissal rules.
+pub(crate) fn dismiss_context_click(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    if event.button == MouseButton::Left {
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+}
+
 actions!(
     text_input,
     [

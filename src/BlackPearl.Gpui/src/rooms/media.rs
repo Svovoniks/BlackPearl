@@ -2,6 +2,7 @@
 //! of independent SCTP reads. Seeking drops the pipeline and cancels its reads.
 mod rate;
 mod reader;
+mod switch;
 use super::cache::{Bytes, Progress, Store, Window};
 use super::protocol::{Media, Stream, Wire};
 use anyhow::{Result, anyhow, ensure};
@@ -15,6 +16,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub(super) use switch::Switch;
+pub(crate) use switch::SwitchLead;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -167,13 +170,6 @@ impl Local {
         Ok(id)
     }
     fn read(&self, req: &Read) -> Result<Vec<u8>> {
-        if req.media.starts_with("stream/") {
-            return self
-                .converter
-                .as_ref()
-                .ok_or_else(|| anyhow!("Stream unavailable"))?
-                .read(&req.media, req.offset, req.count);
-        }
         let file = self
             .files
             .get(&req.media)
@@ -284,6 +280,19 @@ impl Drop for Cancel<'_> {
         }
     }
 }
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if let Some(converter) = self
+            .local
+            .get_mut()
+            .unwrap()
+            .as_ref()
+            .and_then(|f| f.converter.as_ref())
+        {
+            converter.viewer(false);
+        }
+    }
+}
 impl Pipe {
     pub fn new(channel: Arc<RTCDataChannel>) -> Arc<Self> {
         let pipe = Arc::new(Self {
@@ -308,6 +317,16 @@ impl Pipe {
         let mut slot = self.local.lock().unwrap();
         if slot.as_ref().map(|s| &s.media.id) != file.as_ref().map(|s| &s.media.id) {
             self.serving.lock().unwrap().clear();
+        }
+        let prior = slot.as_ref().and_then(|f| f.converter.as_ref());
+        let next = file.as_ref().and_then(|f| f.converter.as_ref());
+        if prior.map(|c| &c.stream.id) != next.map(|c| &c.stream.id) {
+            if let Some(c) = prior {
+                c.viewer(false);
+            }
+            if let Some(c) = next {
+                c.viewer(true);
+            }
         }
         *slot = file;
     }
@@ -412,18 +431,22 @@ impl Pipe {
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow!("Media unavailable"))?;
-        let read = req.clone();
-        let task = tokio::task::spawn_blocking(move || file.read(&read));
         let data = if req.media.starts_with("stream/") {
-            match timeout(Duration::from_secs(5), task).await {
-                Ok(data) => data??,
+            let converter = file
+                .converter
+                .as_ref()
+                .ok_or_else(|| anyhow!("Stream unavailable"))?;
+            let read = converter.read(&req.media, req.offset, req.count);
+            match timeout(Duration::from_secs(5), read).await {
+                Ok(data) => data?,
                 Err(_) => {
                     self.reply(&req.id, None, Some(BUSY)).await;
                     return Ok(());
                 }
             }
         } else {
-            task.await??
+            let read = req.clone();
+            tokio::task::spawn_blocking(move || file.read(&read)).await??
         };
         if req.binary {
             for frame in frames(id, &data) {
@@ -473,6 +496,7 @@ impl Pipe {
 
 type Link = Option<Arc<Pipe>>;
 pub(super) struct Bridge {
+    resources: Arc<Resources>,
     pub source: String,
     pub pipe: watch::Sender<Link>,
     pub assets: watch::Sender<Vec<Media>>,
@@ -485,12 +509,23 @@ impl Drop for Bridge {
     }
 }
 impl Bridge {
+    pub fn ready(&self) -> bool {
+        self.resources
+            .progress
+            .window(self.resources.media.length)
+            .0
+    }
+    pub fn progress(&self) -> Arc<Progress> {
+        self.resources.progress.clone()
+    }
+    pub fn matches(&self, media: &Media, stream: Option<&Stream>) -> bool {
+        self.resources.media.id == media.id && self.resources.stream.as_ref() == stream
+    }
     pub async fn new(
         media: Media,
         stream: Option<Stream>,
-        link: Link,
+        pipe: watch::Sender<Link>,
         store: Arc<Store>,
-        progress: Arc<Progress>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("/{}/", Uuid::new_v4().simple());
@@ -502,7 +537,7 @@ impl Bridge {
         };
         let source = format!("{base}{path}");
         let (assets, subtitles) = watch::channel(media.subtitles.clone().unwrap_or_default());
-        let (pipe, rx) = watch::channel(link);
+        let rx = pipe.subscribe();
         let resources = Arc::new(Resources {
             root,
             path,
@@ -510,24 +545,26 @@ impl Bridge {
             stream,
             subtitles,
             store,
-            progress,
+            progress: Default::default(),
             pipe: rx.clone(),
             reader: Default::default(),
         });
+        let serving = resources.clone();
         let task = tokio::spawn(async move {
             let mut players = JoinSet::new();
-            players.spawn(resources.clone().prefetch());
+            players.spawn(serving.clone().prefetch());
             loop {
                 tokio::select! {
                     stream=listener.accept()=>{
                         let Ok((socket,_))=stream else{break};
-                        if players.len()<=12{players.spawn(serve_http(socket,resources.clone(),rx.clone()));}
+                        if players.len()<=12{players.spawn(serve_http(socket,serving.clone(),rx.clone()));}
                     }
                     _=players.join_next(), if !players.is_empty()=>{}
                 }
             }
         });
         Ok(Self {
+            resources,
             source,
             pipe,
             assets,

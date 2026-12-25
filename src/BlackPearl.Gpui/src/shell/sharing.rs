@@ -1,4 +1,5 @@
 use super::*;
+use crate::browse::guest::LibraryAction;
 
 #[derive(Default)]
 pub(super) struct Sharing {
@@ -8,8 +9,41 @@ pub(super) struct Sharing {
 }
 
 impl Shell {
+    pub(super) fn library_action(
+        &mut self,
+        action: LibraryAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            LibraryAction::Follow => {
+                if self.rooms.update(cx, |r, cx| r.follow_guest(cx)) {
+                    #[cfg(debug_assertions)]
+                    if self.items.is_empty()
+                        && let Some(items) = self.rooms.read(cx).follow_fixture()
+                    {
+                        self.browse.update(cx, |b, cx| b.set_items(items, cx));
+                    }
+                    self.navigate(Page::Browse(BrowsePage::Library), window, cx);
+                }
+            }
+            LibraryAction::Stop => self.rooms.update(cx, |r, cx| r.stop_following(cx)),
+            LibraryAction::Permissions => {
+                self.rooms.update(cx, |r, cx| r.library_permissions(cx));
+                self.navigate(Page::Rooms, window, cx);
+            }
+        }
+    }
+
     pub(super) fn room_update(&mut self, cx: &mut Context<Self>) {
         self.room_status(cx);
+        let visible = matches!(
+            self.page,
+            Page::Browse(BrowsePage::Library | BrowsePage::Search)
+        );
+        let activity = self.rooms.read(cx).library_activity();
+        self.browse
+            .update(cx, |b, cx| b.set_activity(activity, visible, cx));
         let room = self.rooms.read(cx);
         let mut snapshot = room.host_queues().cloned();
         let name = snapshot.as_ref().and_then(|_| room.host_name());

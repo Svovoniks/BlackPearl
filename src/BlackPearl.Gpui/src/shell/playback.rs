@@ -812,7 +812,18 @@ impl Shell {
                 title,
                 position_ms,
                 playing,
+                prepared,
             } => {
+                if let Some(lead) = prepared
+                    && self.playback.room
+                {
+                    // Keep the page (including PiP), queue and playback identity.
+                    self.player.update(cx, |p, cx| {
+                        p.switch_stream(source.into(), *position_ms, *playing, lead.clone(), cx);
+                    });
+                    self.update_controls(cx);
+                    return;
+                }
                 let local = self.items.iter().find(|m| m.path == *source).cloned();
                 if local.is_none() {
                     self.playback.ids.clear();

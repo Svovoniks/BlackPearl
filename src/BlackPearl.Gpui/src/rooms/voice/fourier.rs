@@ -40,40 +40,43 @@ pub(super) const SILENCE: Spectrum = [Bin::ZERO; BINS];
 
 // Fixed-size radix-two FFT. Build the plan once, outside the processing
 // loop. For a real signal the negative frequencies are redundant.
-pub(super) struct Fourier {
+pub(super) struct Fourier<const N: usize = SIZE> {
     swaps: Vec<(usize, usize)>,
-    roots: [Bin; SIZE / 2],
-    pub(super) data: [Bin; SIZE],
+    roots: Box<[Bin]>,
+    pub(super) data: Box<[Bin]>,
 }
-impl Fourier {
+impl<const N: usize> Fourier<N> {
     pub(super) fn new() -> Self {
-        let swaps = (0..SIZE)
+        assert!(N.is_power_of_two() && N > 1);
+        let swaps = (0..N)
             .filter_map(|i| {
-                let j = i.reverse_bits() >> (usize::BITS - SIZE.ilog2());
+                let j = i.reverse_bits() >> (usize::BITS - N.ilog2());
                 (i < j).then_some((i, j))
             })
             .collect();
-        let roots = std::array::from_fn(|i| {
-            let (im, re) = (-TAU * i as f32 / SIZE as f32).sin_cos();
-            Bin { re, im }
-        });
+        let roots = (0..N / 2)
+            .map(|i| {
+                let (im, re) = (-TAU * i as f32 / N as f32).sin_cos();
+                Bin { re, im }
+            })
+            .collect();
         Self {
             swaps,
             roots,
-            data: [Bin::ZERO; SIZE],
+            data: vec![Bin::ZERO; N].into_boxed_slice(),
         }
     }
-    fn transform(&mut self) {
+    pub(super) fn transform(&mut self) {
         for &(i, j) in &self.swaps {
             self.data.swap(i, j);
         }
-        for level in 1..=SIZE.ilog2() {
+        for level in 1..=N.ilog2() {
             let width = 1 << level;
             for chunk in self.data.chunks_exact_mut(width) {
                 let (left, right) = chunk.split_at_mut(width / 2);
                 for i in 0..width / 2 {
                     let a = left[i];
-                    let b = right[i].times(self.roots[i * (SIZE / width)]);
+                    let b = right[i].times(self.roots[i * (N / width)]);
                     left[i] = Bin {
                         re: a.re + b.re,
                         im: a.im + b.im,
@@ -86,6 +89,8 @@ impl Fourier {
             }
         }
     }
+}
+impl Fourier {
     pub(super) fn forward(&mut self, samples: &[f32], into: &mut Spectrum) {
         self.data[..SIZE - samples.len()].fill(Bin::ZERO);
         for (z, &x) in self.data[SIZE - samples.len()..].iter_mut().zip(samples) {

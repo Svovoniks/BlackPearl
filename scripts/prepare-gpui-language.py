@@ -1,4 +1,4 @@
-"""Stage the same x64 subtitle components as BlackPearl.Desktop."""
+"""Stage the same x64 subtitle and speech components as BlackPearl.Desktop."""
 
 import argparse
 import concurrent.futures
@@ -19,6 +19,7 @@ REVISION = PROJECT.findtext(".//TextModelRevision")
 # against the desktop packages.lock.json with NuGet.PackageArchiveReader.
 CLD3 = "e752368adbf6a31cd6b8e493c47f58a06fef9b2ec8df762316c6890fe8023ab4"
 TESSERACT = "2d11e0a45f8f5887d91277dd61e4b2b57423be0e06aefba432484ebc33a8a794"
+ONNX = "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a"
 
 
 def write(path, data):
@@ -59,6 +60,28 @@ def strip_word_list(data):
     return struct.pack(f"<i{count}q", count, *offsets) + b"".join(pieces)
 
 
+def stage_voice(cache, media, windows):
+    system = "win-x64" if windows else "linux-x64"
+    model = PROJECT.findtext(".//SpeechModelName")
+    url = PROJECT.findtext(".//SpeechModelUrl").replace("$(SpeechModelName)", model)
+    write(media / model, fetch(cache / model, url, PROJECT.findtext(".//SpeechModelSha256")))
+    url = "https://api.nuget.org/v3-flatcontainer/soundflow.extensions.webrtc.apm/1.4.0/soundflow.extensions.webrtc.apm.1.4.0.nupkg"
+    fetch(cache / "apm.zip", url, PROJECT.findtext(".//EchoPackageSha256"))
+    with zipfile.ZipFile(cache / "apm.zip") as package:
+        file = "webrtc-apm.dll" if windows else "libwebrtc-apm.so"
+        write(media / file, package.read(f"runtimes/{system}/native/{file}"))
+
+    url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
+    fetch(cache / "onnxruntime.nupkg", url, ONNX)
+    with zipfile.ZipFile(cache / "onnxruntime.nupkg") as package:
+        for name in ("onnxruntime", "onnxruntime_providers_shared"):
+            file = name + ".dll" if windows else "lib" + name + ".so"
+            write(media / file, package.read(f"runtimes/{system}/native/{file}"))
+        write(media / "LICENSE-onnxruntime.txt", package.read("LICENSE"))
+        write(media / "NOTICE-onnxruntime.txt", package.read("ThirdPartyNotices.txt"))
+    print(f"Verified and prepared voice components for {system}")
+
+
 def stage(cache, media, windows):
     system = "win-x64" if windows else "linux-x64"
     detector = "libcld3.dll" if windows else "libcld3.so"
@@ -91,5 +114,7 @@ if __name__ == "__main__":
     parser.add_argument("platform", choices=("linux", "windows"))
     parser.add_argument("media", type=Path)
     parser.add_argument("--cache", type=Path, default=ROOT / ".tools/language")
+    parser.add_argument("--voice", action="store_true", help="Stage Silero, ONNX Runtime and WebRTC APM")
     args = parser.parse_args()
-    stage(args.cache, args.media, args.platform == "windows")
+    prepare = stage_voice if args.voice else stage
+    prepare(args.cache, args.media, args.platform == "windows")

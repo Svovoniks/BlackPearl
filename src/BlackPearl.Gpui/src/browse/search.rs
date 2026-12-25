@@ -706,7 +706,10 @@ impl Browse {
             } else {
                 230.
             }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(move |this, event, window, cx| {
+                if matches!(menu, Menu::Continue { .. }) {
+                    crate::input::dismiss_context_click(event, window, cx);
+                }
                 this.menu = None;
                 cx.notify();
             }))

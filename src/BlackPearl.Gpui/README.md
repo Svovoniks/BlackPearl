@@ -61,7 +61,7 @@ bash scripts/package-gpui-linux.sh src/BlackPearl.Gpui/target/debug/blackpearl <
 
 Run `python3 scripts/prepare-gpui-language.py linux <media-folder>` or use `windows` for Windows x64. The helper verifies the desktop project's CLD3 and Tesseract packages and the twelve script models before removing each model's LSTM word list. It caches the downloads in `.tools/language`. The Windows package includes the Tesseract command and its DLLs. Linux needs the system Tesseract command. With no pinned CLD3 library next to the executable, development builds use whatlang. Set `BLACKPEARL_TEST_CLD3` to the absolute path of the pinned library for native detector tests.
 
-The packagers also recognize `rnnoise.dll` and `deepfilter.dll` on Windows, or `librnnoise.so` and `libdeepfilter.so` on Linux. Build the desktop project's pinned RNNoise 0.2 sources with `src/native/rnnoise/build.cmd` on Windows or the upstream shared-library build on Linux. For DeepFilterNet use `cargo build --release --locked --manifest-path src/native/deepfilter/Cargo.toml`. Copy the resulting libraries into the media folder before packaging. The app uses portable processing if the native filters are unavailable.
+Run the preparation command a second time with `--voice` to stage the pinned WebRTC echo canceller, Silero speech model and ONNX Runtime. The packagers also recognize `rnnoise.dll` and `deepfilter.dll` on Windows, or `librnnoise.so` and `libdeepfilter.so` on Linux. Build the desktop project's pinned RNNoise 0.2 sources with `src/native/rnnoise/build.cmd` on Windows or the upstream shared-library build on Linux. For DeepFilterNet use `cargo build --release --locked --manifest-path src/native/deepfilter/Cargo.toml`. Copy the resulting libraries into the media folder before packaging. The app uses portable processing if the native filters are unavailable.
 
 ## Installers and diagnostics
 
@@ -71,7 +71,7 @@ The app rotates local event logs under `logs/diagnostics.jsonl` in the active pr
 
 ## Verification
 
-Run the normal Cargo tests plus the opt-in decoder test with libmpv and FFmpeg installed.
+Run the normal Cargo tests plus the opt-in decoder test with libmpv and FFmpeg installed. The room conversion test `synthetic_movie_prefetches_then_goes_idle_and_cancels` generates its own local video and verifies the 75-segment read-ahead window, seeking and cancellation.
 
 ```sh
 cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml player::native::tests::decodes_seeks_and_resizes -- --exact --ignored

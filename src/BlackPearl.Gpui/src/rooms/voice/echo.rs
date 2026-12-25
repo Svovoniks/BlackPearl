@@ -2,7 +2,10 @@
 //! then learn the gain, reflections and clock drift of the acoustic path.
 //! Keep the two immediate matches available during filter acquisition.
 mod adaptive;
+mod apm;
 mod clock;
+mod presence;
+mod switch;
 use super::BLOCK;
 use super::{FRAME, Frame, Processing, processing::power};
 use adaptive::Filter;
@@ -113,6 +116,9 @@ pub(crate) struct Echo {
     tick: usize,
     adaptive: Option<Box<Adaptive>>,
     missed: usize,
+    native: Option<Box<switch::Native>>,
+    started: bool,
+    pub(super) remembered: Option<bool>,
 }
 impl Echo {
     pub(crate) fn new() -> (SyncSender<Frame>, Self) {
@@ -127,13 +133,70 @@ impl Echo {
                 tick: 0,
                 adaptive: None,
                 missed: 0,
+                native: None,
+                started: false,
+                remembered: None,
             },
         )
     }
-    pub(crate) fn process(&mut self, frame: &mut Frame, mode: Processing) {
+    // A mute can begin and end before another capture frame arrives.
+    // Clear the held 238 samples even when no muted frame was processed.
+    pub(super) fn reset(&mut self) {
+        self.native = None;
+        self.started = false;
+        self.adaptive = None;
+        self.primary = Path::default();
+        self.reflection = Path::default();
+        self.tick = 0;
+        self.missed = 0;
+        self.history.fill(0.);
+        while self.reference.try_recv().is_ok() {}
+    }
+
+    pub(super) fn process(
+        &mut self,
+        frame: &mut Frame,
+        mode: Processing,
+        processor: &mut super::processing::Processor,
+    ) {
+        if mode == Processing::Off {
+            self.reset();
+            return;
+        }
+        if !self.started {
+            self.native = switch::Native::open(self.remembered);
+            self.started = true;
+        }
+        let direct = *frame;
+        self.subtract(frame, mode);
+        if let Some(native) = &mut self.native {
+            let reduction = self
+                .adaptive
+                .as_ref()
+                .filter(|a| a.selected)
+                .map_or(0., |a| a.filter.reduction);
+            if reduction >= 6. && power(&direct) > 4. * power(frame) {
+                native.presence.proven();
+            }
+            if let Some(clean) = native.process(direct, *frame, reduction, processor) {
+                *frame = clean;
+                self.remembered = native.presence.remembered;
+            } else {
+                // The aligned portable subtraction is already available.
+                self.native = None;
+            }
+        }
+    }
+
+    pub(super) fn subtract(&mut self, frame: &mut Frame, mode: Processing) {
         self.tick = self.tick.wrapping_add(1);
         let mut written = 0;
         while let Ok(played) = self.reference.try_recv() {
+            if let Some(native) = &mut self.native
+                && native.render(&played).is_none()
+            {
+                self.native = None;
+            }
             self.history.copy_within(FRAME.., 0);
             self.history[HISTORY - FRAME..].copy_from_slice(&played);
             written += FRAME;
@@ -143,6 +206,11 @@ impl Echo {
         } else {
             0
         };
+        if self.missed == 8
+            && let Some(native) = &mut self.native
+        {
+            native.presence.reset_render();
+        }
         if mode == Processing::Off || self.missed >= 3 {
             self.history.fill(0.);
         }
@@ -247,7 +315,7 @@ mod tests {
             if n >= 300 {
                 input += power(&mic);
             }
-            echo.process(&mut mic, Processing::Light);
+            echo.subtract(&mut mic, Processing::Light);
             if n >= 300 {
                 output += power(&mic);
             }
@@ -258,10 +326,37 @@ mod tests {
         drop(tx);
         for _ in 0..3 {
             let mut quiet = [0.0001; FRAME];
-            echo.process(&mut quiet, Processing::Light);
+            echo.subtract(&mut quiet, Processing::Light);
             assert!(power(&quiet) < 2e-8);
         }
         assert!(echo.adaptive.is_none());
+    }
+
+    #[test]
+    fn staged_echo_path_preserves_direct_input_and_clears_delayed_samples_on_mute() {
+        let exe = std::env::current_exe().unwrap();
+        if !exe
+            .parent()
+            .unwrap()
+            .join(libloading::library_filename("webrtc-apm"))
+            .is_file()
+        {
+            return;
+        }
+        let (_tx, mut echo) = Echo::new();
+        let mut processor = super::super::processing::Processor::default();
+        let mut mic = [0.25; FRAME];
+        echo.process(&mut mic, Processing::Light, &mut processor);
+        assert_eq!(mic[..238], [0.; 238]);
+        assert_eq!(mic[238..], [0.25; FRAME - 238]);
+        echo.reset();
+        let mut silence = [0.; FRAME];
+        echo.process(&mut silence, Processing::Standard, &mut processor);
+        assert_eq!(silence, [0.; FRAME]);
+        let mut bypass = [0.25; FRAME];
+        echo.process(&mut bypass, Processing::Off, &mut processor);
+        assert_eq!(bypass, [0.25; FRAME]);
+        assert!(echo.native.is_none());
     }
 
     #[test]

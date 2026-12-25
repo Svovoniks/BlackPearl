@@ -16,6 +16,8 @@ use unicode_normalization::UnicodeNormalization;
 
 mod export;
 mod grouping;
+mod headers;
+pub(crate) use headers::HeaderProbe;
 mod import;
 pub(crate) use import::import_profile;
 pub(crate) mod order;
@@ -31,7 +33,7 @@ mod retention;
 mod scan;
 pub(crate) mod store;
 mod tracks;
-pub(crate) use tracks::{language, subtitle_language};
+pub(crate) use tracks::{language, subtitle_files, subtitle_language};
 mod wanted;
 
 fn null_default<'de, D, T>(de: D) -> Result<T, D::Error>

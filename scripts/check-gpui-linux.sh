@@ -280,6 +280,9 @@ import json, pathlib, sqlite3, sys
 root = pathlib.Path(sys.argv[1])
 db = sqlite3.connect(root / 'library.db')
 assert db.execute('select count(*) from media').fetchone()==(24,)
+assert db.execute("""select count(*) from media
+    where json_extract(json,'$.fileVideoWidth')=480
+      and json_extract(json,'$.fileVideoHeight')=270""").fetchone()==(24,)
 assert json.loads(db.execute("select value from settings where key='queues'").fetchone()[0])[0]['mediaIds']==['missing','m0','m1','m0']
 assert db.execute("select value from settings where key='activeQueue'").fetchone()==('q',)
 assert db.execute("select value from settings where key='queuePosition'").fetchone()==('2',)
@@ -313,10 +316,18 @@ drag_thumb() {
 click 74 92; move 222 380; capture shelf
 click 1216 667; move 222 380; capture shelf-next
 click 74 176; move 222 380; capture grid
+# An outside left click dismisses the context menu without opening a film.
+move 332 237; xdotool click 3; sleep 0.35
+click 902 236; move 222 380; capture outside-left
+cmp "$data/grid.png" "$data/outside-left.png"
 # Export one movie, then lock only the two selected cards.
 move 326 355; xdotool click 3; capture movie-menu
 xdotool key --delay 130 End Up Return; sleep 0.5
 xdotool keydown ctrl; click 326 355; click 532 355; xdotool keyup ctrl
+move 222 380; capture selected
+move 332 237; xdotool click 3; sleep 0.35; move 385 294; sleep 0.35
+click 830 408; move 222 380; capture outside-submenu
+cmp "$data/selected.png" "$data/outside-submenu.png"
 move 327 395; xdotool click 3; capture multi-menu
 xdotool key --delay 130 End Up Up Up Return; sleep 0.7
 python3 - "$data" <<'PY'

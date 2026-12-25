@@ -1,6 +1,8 @@
 //! BlackPearl's player owns playback independently of the current page. The full
 //! player and picture-in-picture use the same entity, decoder, and playback clock.
 mod controls;
+mod detail_tracks;
+pub(crate) use detail_tracks::DetailTracks;
 mod detection;
 mod keyboard;
 mod languages;
@@ -179,6 +181,7 @@ pub struct Player {
     session: Option<Session>,
     poller: Option<Task<()>>,
     frame: Option<Arc<RenderImage>>,
+    held_frame: Option<(Instant, crate::rooms::SwitchLead)>,
     state: Playback,
     generation: u64,
     title: String,
@@ -284,6 +287,7 @@ impl Player {
             session: None,
             poller: None,
             frame: None,
+            held_frame: None,
             state: Playback {
                 paused: true,
                 ..Default::default()
@@ -351,13 +355,38 @@ impl Player {
     pub fn open(&mut self, path: PathBuf, title: String, start_ms: i64, cx: &mut Context<Self>) {
         self.clear_session(cx);
         self.title = title;
+        cx.emit(PlayerEvent::Ready(false));
+        self.start_decoder(path, start_ms, cx);
+    }
+
+    pub(crate) fn switch_stream(
+        &mut self,
+        path: PathBuf,
+        start_ms: i64,
+        playing: bool,
+        lead: crate::rooms::SwitchLead,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the last rendered texture until the new decoder supplies a
+        // picture. The prepared bridge already holds the necessary segments,
+        // so opening it does not mark this viewer as buffering to the room.
+        let duration = self.state.duration;
+        self.reset_decoder();
+        self.state.duration = duration;
+        self.held_frame = Some((Instant::now(), lead));
+        self.start_decoder(path, start_ms, cx);
+        if !playing {
+            self.set_paused(true, cx);
+        }
+    }
+
+    fn start_decoder(&mut self, path: PathBuf, start_ms: i64, cx: &mut Context<Self>) {
         self.local_path = (!path.to_string_lossy().contains("://")).then(|| path.clone());
         self.detector = detection::Detector::new(path.clone(), false);
         self.audio_detector = detection::Detector::new(path.clone(), true);
         self.state.position = start_ms.max(0);
         self.state.paused = false;
         self.last_progress = Instant::now();
-        cx.emit(PlayerEvent::Ready(false));
         let options = native::Options {
             path,
             start_ms,
@@ -394,38 +423,45 @@ impl Player {
         cx.notify();
     }
 
-    fn clear_session(&mut self, cx: &mut Context<Self>) {
-        self.voice_key(false, cx);
+    // A quality switch replaces the decoder only. The current picture,
+    // title, controls, push-to-talk and room membership belong to the video.
+    fn reset_decoder(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.poller = None;
         self.session = None;
-        if let Some(frame) = self.frame.take() {
-            cx.drop_image(frame, None);
-        }
+        self.held_frame = None;
         self.state = Playback {
             paused: true,
             ..Default::default()
         };
         self.reported = None;
-        self.title.clear();
         self.local_path = None;
         self.detector = Default::default();
         self.audio_detector = Default::default();
-        self.caption.clear();
-        self.music = None;
-        self.queue = Default::default();
         self.error = None;
-        self.episode_action = false;
         self.tracks_set = false;
-        self.show_key = None;
         self.room_clock = Default::default();
-        self.room = Default::default();
         self.manual_subtitles = false;
         self.manual_audio = false;
         self.default_subtitle = -1;
         self.countdown = None;
         self.countdown_paused = false;
         self.handled_end = false;
+    }
+
+    fn clear_session(&mut self, cx: &mut Context<Self>) {
+        self.voice_key(false, cx);
+        self.reset_decoder();
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame, None);
+        }
+        self.title.clear();
+        self.caption.clear();
+        self.music = None;
+        self.queue = Default::default();
+        self.episode_action = false;
+        self.show_key = None;
+        self.room = Default::default();
         self.menu = None;
         self.menu_motion = Default::default();
         self.drag = None;
@@ -651,7 +687,19 @@ impl Player {
             session.send(cmd);
         }
     }
+    fn release_held_frame(&mut self, cx: &mut Context<Self>) {
+        if self.held_frame.take().is_some() {
+            if let Some(frame) = self.frame.take() {
+                cx.drop_image(frame, None);
+            }
+            if !self.state.ready {
+                cx.emit(PlayerEvent::Ready(false));
+            }
+        }
+    }
+
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        self.release_held_frame(cx);
         self.error = Some(error.clone());
         cx.emit(PlayerEvent::Error(error));
         cx.notify();
@@ -708,13 +756,29 @@ impl Player {
         {
             // GPUI's sprite atlas expects BGRA bytes in an image::Frame.
             let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
+            if let Some((started, lead)) = self.held_frame.take() {
+                lead.shown(started.elapsed());
+            }
             if let Some(previous) = self.frame.replace(image) {
                 cx.drop_image(previous, None);
             }
             redraw = true;
         }
-        let sampled = updates.state.is_some();
-        if let Some(mut state) = updates.state {
+        if self
+            .held_frame
+            .as_ref()
+            .is_some_and(|(started, _)| started.elapsed() >= Duration::from_secs(3))
+        {
+            self.release_held_frame(cx);
+            redraw = true;
+        }
+        // Commands such as pause can produce an empty state before mpv
+        // finishes loading. Preserve the timeline and pause state meanwhile.
+        let sample = updates
+            .state
+            .filter(|s| self.held_frame.is_none() || s.ready);
+        let sampled = sample.is_some();
+        if let Some(mut state) = sample {
             let audio_detected = state.ready
                 && self.music.is_none()
                 && self

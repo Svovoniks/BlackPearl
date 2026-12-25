@@ -1,6 +1,8 @@
 //! Frame analysis and gain control for both the microphone test and room voice.
-//! All time constants here are in 20 ms frames at 48 kHz.
-use super::{FRAME, Frame, RATE};
+//! Gain and model processing use 10 ms blocks. The portable pitch detector
+//! and Opus encoder use 20 ms frames.
+mod silero;
+use super::{BLOCK, Block, FRAME, Frame, RATE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) enum Processing {
@@ -29,7 +31,7 @@ fn db(power: f32) -> f32 {
 
 // Second-order Butterworth, transposed direct form II. The voice band filters
 // are used only by the detector, including in unprocessed mode.
-struct Filter {
+pub(super) struct Filter {
     b: f32,
     middle: f32,
     a1: f32,
@@ -38,7 +40,7 @@ struct Filter {
     z2: f32,
 }
 impl Filter {
-    fn new(hz: f32, high_pass: bool) -> Self {
+    pub(super) fn new(hz: f32, high_pass: bool) -> Self {
         let w = std::f32::consts::TAU * hz / RATE as f32;
         let alpha = w.sin() * std::f32::consts::FRAC_1_SQRT_2;
         let sign = if high_pass { -1. } else { 1. };
@@ -52,7 +54,7 @@ impl Filter {
             z2: 0.,
         }
     }
-    fn run(&mut self, x: f32) -> f32 {
+    pub(super) fn run(&mut self, x: f32) -> f32 {
         let y = self.b * x + self.z1;
         self.z1 = self.middle * x - self.a1 * y + self.z2;
         self.z2 = self.b * x - self.a2 * y;
@@ -192,7 +194,7 @@ impl Default for Level {
     }
 }
 impl Level {
-    fn apply(&mut self, frame: &mut Frame, confident: bool) {
+    fn apply(&mut self, frame: &mut Block, confident: bool) {
         if confident {
             let sample = db(power(frame));
             if sample >= -80. {
@@ -205,34 +207,34 @@ impl Level {
         // A closer microphone has to stay 15 dB louder for two seconds
         // before replacing the learned level. Never relearn from a pause.
         let recent = self.recent.get_or_insert(sample);
-        *recent += (sample - *recent) / 25.;
+        *recent += (sample - *recent) / 50.;
         self.louder =
-            if self.learned >= 50 && self.speech.is_some_and(|level| *recent - level > 15.) {
+            if self.learned >= 100 && self.speech.is_some_and(|level| *recent - level > 15.) {
                 self.louder + 1
             } else {
                 0
             };
-        if self.louder >= 100 {
+        if self.louder >= 200 {
             self.speech = None;
             self.learned = 0;
             self.louder = 0;
         }
         let avg = self.speech.get_or_insert(sample);
         if sample > *avg - 20. {
-            self.learned = (self.learned + 1).min(500);
+            self.learned = (self.learned + 1).min(1000);
             *avg += (sample - *avg) / self.learned as f32;
         }
     }
-    fn adjust(&mut self, frame: &mut Frame) {
+    fn adjust(&mut self, frame: &mut Block) {
         let desired = self
             .speech
-            .map_or(0., |db| (-23. - db).clamp(0., self.max_db));
+            .map_or(self.gain_db, |db| (-23. - db).clamp(0., self.max_db));
         let difference = desired - self.gain_db;
         self.moving = difference.abs() > if self.moving { 0.25 } else { 3. };
-        let step = if self.learned <= 50 {
-            1.
+        let step = if self.learned < 100 {
+            0.5
         } else if self.moving {
-            0.04
+            0.02
         } else {
             0.
         };
@@ -242,14 +244,14 @@ impl Level {
         let peak = frame.iter().map(|x| x.abs()).fold(0., f32::max) * start.max(end);
         let ceiling = (0.95 / peak.max(0.95)).min(1.);
         let limit = self.limiter.min(ceiling);
-        self.limiter = (limit + 0.12).min(ceiling);
+        self.limiter = (limit + 0.06).min(ceiling);
         if limit < 0.89 && self.gain_db > 0. {
-            self.max_db = (self.max_db.min(self.gain_db) - 0.04).max(0.);
+            self.max_db = (self.max_db.min(self.gain_db) - 0.02).max(0.);
         } else {
-            self.max_db = (self.max_db + 0.0004).min(30.);
+            self.max_db = (self.max_db + 0.0002).min(30.);
         }
         for (i, x) in frame.iter_mut().enumerate() {
-            let t = (i + 1) as f32 / FRAME as f32;
+            let t = (i + 1) as f32 / BLOCK as f32;
             *x *= (start + t * (end - start)) * (limit + t * (self.limiter - limit));
         }
     }
@@ -310,6 +312,7 @@ impl Noise {
 pub(super) struct Processor {
     rumble: Filter,
     detector: Detector,
+    silero: Option<Box<silero::Speech>>,
     level: Level,
     noise: Noise,
     native: Option<Box<super::native::Denoisers>>,
@@ -322,6 +325,7 @@ impl Default for Processor {
         Self {
             rumble: Filter::new(60., true),
             detector: Default::default(),
+            silero: None,
             level: Default::default(),
             noise: Default::default(),
             native: None,
@@ -346,10 +350,22 @@ impl Processor {
             self.level = Level {
                 speech: Some(speech),
                 max_db,
-                learned: 500,
+                learned: 1000,
                 gain_db: (-23. - speech).clamp(0., max_db),
                 ..Default::default()
             };
+        }
+    }
+    // An early estimate may be movie dialogue leaking into the microphone,
+    // or the voice held down by AEC3. Preserve established calibrations.
+    pub fn recheck_level(&mut self, forget: bool) {
+        self.level.max_db = 30.;
+        if self.level.learned < 1000 {
+            self.level.learned = 0;
+            if forget {
+                self.level.speech = None;
+                self.level.recent = None;
+            }
         }
     }
     pub fn learned(&self) -> Option<(f32, f32)> {
@@ -359,47 +375,85 @@ impl Processor {
         // A quick mute invalidates all samples, but the gain belongs to the
         // device. Preserve it so push-to-talk doesn't reset every sentence.
         let level = std::mem::take(&mut self.level);
+        let mut silero = self.silero.take();
+        if let Some(detector) = &mut silero {
+            detector.reset(false);
+        }
         *self = Self {
             level,
+            silero,
             ..Default::default()
         };
     }
 
+    #[cfg(test)]
+    pub(super) fn use_pitch_detector(&mut self, mode: Processing) {
+        self.configure(mode);
+        self.silero = None;
+    }
+
+    fn configure(&mut self, mode: Processing) {
+        self.mode = Some(mode);
+        self.native = super::native::Denoisers::open(mode);
+        if let Some(detector) = &mut self.silero {
+            detector.reset(self.native.is_some());
+        } else {
+            self.silero = silero::Speech::open(self.native.is_some());
+        }
+    }
+
     pub fn process(&mut self, frame: &mut Frame, mode: Processing) -> (bool, f32) {
         if self.mode != Some(mode) {
-            self.mode = Some(mode);
-            self.native = super::native::Denoisers::open(mode);
+            self.configure(mode);
         }
         if mode != Processing::Off {
             for x in frame.iter_mut() {
                 *x = self.rumble.run(*x);
             }
         }
-        let (mut speech, voiced) = self.detector.analyze(frame);
-        if mode != Processing::Off {
-            if voiced {
-                self.tail = 7;
-            } else {
-                self.tail = self.tail.saturating_sub(1);
+        let (mut speech, voiced) = if self.silero.is_none() {
+            self.detector.analyze(frame)
+        } else {
+            (false, false)
+        };
+        let mut restored = false;
+        for block in frame.as_chunks_mut::<BLOCK>().0 {
+            let probability = self.silero.as_mut().and_then(|vad| vad.hear(block));
+            if probability.is_none() {
+                self.silero = None;
             }
-            // Bring quiet speech to the model's working level first. If a
-            // native processor fails, keep this unmodified input and resume
-            // portable processing immediately.
-            self.level.apply(frame, speech);
-            let mut processed = *frame;
-            if let Some(rescued) = self
-                .native
-                .as_mut()
-                .and_then(|engine| engine.process(&mut processed, voiced, self.level.gain_db))
-            {
-                *frame = processed;
-                speech = rescued || self.clean.analyze(frame).0;
-            } else {
-                self.native = None;
-                if mode == Processing::Standard {
-                    self.noise.process(frame, self.tail != 0);
+            let mut raw = None;
+            let mut rescued = false;
+            if mode != Processing::Off {
+                // Raw Silero confidence sets input gain and guides the voice guard.
+                self.level
+                    .apply(block, probability.map_or(speech, |p| p >= 0.6));
+                if let Some(engine) = &mut self.native {
+                    if let Some((aligned, recovered)) =
+                        engine.process(block, probability, voiced, self.level.gain_db)
+                    {
+                        raw = Some(aligned);
+                        rescued = recovered;
+                        restored |= rescued;
+                    } else {
+                        self.native = None;
+                    }
                 }
             }
+            if let Some(detector) = &mut self.silero {
+                speech = detector.decide(block, raw.as_ref(), rescued, self.level.speech.is_some());
+            }
+        }
+        if self.silero.is_none() && self.native.is_some() {
+            speech = restored || self.clean.analyze(frame).0;
+        }
+        if self.native.is_none() && mode == Processing::Standard {
+            self.tail = if voiced || speech {
+                7
+            } else {
+                self.tail.saturating_sub(1)
+            };
+            self.noise.process(frame, self.tail != 0);
         }
         (speech, ((db(power(frame)) + 60.) / 50.).clamp(0., 1.))
     }
@@ -465,17 +519,17 @@ mod tests {
     #[test]
     fn quiet_pauses_and_short_peaks_do_not_trigger_recalibration() {
         let mut level = Level::default();
-        for _ in 0..600 {
+        for _ in 0..1200 {
             level.learn(-55.);
         }
-        for _ in 0..20 {
+        for _ in 0..40 {
             level.learn(-24.);
         }
-        for _ in 0..200 {
+        for _ in 0..400 {
             level.learn(-79.);
         }
         assert!(level.speech.unwrap() < -53.);
-        for _ in 0..210 {
+        for _ in 0..420 {
             level.learn(-24.);
         }
         assert!((level.speech.unwrap() + 24.).abs() < 0.01);

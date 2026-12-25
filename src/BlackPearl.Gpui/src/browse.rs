@@ -4,6 +4,7 @@ mod artwork;
 pub(crate) mod catalog;
 mod details;
 mod grid;
+pub(crate) mod guest;
 mod home;
 mod inspector;
 mod metadata;
@@ -65,6 +66,7 @@ pub enum BrowseEvent {
     SetWatched(Vec<String>, bool),
     QueueMany(Vec<String>),
     FixMatch(String),
+    FindSubtitles(String),
     ExportNfo(String),
     EditMetadata(Vec<String>, MetadataEdit),
     Acquire(String, Option<i32>),
@@ -108,6 +110,7 @@ impl Route {
 
 pub struct Browse {
     theme: Theme,
+    library: crate::library::Library,
     db: Catalog,
     queues: Entity<crate::queues::Queues>,
     acquisition: Option<Entity<crate::acquisition::Acquisition>>,
@@ -117,6 +120,7 @@ pub struct Browse {
     input: Entity<TextInput>,
     focus: FocusHandle,
     home: Home,
+    owner: guest::Owner,
     width: f32,
     category_thread: ThreadBar,
     search_thread: ThreadBar,
@@ -170,6 +174,7 @@ fn control_base(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
     center()
         .id(id)
         .tab_stop(true)
+        .tab_index(0)
         .flex_none()
         .cursor_pointer()
         .h(px(40.))
@@ -201,6 +206,7 @@ fn quiet(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
 impl Browse {
     pub fn new(
         theme: Theme,
+        library: crate::library::Library,
         queues: Entity<crate::queues::Queues>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -233,6 +239,7 @@ impl Browse {
         .detach();
         Self {
             theme,
+            library,
             db: Catalog::default(),
             queues,
             acquisition: None,
@@ -242,6 +249,7 @@ impl Browse {
             input,
             focus: cx.focus_handle(),
             home: Home::default(),
+            owner: guest::Owner::default(),
             width: 900.,
             category_thread: Default::default(),
             search_thread: Default::default(),
@@ -283,6 +291,7 @@ impl Browse {
         cx.notify();
     }
     pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
+        self.inspector.invalidate();
         self.db = Catalog::new(items);
         self.home.rebuild(&self.db, cx);
         self.refresh(cx);
@@ -290,6 +299,11 @@ impl Browse {
     pub fn navigate(&mut self, page: BrowsePage, window: &mut Window, cx: &mut Context<Self>) {
         self.artwork.editor = None;
         self.artwork.message.clear();
+        if page == BrowsePage::Library && self.resume_mirror(cx) {
+            self.focus.focus(window, cx);
+            return;
+        }
+        self.leave_mirror(page, cx);
         let mut loc = Location::new(page);
         loc.search = self.route.location.search.clone();
         loc.category = self.route.location.category;
@@ -315,6 +329,7 @@ impl Browse {
             self.clear_selection(cx);
             return true;
         }
+        self.detach_guest(true, cx);
         let Some(route) = self.history.pop() else {
             return false;
         };
@@ -333,6 +348,7 @@ impl Browse {
         self.push(loc, cx);
     }
     fn push(&mut self, location: Location, cx: &mut Context<Self>) {
+        self.detach_guest(false, cx);
         let page = if let Some(i) = location
             .detail
             .as_ref()
@@ -376,7 +392,8 @@ impl Browse {
         {
             vec![]
         } else {
-            self.db.browse(loc)
+            self.mirror_cards()
+                .unwrap_or_else(|| self.db.browse(&self.route.location))
         };
         self.menu = None;
         self.cursor = None;
@@ -386,6 +403,7 @@ impl Browse {
         self.clear_selection(cx);
     }
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.detach_guest(false, cx);
         self.route.grid = UniformListScrollHandle::new();
         self.refresh(cx);
     }
@@ -512,7 +530,7 @@ impl Render for Browse {
             .and_then(|id| self.db.by_id.get(id))
             .copied()
         {
-            self.details(i, cx)
+            self.details(i, window, cx)
         } else if self.route.location.page == BrowsePage::Home
             && self.route.location.series.is_none()
         {
@@ -531,7 +549,23 @@ impl Render for Browse {
             .text_color(self.theme.ink)
             .text_size(px(14.))
             .on_key_down(cx.listener(Self::key))
-            .child(page)
+            .child(
+                if matches!(
+                    self.route.location.page,
+                    BrowsePage::Library | BrowsePage::Search
+                ) && let Some(bar) = self.activity_bar(cx)
+                {
+                    col()
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(bar)
+                        .child(div().flex_1().min_h_0().min_w_0().child(page))
+                        .into_any_element()
+                } else {
+                    page
+                },
+            )
             .when_some(self.artwork.editor.clone(), |el, input| {
                 el.child(self.edit_dialog(input, cx))
             })

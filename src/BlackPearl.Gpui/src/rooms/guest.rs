@@ -20,7 +20,6 @@ struct Route {
 pub(super) struct Guest {
     focus: FocusHandle,
     width: f32,
-    height: f32,
     history: Vec<Route>,
     scroll: UniformListScrollHandle,
     home_scroll: ScrollHandle,
@@ -43,7 +42,6 @@ impl Guest {
         Self {
             focus: cx.focus_handle(),
             width: 900.,
-            height: 0.,
             history: vec![],
             scroll: UniformListScrollHandle::new(),
             home_scroll: ScrollHandle::new(),

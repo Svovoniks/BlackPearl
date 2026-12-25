@@ -160,7 +160,7 @@ impl Client {
     }
     async fn opened(&self) -> String {
         loop {
-            if let Update::Open(source, _, _, _) = self.next().await {
+            if let Update::Open(source, ..) = self.next().await {
                 return source;
             }
         }
@@ -719,7 +719,7 @@ async fn converted_video_and_sidecar_over_loopback() {
             .send(Command::Start(
                 video.to_str().unwrap().into(),
                 "Sample".into(),
-                0,
+                4250,
             ))
             .await;
         let assets = loop {
@@ -729,7 +729,13 @@ async fn converted_video_and_sidecar_over_loopback() {
         };
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].2, subtitle.to_str().unwrap());
+        let original_progress = loop {
+            if let Update::Buffer(progress) = bob.next().await {
+                break progress;
+            }
+        };
         let original = bob.opened().await;
+        original_progress.set_player(true, 5250);
         let media = bob.until(|s| s.media.is_some()).await.media.unwrap();
         assert!(
             !serde_json::to_string(&media)
@@ -755,7 +761,23 @@ async fn converted_video_and_sidecar_over_loopback() {
                 break progress;
             }
         };
-        let playlist = bob.opened().await;
+        // The paused guest needs the probe piece and the exact pause
+        // position before handing over. Neither should depend on an HTTP
+        // request from its decoder to start the conversion.
+        let playlist = loop {
+            if let Update::Open(source, _, start, playing, prepared) = bob.next().await {
+                assert!(prepared.is_some());
+                assert_eq!((start, playing), (4250, false));
+                break source;
+            }
+        };
+        timeout(Duration::from_secs(1), async {
+            while progress.until_ms(0, 5250) != Some(5250) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the switch did not prefetch the paused segment");
         assert!(
             playlist.ends_with("video.m3u8"),
             "conversion fell back to the original"

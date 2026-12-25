@@ -266,7 +266,7 @@ impl MediaItem {
         tracks::resolve(self, settings);
     }
 
-    fn apply_runtime(&mut self) {
+    pub(super) fn apply_runtime(&mut self) {
         if !self.is_music()
             && !self.metadata_locked
             && !self
@@ -405,6 +405,18 @@ pub(crate) fn write(
         "A media record needs an ID and path"
     );
     item.ensure_identity();
+    // An editor may have opened before a background header read finished.
+    // Keep the result only while the file's identity is unchanged.
+    if let Some(old) = previous
+        && old.path == item.path
+        && old.file_size == item.file_size
+        && old.file_write_time == item.file_write_time
+    {
+        item.file_video_width = item.file_video_width.or(old.file_video_width);
+        item.file_video_height = item.file_video_height.or(old.file_video_height);
+        item.file_runtime_minutes = item.file_runtime_minutes.or(old.file_runtime_minutes);
+        item.duration_seconds = item.duration_seconds.or(old.duration_seconds);
+    }
     item.apply_runtime();
     // Computed properties from System.Text.Json are derived from the actual
     // fields on read. Do not re-emit old captions after a metadata edit.

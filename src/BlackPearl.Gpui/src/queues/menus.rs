@@ -370,7 +370,12 @@ impl Queues {
             .bg(t.surface)
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
-            .on_mouse_down_out(cx.listener(|s, _, window, cx| s.dismiss(window, cx)))
+            .on_mouse_down_out(cx.listener(move |s, event, window, cx| {
+                if !filter {
+                    crate::input::dismiss_context_click(event, window, cx);
+                }
+                s.dismiss(window, cx);
+            }))
             .children(menu.rows.iter().enumerate().map(|(i, choice)| {
                 column()
                     .flex_none()

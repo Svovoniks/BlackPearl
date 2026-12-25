@@ -87,6 +87,31 @@ if (Test-Path -LiteralPath (Join-Path $MediaDirectory 'libcld3.dll')) {
     $files['media-licenses/LICENSE-CLD3.txt'] = Join-Path $MediaDirectory 'LICENSE-CLD3.txt'
     $files['media-licenses/LICENSE-tesseract.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-tesseract.txt'
 }
+if (Test-Path -LiteralPath (Join-Path $MediaDirectory 'webrtc-apm.dll')) {
+    $apm = Join-Path $MediaDirectory 'webrtc-apm.dll'
+    if ((Get-FileHash -LiteralPath $apm).Hash -ne '89ab213150e0a3f7d0ca6424ef8f72e2402adabcfae8a369976b8b27df207411') {
+        throw 'Unexpected WebRTC APM library.'
+    }
+    $files['webrtc-apm.dll'] = $apm
+    $files['media-licenses/LICENSE-webrtc.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-webrtc.txt'
+}
+if (Test-Path -LiteralPath (Join-Path $MediaDirectory 'silero_vad.onnx')) {
+    $voiceHashes = @{
+        'silero_vad.onnx' = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
+        'onnxruntime.dll' = 'cb2fa518b18356617f6f9f460c012501da2819ec7e5c1d80bd8f5de20492db0c'
+        'onnxruntime_providers_shared.dll' = '8cea20be64259950cda8643af0ed42c2a424400fc3bb9bb29f9a35cee6b3419f'
+    }
+    foreach ($name in $voiceHashes.Keys) {
+        $file = Join-Path $MediaDirectory $name
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $voiceHashes[$name]) { throw "Unexpected $name." }
+        $path = if ($name.EndsWith('.onnx')) { "Models/$name" } else { $name }
+        $files[$path] = $file
+    }
+    $files['media-licenses/LICENSE-silero.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-silero.txt'
+    foreach ($notice in 'LICENSE-onnxruntime.txt','NOTICE-onnxruntime.txt') {
+        $files["media-licenses/$notice"] = Join-Path $MediaDirectory $notice
+    }
+}
 foreach ($filter in 'rnnoise','deepfilter') {
     $file = Join-Path $MediaDirectory "$filter.dll"
     if (Test-Path -LiteralPath $file) {

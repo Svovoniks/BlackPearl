@@ -109,7 +109,7 @@ impl Shell {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let queues = cx.new(|cx| Queues::new(library.clone(), theme, window, cx));
-        let browse = cx.new(|cx| Browse::new(theme, queues.clone(), window, cx));
+        let browse = cx.new(|cx| Browse::new(theme, library.clone(), queues.clone(), window, cx));
         browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let rooms = cx.new(|cx| Rooms::new(library.clone(), theme, window, cx));
         let settings = cx.new(|cx| Settings::new(library.clone(), theme, window, cx));
@@ -124,6 +124,22 @@ impl Shell {
         cx.subscribe_in(&acquisition, window, Self::acquisition_event)
             .detach();
         cx.observe(&rooms, |s, _, cx| s.room_update(cx)).detach();
+        cx.subscribe_in(
+            &rooms,
+            window,
+            |s, _, action: &crate::browse::guest::LibraryAction, window, cx| {
+                s.library_action(*action, window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &browse,
+            window,
+            |s, _, action: &crate::browse::guest::LibraryAction, window, cx| {
+                s.library_action(*action, window, cx)
+            },
+        )
+        .detach();
         cx.observe(&queues, |s, _, cx| s.publish_queues(cx))
             .detach();
         let lookup = cx.new(|cx| Lookup::new(library.clone(), options.data, theme, window, cx));

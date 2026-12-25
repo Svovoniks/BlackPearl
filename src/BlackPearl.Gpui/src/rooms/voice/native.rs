@@ -124,7 +124,7 @@ impl Backend {
 }
 
 use super::{
-    Frame, Processing,
+    Processing,
     guard::{Guard, Hum, Onset},
 };
 use std::time::Instant;
@@ -200,61 +200,64 @@ impl Denoisers {
             timing: Timing::default(),
         }))
     }
-    pub fn process(&mut self, frame: &mut Frame, voiced: bool, gain_db: f32) -> Option<bool> {
-        let mut rescued = false;
-        for block in frame.as_chunks_mut::<BLOCK>().0 {
-            let mut light = [0.; BLOCK];
-            let mut voice = 0.;
-            if let Some(engine) = &mut self.light {
-                if let Some(score) = engine.run(block, &mut light) {
-                    voice = score;
-                } else {
-                    self.light = None;
-                }
-            }
-            let mut clean = [0.; BLOCK];
-            let mut other = None;
-            let mut delay = None;
-            if let Some(engine) = &mut self.deep {
-                let start = Instant::now();
-                let ok = engine.run(block, &mut clean).is_some();
-                if ok {
-                    delay = Some(engine.delay);
-                    if let Some(light_engine) = &self.light
-                        && engine.delay >= light_engine.delay
-                    {
-                        other = Some(
-                            self.light_delay
-                                .align(&light, engine.delay - light_engine.delay),
-                        );
-                    }
-                }
-                if !ok || self.timing.too_slow(start.elapsed().as_secs_f32() * 1000.) {
-                    // Keep RNNoise running in parallel. It is already warm
-                    // when the slower model can't keep up with capture.
-                    self.deep = None;
-                }
-            }
-            let delay = if let Some(delay) = delay {
-                delay
+    pub fn process(
+        &mut self,
+        block: &mut Block,
+        probability: Option<f32>,
+        voiced: bool,
+        gain_db: f32,
+    ) -> Option<(Block, bool)> {
+        let mut light = [0.; BLOCK];
+        let mut voice = 0.;
+        if let Some(engine) = &mut self.light {
+            if let Some(score) = engine.run(block, &mut light) {
+                voice = score;
             } else {
-                clean = light;
-                self.light.as_ref()?.delay
-            };
-            let raw = self.raw_delay.align(block, delay);
-            let hum = self.hum.check(block, voice);
-            let probability = if voiced { 1. } else { voice };
-            rescued |=
-                self.guard
-                    .process(&raw, &mut clean, other.as_ref(), probability, gain_db, hum);
-            self.onset.add(&raw, &clean);
-            let peak = clean.iter().map(|x| x.abs()).fold(0., f32::max);
-            let limit = 0.95 / peak.max(0.95);
-            for (sample, x) in block.iter_mut().zip(clean) {
-                *sample = x * limit;
+                self.light = None;
             }
         }
-        Some(rescued)
+        let mut clean = [0.; BLOCK];
+        let mut other = None;
+        let mut delay = None;
+        if let Some(engine) = &mut self.deep {
+            let start = Instant::now();
+            let ok = engine.run(block, &mut clean).is_some();
+            if ok {
+                delay = Some(engine.delay);
+                if let Some(light_engine) = &self.light
+                    && engine.delay >= light_engine.delay
+                {
+                    other = Some(
+                        self.light_delay
+                            .align(&light, engine.delay - light_engine.delay),
+                    );
+                }
+            }
+            if !ok || self.timing.too_slow(start.elapsed().as_secs_f32() * 1000.) {
+                // Keep RNNoise running in parallel. It is already warm
+                // when the slower model can't keep up with capture.
+                self.deep = None;
+            }
+        }
+        let delay = if let Some(delay) = delay {
+            delay
+        } else {
+            clean = light;
+            self.light.as_ref()?.delay
+        };
+        let raw = self.raw_delay.align(block, delay);
+        let hum = self.hum.check(block, voice);
+        let probability = probability.unwrap_or(if voiced { 1. } else { voice });
+        let rescued =
+            self.guard
+                .process(&raw, &mut clean, other.as_ref(), probability, gain_db, hum);
+        self.onset.add(&raw, &clean);
+        let peak = clean.iter().map(|x| x.abs()).fold(0., f32::max);
+        let limit = 0.95 / peak.max(0.95);
+        for (sample, x) in block.iter_mut().zip(clean) {
+            *sample = x * limit;
+        }
+        Some((raw, rescued))
     }
 }
 
