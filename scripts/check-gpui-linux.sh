@@ -166,8 +166,10 @@ import json, pathlib, sqlite3, sys
 root = pathlib.Path(sys.argv[1])
 file = root / 'Harbour.mp4'
 art = pathlib.Path('src/BlackPearl.Desktop/Assets/BlackPearl.png').resolve()
+# A remapped legacy row may still have the previous copy's size.
+assert file.stat().st_size != 10_000
 item = dict(id='film', kind='Movie', title='Harbour 10', year=2009, matched=True,
-            path=str(file), fileSize=file.stat().st_size, poster=str(art),
+            path=str(file), fileSize=10_000, poster=str(art),
             available=True, runtimeMinutes=2, fileRuntimeMinutes=2, overview='A small town on the coast.')
 with sqlite3.connect(root / 'library.db') as db:
     db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')

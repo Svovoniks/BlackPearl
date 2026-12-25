@@ -39,10 +39,10 @@ impl HeaderProbe {
         let file = std::fs::metadata(&self.path).ok()?;
         let size = i64::try_from(file.len()).ok()?;
         let modified = scan::ticks(file.modified().ok()?);
-        (file.is_file()
-            && self.size.is_none_or(|s| s == size)
-            && self.modified.is_none_or(|t| t == modified))
-        .then_some((size, modified))
+        // An imported path can now point to another copy. Compare the
+        // actual file before and after probing. The saved size and time
+        // guard against concurrent database edits separately in save().
+        file.is_file().then_some((size, modified))
     }
 
     fn fill(&self, db: &mut Connection) -> Result<bool> {
@@ -158,6 +158,43 @@ mod tests {
             store::raw_item(&db, &row.id)?.unwrap().file_video_width,
             Some(1920)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_imported_size_does_not_mask_the_local_video() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        let path = dir.path().join("Harbour.mp4");
+        std::fs::write(&path, b"new local file")?;
+        let item = MediaItem {
+            id: "mapped".into(),
+            path: path.to_string_lossy().into_owned(),
+            available: true,
+            file_size: Some(10_000),
+            file_write_time: Some(1234),
+            ..Default::default()
+        };
+        library.save(&item)?;
+        let probe = item.missing_headers().unwrap();
+        let before = probe.signature().expect("the local file can be probed");
+        assert_eq!(before.0, 14);
+        let picture = MediaItem {
+            file_video_width: Some(480),
+            file_video_height: Some(270),
+            ..Default::default()
+        };
+        let mut db = library.connect()?;
+        assert!(probe.save(&mut db, before, &picture)?);
+        let saved = store::raw_item(&db, &item.id)?.unwrap();
+        assert_eq!(
+            (saved.file_video_width, saved.file_video_height),
+            (Some(480), Some(270))
+        );
+        // A subsequent scan still has to see the original stamp so it can
+        // invalidate cached metadata from the former copy.
+        assert_eq!(saved.file_size, item.file_size);
+        assert_eq!(saved.file_write_time, item.file_write_time);
         Ok(())
     }
 
