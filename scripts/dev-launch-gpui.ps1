@@ -43,7 +43,10 @@ if (!$Stop) {
 }
 # Only the preview launched with this exact executable responds to this file.
 foreach ($old in Get-Process -Name blackpearl -ErrorAction SilentlyContinue) {
-    if ($old.Path -ne $Exe -or !(Test-Path (Join-Path $folder ".blackpearl-$($old.Id).ready"))) { continue }
+    # Cargo replaces the binary on rebuild. Linux appends " (deleted)" to
+    # the old /proc/<pid>/exe path, even though its window is still running.
+    $same = if ($IsLinux) { $old.Path -ceq $Exe -or $old.Path -ceq "$Exe (deleted)" } else { $old.Path -eq $Exe }
+    if (!$same -or !(Test-Path -LiteralPath (Join-Path $folder ".blackpearl-$($old.Id).ready"))) { continue }
     Set-Content -LiteralPath (Join-Path $folder ".blackpearl-$($old.Id).stop") -Value 'stop'
     if (!$old.WaitForExit(20000)) { throw "Preview $($old.Id) did not close. The library may still be open." }
 }

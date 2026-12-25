@@ -156,7 +156,15 @@ click 325 173; capture queue
 move 470 554; xdotool click --repeat 2 --delay 100 1
 sleep 1
 move 768 740; xdotool key space; capture queue-player
+# Replacing the binary makes /proc/<pid>/exe end in " (deleted)". The
+# launcher must still find this exact development build and close its window.
+cp -p "$GPUI_CHECK_DIR/blackpearl" "$GPUI_CHECK_DIR/rebuilt"
+mv "$GPUI_CHECK_DIR/rebuilt" "$GPUI_CHECK_DIR/blackpearl"
 launch -Stop
+if xdotool getwindowgeometry "$wid" >/dev/null 2>&1; then
+    echo "The old preview window survived a rebuild." >&2
+    exit 1
+fi
 python3 - "$data" <<'PY'
 import json, pathlib, sqlite3, sys
 root = pathlib.Path(sys.argv[1])
