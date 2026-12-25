@@ -182,6 +182,13 @@ PY
     xdotool mousedown 1; capture pressed
     xdotool mouseup 1; move 222 380; capture movies
     click 326 311; move 222 380
+    # The expander target covers the full header, including its empty end.
+    # Test both, since the second header moves when the first opens.
+    move 1030 518; capture file-hover
+    click 1030 518; move 222 380; capture file-open
+    click 1030 518
+    click 1030 559; move 222 380; capture artwork-open
+    click 1030 559; move 222 380
     xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
     capture narrow
     launch -Stop
@@ -191,9 +198,10 @@ root, scale = pathlib.Path(sys.argv[1]), float(sys.argv[2])
 with sqlite3.connect(root / 'library.db') as db:
     assert db.execute("""select json_extract(json,'$.fileVideoWidth'),
         json_extract(json,'$.fileVideoHeight') from media""").fetchone() == (640,480)
-rgb = subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/'hover.png'),
-                               '-f','rawvideo','-pix_fmt','rgb24','-'])
-def pixel(x, y):
+def frame(name):
+    return subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/(name+'.png')),
+                                    '-f','rawvideo','-pix_fmt','rgb24','-'])
+def pixel(x, y, rgb=frame('hover')):
     i = 3 * (y * round(1280*scale) + round(x*scale))
     return rgb[i:i+3]
 # The side of the rounded button must paint outside the content inset.
@@ -215,6 +223,13 @@ assert abs(bottom-(snap(110)+snap(6)+snap(38*0.882))) <= 1, (root,bottom)
 middle = int(270 * scale)
 colors = [pixel(1090,y)[0] for y in range(middle-2,middle+2)]
 assert max(colors)-min(colors) <= 2, (root,colors)
+assert pixel(900,round(518*scale),frame('file-hover')) == bytes.fromhex('1e2420'), root
+# Text below each expanded header and past the end of either collapsed label.
+for name, top in [('file-open', 545), ('artwork-open', 595)]:
+    opened = frame(name)
+    assert any(pixel(x,y,opened)[1] > 150
+               for y in range(round(top*scale), round((top+35)*scale))
+               for x in range(420,620)), (root,name)
 PY
 done
 
@@ -312,7 +327,8 @@ for i in range(24):
     item = dict(kind='Movie', title=f'Harbour {i+1}', year=2000+i, path=str(path), fileSize=path.stat().st_size,
                 poster=str(art), id=name, available=True, matched=True, runtimeMinutes=2, overview='A small town on the coast.')
     if i >= 17:
-        item.update(kind='Show', series='Observatory', title='Observatory', season=1, year=2024, episode=i-16)
+        item.update(kind='Show', series='Observatory', title='Observatory', season=1, year=2024, episode=i-16,
+                    seasonTitle='Around the horizon', seasonOverview='Three stories about the first observers of the night sky.')
     db.execute('insert into media values(?,?,?)', (name,str(path),json.dumps(item)))
     put('added:'+name, 1800000000000-i*120000)
     if i in (0, 1, 18):
@@ -328,6 +344,10 @@ sleep 1
 capture home
 move 338 288; capture resume
 click 514 288; capture details
+click 74 176; click 395 70; click 326 260; click 326 260
+move 222 380; capture season-closed
+click 1100 125; move 222 380; capture season-open
+click 1100 125; move 222 380; capture season-restored
 click 74 232; capture gallery
 click 325 181; capture queue
 # Double-click the second occurrence of the first video, after the gap.
@@ -354,7 +374,8 @@ assert db.execute("""select count(*) from media
 assert json.loads(db.execute("select value from settings where key='queues'").fetchone()[0])[0]['mediaIds']==['missing','m0','m1','m0']
 assert db.execute("select value from settings where key='activeQueue'").fetchone()==('q',)
 assert db.execute("select value from settings where key='queuePosition'").fetchone()==('2',)
-assert len({p.read_bytes() for p in root.glob('*.png')})==6
+assert (root/'season-restored.png').read_bytes() == (root/'season-closed.png').read_bytes()
+assert len({p.read_bytes() for p in root.glob('*.png')})==8
 PY
 
 # An overflowing catalog and independent scroll tracks. A track must move

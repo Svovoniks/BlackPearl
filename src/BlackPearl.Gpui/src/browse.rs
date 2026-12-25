@@ -203,6 +203,34 @@ fn quiet(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
         .active(move |s| s.bg(t.accent_soft))
 }
 
+// The Expander template in App.xaml stretches its ToggleButton across
+// the column. Empty space to the right of the label is clickable too.
+fn disclosure(id: &'static str, label: &'static str, open: bool, t: Theme) -> Stateful<Div> {
+    row()
+        .id(id)
+        .tab_stop(true)
+        .tab_index(0)
+        .flex_none()
+        .cursor_pointer()
+        .ml(px(-6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(px(8.))
+        .px(px(6.))
+        .py(px(8.))
+        .text_size(px(14.))
+        .line_height(px(19.))
+        .text_color(t.muted)
+        .hover(move |s| s.bg(t.elevated))
+        .focus_visible(move |s| s.border_color(t.accent))
+        .child(div().w(px(22.)).flex_none().child(icon(
+            if open { 0xe70d } else { 0xe76c },
+            10.,
+            t.muted,
+        )))
+        .child(label)
+}
+
 impl Browse {
     pub fn new(
         theme: Theme,

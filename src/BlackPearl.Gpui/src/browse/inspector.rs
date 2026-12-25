@@ -288,28 +288,24 @@ impl Browse {
     pub(super) fn inspector_view(&self, m: &MediaItem, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = &self.inspector;
-        let mut view = col().child(
-            row().child(
-                quiet("file-details", t)
-                    .ml(px(-6.))
-                    .child(icon(
-                        if state.expanded { 0xe70d } else { 0xe76c },
-                        10.,
-                        t.muted,
-                    ))
-                    .child("File details")
-                    .on_click(cx.listener(|this, _, _, cx| {
+        col()
+            .child(
+                disclosure("file-details", "File details", state.expanded, t).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.inspector.expanded = !this.inspector.expanded;
                         this.load_inspector(cx);
                         cx.notify();
-                    })),
-            ),
-        );
-        if !state.expanded {
-            return view;
-        }
+                    }),
+                ),
+            )
+            .when(state.expanded, |view| view.child(self.file_contents(m, cx)))
+    }
+
+    fn file_contents(&self, m: &MediaItem, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let state = &self.inspector;
         let path = m.path.clone();
-        view = view.child(
+        let view = col().ml(px(22.)).mt(px(4.)).child(
             text(m.path.clone(), 14., t.ink)
                 .py(px(4.))
                 .line_height(px(21.))

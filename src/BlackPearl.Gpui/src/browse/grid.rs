@@ -297,19 +297,12 @@ impl Browse {
             });
             if let Some(m) = data {
                 head = head.child(
-                    row().mb(px(10.)).child(
-                        quiet("season-details", t)
-                            .child(icon(
-                                if self.file_details { 0xe70d } else { 0xe76c },
-                                10.,
-                                t.muted,
-                            ))
-                            .child("Season details")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.file_details = !this.file_details;
-                                cx.notify();
-                            })),
-                    ),
+                    disclosure("season-details", "Season details", self.file_details, t)
+                        .mb(px(10.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.file_details = !this.file_details;
+                            cx.notify();
+                        })),
                 );
                 if self.file_details {
                     head = head.child(
@@ -322,7 +315,10 @@ impl Browse {
                             14.,
                             t.muted,
                         )
-                        .mb(px(12.)),
+                        .ml(px(22.))
+                        .mt(px(2.))
+                        .max_w(px(760.))
+                        .mb(px(18.)),
                     );
                 }
             }

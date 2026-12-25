@@ -384,30 +384,23 @@ impl Browse {
         col()
             .mt(px(4.))
             .child(
-                row().child(
-                    quiet("artwork-details", t)
-                        .ml(px(-6.))
-                        .child(icon(
-                            if self.artwork.expanded {
-                                0xe70d
-                            } else {
-                                0xe76c
-                            },
-                            10.,
-                            t.muted,
-                        ))
-                        .child("Artwork and matching")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.artwork.expanded = !this.artwork.expanded;
-                            cx.notify();
-                        })),
-                ),
+                disclosure(
+                    "artwork-details",
+                    "Artwork and matching",
+                    self.artwork.expanded,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.artwork.expanded = !this.artwork.expanded;
+                    cx.notify();
+                })),
             )
             .when(self.artwork.expanded, |s| {
                 s.child(
                     row()
                         .gap(px(8.))
-                        .mt(px(10.))
+                        .ml(px(22.))
+                        .mt(px(14.))
                         .flex_wrap()
                         .child(control("correct-title", t).child("Correct title").on_click(
                             cx.listener(|this, _, window, cx| this.edit_title(window, cx)),
