@@ -3,6 +3,63 @@ use gpui::{PathPromptOptions, RenderImage};
 use image::ImageReader;
 use std::sync::Arc;
 
+// WPF's clipped UniformToFill artwork starts at the image's top-left.
+// Keep GPUI's normal decoder and aspect calculation, changing only the origin.
+fn cover_image(image: Arc<RenderImage>, radius: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut scaled = ObjectFit::Cover.get_bounds(bounds, image.size(0));
+            scaled.origin = bounds.origin;
+            let _ = window.paint_image(
+                bounds,
+                scaled,
+                gpui::Corners::all(px(radius)),
+                image,
+                0,
+                false,
+            );
+        },
+    )
+    .size_full()
+}
+
+#[derive(IntoElement)]
+pub(super) struct Cover {
+    source: gpui::Resource,
+    radius: f32,
+    fallback: Option<Box<dyn FnOnce() -> AnyElement>>,
+}
+
+impl Cover {
+    pub(super) fn new(path: &str, radius: f32) -> Self {
+        Self {
+            source: gpui::Resource::Path(PathBuf::from(path).into()),
+            radius,
+            fallback: None,
+        }
+    }
+    pub(super) fn with_fallback(mut self, fallback: impl FnOnce() -> AnyElement + 'static) -> Self {
+        self.fallback = Some(Box::new(fallback));
+        self
+    }
+}
+
+impl RenderOnce for Cover {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        match window.use_asset::<gpui::ImgResourceLoader>(&self.source, cx) {
+            Some(Ok(data)) if data.frame_count() > 1 => img(data)
+                .size_full()
+                .rounded(px(self.radius))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            Some(Ok(data)) => cover_image(data, self.radius).into_any_element(),
+            Some(Err(_)) if self.fallback.is_some() => self.fallback.unwrap()(),
+            _ => div().size_full().into_any_element(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Artwork {
     pub root: PathBuf,
@@ -94,10 +151,10 @@ impl Browse {
                 .overflow_hidden()
                 .child(
                     div().absolute().inset(px(-90.)).child(
-                        img(image)
+                        div()
                             .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .opacity(0.32),
+                            .opacity(0.32)
+                            .child(cover_image(image, 0.)),
                     ),
                 )
                 .child(
@@ -420,14 +477,17 @@ pub(super) fn home_backdrop(
     row: bool,
     window: &mut Window,
     cx: &mut gpui::App,
-) -> Option<gpui::Img> {
+) -> Option<Div> {
     let image = window
         .use_asset::<HomeBlur>(&(path.to_owned(), row), cx)
         .flatten()?;
-    Some(img(image).size_full().opacity(0.32).object_fit(if row {
-        ObjectFit::Fill
+    Some(div().size_full().opacity(0.32).child(if row {
+        img(image)
+            .size_full()
+            .object_fit(ObjectFit::Fill)
+            .into_any_element()
     } else {
-        ObjectFit::Cover
+        cover_image(image, 20.).into_any_element()
     }))
 }
 

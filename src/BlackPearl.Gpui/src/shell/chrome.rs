@@ -251,6 +251,8 @@ impl Shell {
             .when(fold < 0.34, |d| {
                 d.child(
                     div()
+                        .h(px(20.))
+                        .line_height(px(19.))
                         .whitespace_nowrap()
                         .opacity((1. - 3. * fold).max(0.))
                         .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -271,8 +273,12 @@ impl Shell {
         let aimed = self.aimed(window);
         let mut navigation = div()
             .id("nav-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
+            // The stacked WPF buttons have separate margins. A block
+            // layout collapses the gap above Queues by the previous 2 DIPs.
+            .flex()
+            .flex_col()
+            .pr(px(12.))
             .overflow_y_scroll()
             .track_scroll(&self.rail.scroll);
         for (page, code) in self.entries() {
@@ -339,7 +345,19 @@ impl Shell {
             .border_color(t.line)
             .bg(t.surface)
             .child(header)
-            .child(navigation)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .mr(px(-12.))
+                    .child(navigation)
+                    .child(crate::scrollbar::rail(
+                        "sidebar-scrollbar",
+                        &self.rail.scroll,
+                        t,
+                    )),
+            )
             .child(div().h(px(8.)).flex_none())
             .when_some(self.playback.title.clone(), |el, title| {
                 el.child(
@@ -499,12 +517,28 @@ impl Shell {
                     })),
             );
         }
-        div().size_full().flex().flex_col().items_center().justify_center()
+        let stack = div().w_full().min_h_full().py(px(24.)).flex().flex_col().items_center().justify_center()
             .child(img(self.logo.clone()).size(px(72.)).mb(px(24.)))
             .child(div().relative().top(px(32.) - display_baseline(window, 36., 46.)).font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
             .child(div().max_w(px(560.)).mt(px(10.)).mb(px(28.)).text_size(px(15.)).line_height(px(21.)).text_color(t.muted).text_center()
                 .child("Add your videos or join a friend. Only whoever plays a video needs its file."))
-            .child(actions)
+            .child(actions);
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("welcome-scroll")
+                    .size_full()
+                    .track_scroll(&self.welcome_scroll)
+                    .overflow_y_scroll()
+                    .child(stack),
+            )
+            .child(crate::scrollbar::vertical(
+                "welcome-scrollbar",
+                &self.welcome_scroll,
+                t,
+            ))
     }
 
     fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {

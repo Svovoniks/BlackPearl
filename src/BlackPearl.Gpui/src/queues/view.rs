@@ -33,6 +33,19 @@ pub(super) fn hint(
 }
 
 const ROW_HEIGHT: f32 = 77.;
+const GALLERY_ROW_HEIGHT: f32 = 233.;
+
+fn gallery_columns(viewport: Size<Pixels>, count: usize, row_height: Pixels) -> usize {
+    // Try the full width first. Keeping the previous scrollbar's gutter after
+    // a resize could force an extra row and leave the scrollbar stuck on.
+    let fit = |width: Pixels| ((width / px(228.)).floor() as usize).max(1);
+    let columns = fit(viewport.width);
+    if row_height * count.div_ceil(columns) > viewport.height {
+        fit(viewport.width - px(scrollbar::WIDTH))
+    } else {
+        columns
+    }
+}
 
 #[derive(Clone)]
 struct Drag {
@@ -180,7 +193,7 @@ impl Queues {
             .child(div().min_w_0().truncate().child(text.into()))
     }
 
-    pub(super) fn queue_gallery(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn queue_gallery(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let header = row()
             .flex_none()
@@ -215,8 +228,14 @@ impl Queues {
                 .child(icon(0xe710, 12., t.accent))
                 .child("New queue"),
             );
-        let columns = (((self.width.get() + px(6.)) / px(228.)).floor() as usize).max(1);
         let count = self.source().len() + 1;
+        let handle = self.gallery_scroll.0.borrow().base_handle.clone();
+        let row_height = window.pixel_snap(px(GALLERY_ROW_HEIGHT));
+        let mut viewport = handle.bounds().size;
+        if viewport.width == px(0.) {
+            viewport = size(self.width.get() + px(6.), window.viewport_size().height);
+        }
+        let columns = gallery_columns(viewport, count, row_height);
         let cards = uniform_list(
             "queue-gallery",
             count.div_ceil(columns),
@@ -227,7 +246,7 @@ impl Queues {
                         div()
                             .flex()
                             .gap(px(14.))
-                            .h(px(233.))
+                            .h(px(GALLERY_ROW_HEIGHT))
                             .items_start()
                             .children(
                                 (start..(start + columns).min(count)).map(|i| s.card(i, w, cx)),
@@ -236,16 +255,26 @@ impl Queues {
                     .collect()
             }),
         )
+        .track_scroll(&self.gallery_scroll)
         .size_full();
         column().size_full().child(header).child(
             div()
+                .on_children_prepainted(move |children, w, _| {
+                    if let Some(list) = children.first()
+                        && gallery_columns(list.size, count, row_height) != columns
+                    {
+                        w.request_animation_frame();
+                    }
+                })
                 .id("queue-gallery-container")
+                .relative()
                 .aria_label("Saved queues")
                 .ml(px(-6.))
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(cards),
+                .child(cards)
+                .child(scrollbar::vertical("queue-gallery-scrollbar", &handle, t)),
         )
     }
 
@@ -716,7 +745,13 @@ impl Queues {
                 }
                 cx.notify();
             }));
-        body.child(container.child(list))
+        body.relative()
+            .child(container.child(list))
+            .child(scrollbar::vertical(
+                "queue-entries-scrollbar",
+                &self.scroll.0.borrow().base_handle,
+                t,
+            ))
     }
 
     fn drag_over(&mut self, e: &DragMoveEvent<Drag>, _: &mut Window, cx: &mut Context<Self>) {
@@ -938,7 +973,12 @@ impl Queues {
             })
             .child(icon(0xe711, 12., t.muted)),
         );
-        let mut wrapper = div().relative().w_full().h(px(ROW_HEIGHT)).child(entry);
+        let mut wrapper = div()
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .when(self.scroll.is_scrollable(), |d| d.pr(px(scrollbar::WIDTH)))
+            .child(entry);
         let top = self.insertion == Some(i);
         if top || (i + 1 == q.media_ids.len() && self.insertion == Some(i + 1)) {
             wrapper = wrapper.child(
@@ -954,5 +994,25 @@ impl Queues {
             );
         }
         wrapper
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GALLERY_ROW_HEIGHT, gallery_columns, scrollbar};
+    use gpui::{px, size};
+
+    #[test]
+    fn gallery_reserves_the_scrollbar_only_when_cards_overflow() {
+        let width = px(3. * 228.);
+        let row = px(GALLERY_ROW_HEIGHT);
+        let height = row * 2.;
+        assert_eq!(gallery_columns(size(width, height), 6, row), 3);
+        assert_eq!(gallery_columns(size(width, height), 7, row), 2);
+        assert_eq!(
+            gallery_columns(size(width + px(scrollbar::WIDTH), height), 7, row),
+            3
+        );
+        assert_eq!(gallery_columns(size(px(180.), height), 7, row), 1);
     }
 }

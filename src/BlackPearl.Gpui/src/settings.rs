@@ -111,6 +111,7 @@ pub struct Settings {
     root: Option<PathBuf>,
     theme: Theme,
     section: Section,
+    scroll: [ScrollHandle; SECTIONS.len()],
     navigation: thread::ThreadBar,
     lights: thread::Lights,
     options: thread::ThreadBar,
@@ -219,6 +220,7 @@ impl Settings {
             library,
             theme,
             section: Section::Folders,
+            scroll: Default::default(),
             navigation: Default::default(),
             lights: Default::default(),
             options: Default::default(),
@@ -563,14 +565,27 @@ impl Render for Settings {
         if let Some(error) = &self.error {
             page = page.child(self.hint(error.clone()).text_color(t.accent).mb(px(8.)));
         }
+        let section = self.section as usize;
+        let scroll = &self.scroll[section];
         page = page.child(
             div()
-                .id(("settings", self.section as usize))
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .pr(px(16.))
-                .overflow_y_scroll()
-                .child(content.w_full().max_w(px(844.)).pb(px(12.))),
+                .child(
+                    div()
+                        .id(("settings", section))
+                        .size_full()
+                        .pr(px(16.))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(content.w_full().max_w(px(844.)).pb(px(12.))),
+                )
+                .child(crate::scrollbar::vertical(
+                    ("settings-scroll", section),
+                    scroll,
+                    t,
+                )),
         );
         if let Some(menu) = &self.menu {
             page = page.child(self.popup(menu, window, cx));

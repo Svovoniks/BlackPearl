@@ -255,4 +255,87 @@ assert db.execute("select value from settings where key='activeQueue'").fetchone
 assert db.execute("select value from settings where key='queuePosition'").fetchone()==('2',)
 assert len({p.read_bytes() for p in root.glob('*.png')})==6
 PY
+
+# An overflowing catalog and independent scroll tracks. A track must move
+# the content as well as the thumb, and releasing it must end the drag.
+export GPUI_X11_SCALE_FACTOR=1
+data="$GPUI_CHECK_DIR/scroll"
+mkdir "$data"
+python3 - "$GPUI_CHECK_DIR/populated" "$data" <<'PY'
+import pathlib, sqlite3, json, sys
+source, dest = map(pathlib.Path,sys.argv[1:])
+with sqlite3.connect(source / 'library.db') as orig, sqlite3.connect(dest / 'library.db') as db:
+    orig.backup(db)
+    for i in range(17):
+        db.execute("update media set json=json_set(json,'$.genres',json_array(?)) where id=?", (f'Genre {i}',f'm{i}'))
+    queues = [dict(id=f'queue-{i}',name=f'Queue {i+1}',mediaIds=[f'm{n}' for n in range(24)]) for i in range(28)]
+    db.execute("insert or replace into settings values('queues',?)", (json.dumps(queues),))
+    db.execute("delete from settings where key in ('activeQueue','queuePosition')")
+PY
+launch
+focus_app
+drag_thumb() {
+    local x="$1" y="$2" end="$3"
+    move "$x" "$y"; sleep 0.15; xdotool mousedown 1; sleep 0.1
+    move "$x" "$end"; sleep 0.2; xdotool mouseup 1
+    move 222 380
+}
+click 74 92; move 222 380; capture shelf
+click 1216 667; move 222 380; capture shelf-next
+click 74 176; move 222 380; capture grid
+drag_thumb 1271 190 810; capture grid-end
+click 74 232; move 222 380; capture queues
+drag_thumb 1243 190 810; capture queues-end
+drag_thumb 1243 790 120; click 325 189; move 222 380; capture list
+drag_thumb 1243 349 788; capture list-end
+click 800 229; move 222 380; capture picker
+drag_thumb 1233 350 783; capture picker-end
+drag_thumb 864 768 345; capture left-up
+click 74 134; move 222 380; capture search
+drag_thumb 1271 290 814; capture search-end
+click 506 190; move 222 380; capture genre
+drag_thumb 693 320 581; capture genre-end
+click 542 508; move 222 380; capture filtered
+click 635 190; move 222 380; capture released
+xdotool key Escape; sleep .25
+click 74 788; click 780 70; move 222 380; capture playback
+move 1243 218; capture hover
+drag_thumb 1243 215 812; capture playback-end
+click 1243 180; move 222 380; capture playback-up
+move 1243 210; xdotool click 5; move 222 380; capture playback-wheel
+launch -Stop
+python3 - "$data" <<'PY'
+import functools, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+@functools.cache
+def frame(name):
+    return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(root / (name+'.png')),
+                                    '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+def region(name, left, top, right, bottom):
+    rgb = frame(name)
+    return b''.join(rgb[3*(1280*y+left):3*(1280*y+right)] for y in range(top,bottom))
+def changed(a, b, rect):
+    return region(a,*rect) != region(b,*rect)
+# Check both grip and contents. Nothing on the other side of the
+# queue picker should move when dragging one of its two thumbs.
+for name, x, rect in (
+    ('grid',1271,(240,140,1150,790)), ('queues',1243,(240,160,1150,790)),
+    ('list',1243,(260,320,680,790)), ('picker',1233,(900,300,1150,765)),
+    ('search',1271,(240,240,1120,780)), ('genre',693,(490,310,680,575)),
+    ('playback',1243,(300,190,950,780))):
+    assert changed(name,name+'-end',rect), name
+    assert changed(name,name+'-end',(x,160,x+1,810)), name
+assert changed('shelf','shelf-next',(242,542,1200,807))
+left = (310,375,800,772)
+right = (910,310,1180,774)
+assert not changed('picker','picker-end',left)
+assert changed('picker-end','left-up',left)
+assert not changed('picker-end','left-up',right)
+assert changed('genre-end','filtered',(750,235,1175,710))
+assert changed('filtered','released',(610,235,775,400))
+assert changed('playback','hover',(1240,220,1246,260))
+assert not changed('playback','playback-up',(262,205,950,790))
+assert changed('playback-up','playback-wheel',(262,205,950,790))
+print('Verified scrollbar dragging, menu selection, responsive lists, track paging and wheel input.')
+PY
 echo "Check the captured images in $GPUI_CHECK_DIR against the Windows reference."

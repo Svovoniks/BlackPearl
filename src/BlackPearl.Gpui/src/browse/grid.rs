@@ -1,5 +1,66 @@
 use super::*;
 
+// LibraryCardView.SetPlayback displays a file's position against its
+// whole-minute runtime. Use precise duration when no runtime is available.
+pub(super) fn file_progress(m: &MediaItem) -> f32 {
+    let duration = m
+        .runtime_minutes
+        .filter(|&minutes| minutes > 0)
+        .map(|minutes| i64::from(minutes) * 60_000)
+        .unwrap_or(m.duration_ms);
+    if m.watched {
+        1.
+    } else if duration > 0 {
+        (m.position_ms as f32 / duration as f32).clamp(0., 1.)
+    } else {
+        0.
+    }
+}
+
+// ProgressLip.cs masks a rising glow over the last 28 DIP of progress.
+// Rasterize the two gradients together and clip the glow and thread to the
+// artwork's rounded lower corners. Each rendered width shares an image key.
+fn progress_lip(t: Theme, w: f32, h: f32, progress: f32) -> gpui::Img {
+    let reach = (w * progress.clamp(0., 1.)).round();
+    let fade = if reach < w { reach.min(28.) } else { 0. };
+    let start = reach - fade;
+    let accent = u32::from(t.accent.to_rgb()) >> 8;
+    let thread = u32::from(t.accent.blend(gpui::white().opacity(0.35)).to_rgb()) >> 8;
+    let mask = if fade > 0. {
+        r#"mask="url(#tail)""#
+    } else {
+        ""
+    };
+    let doc = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">
+        <defs>
+            <linearGradient id="glow" x2="0" y2="1">
+                <stop offset="0" stop-color="#{accent:06x}" stop-opacity="0"/>
+                <stop offset=".55" stop-color="#{accent:06x}" stop-opacity=".18"/>
+                <stop offset="1" stop-color="#{accent:06x}" stop-opacity=".65"/>
+            </linearGradient>
+            <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="{start}" x2="{reach}">
+                <stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+            </linearGradient>
+            <mask id="tail"><rect width="{w}" height="{h}" fill="url(#fade)"/></mask>
+        </defs>
+        <rect width="{reach}" height="{h}" fill="url(#glow)" {mask}/>
+        <rect width="{reach}" y="{y}" height="2" fill="#{thread:06x}"/>
+    </svg>"##,
+        y = h - 2.
+    );
+    img(std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Svg,
+        doc.into_bytes(),
+    )))
+    .absolute()
+    .bottom_0()
+    .left_0()
+    .w(px(w))
+    .h(px(h))
+    .rounded_b(px(12.))
+}
+
 impl Browse {
     pub fn title(&self) -> Option<String> {
         let loc = &self.route.location;
@@ -39,28 +100,39 @@ impl Browse {
         } else {
             // Render only the visible rows. Poster art is loaded by GPUI's image
             // pipeline when a cell comes into view, never during a text search.
+            let handle = self.route.grid.0.borrow().base_handle.clone();
+            let posters = uniform_list(
+                "library-posters",
+                rows,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|r| {
+                            let end = ((r + 1) * columns).min(this.cards.len());
+                            row()
+                                .items_start()
+                                .h(px(if wide { 296. } else { 330. }))
+                                .children((r * columns..end).map(|index| this.tile(index, cx)))
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.route.grid)
+            .size_full();
+            // LibraryScroll extends into the shell's right margin. Keep the
+            // poster viewport unchanged when the floating thumb appears.
             view = view.child(
-                div().flex_1().min_h_0().ml(px(-6.)).child(
-                    uniform_list(
-                        "library-posters",
-                        rows,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|r| {
-                                    let end = ((r + 1) * columns).min(this.cards.len());
-                                    row()
-                                        .items_start()
-                                        .h(px(if wide { 296. } else { 330. }))
-                                        .children(
-                                            (r * columns..end).map(|index| this.tile(index, cx)),
-                                        )
-                                })
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(&self.route.grid)
-                    .size_full(),
-                ),
+                col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .ml(px(-6.))
+                    .mr(px(-24.))
+                    .child(div().h_full().mr(px(24.)).child(posters))
+                    .child(crate::scrollbar::slim(
+                        "poster-scrollbar",
+                        &handle,
+                        self.theme,
+                    )),
             );
         }
         if !self.selection.is_empty() {
@@ -486,9 +558,10 @@ impl Browse {
                 &c.title,
                 w,
                 h,
-                episode
-                    && (m.is_music()
-                        || m.episode_poster.is_none() && m.generated_episode_poster.is_none()),
+                m.is_music()
+                    || episode
+                        && m.episode_poster.is_none()
+                        && m.generated_episode_poster.is_none(),
             )
             .when(!c.status.is_empty(), |s| {
                 s.child(
@@ -518,33 +591,43 @@ impl Browse {
                         )),
                 )
             });
-        if !c.progress_label.is_empty() && !episode && !m.is_music() {
-            poster = poster.child(
-                col()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .rounded_b(px(12.))
-                    .h(px(58.))
-                    .justify_end()
-                    .pb(px(10.))
-                    .px(px(9.))
-                    .bg(fade(rgba(0x000000eb).into(), 0.))
-                    .child(semibold(c.progress_label.clone(), 11., gpui::white()).truncate()),
-            );
-        }
-        if c.progress > 0.0 && !m.is_music() {
-            poster = poster.child(
-                div()
-                    .absolute()
-                    .left(px(7.))
-                    .bottom_0()
-                    .h(px(4.))
-                    .rounded(px(2.))
-                    .w(px((w - 14.) * c.progress.clamp(0., 1.)))
-                    .bg(t.accent),
-            );
+        if !m.is_music() && (episode || !c.progress_label.is_empty()) {
+            let height = if episode { 40. } else { 55. };
+            let progress = if episode || m.series.is_none() {
+                file_progress(m)
+            } else {
+                c.progress
+            };
+            if !episode {
+                poster = poster.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(height))
+                        .rounded_b(px(12.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(gpui::transparent_black(), 0.),
+                            linear_color_stop(rgba(0x000000e0), 0.55),
+                        )),
+                );
+            }
+            if progress * w >= 1. {
+                poster = poster.child(progress_lip(t, w, height, progress));
+            }
+            if !episode {
+                poster = poster.child(
+                    semibold(c.progress_label.clone(), 12., gpui::rgb(0xf4f4f7).into())
+                        .line_height(px(16.))
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .bottom(px(17.))
+                        .truncate(),
+                );
+            }
         }
         if selected {
             poster = poster.child(
@@ -618,9 +701,14 @@ impl Browse {
                     .mt(px(10.))
                     .mb(px(3.))
                     .when(episode, |s| s.line_clamp(2).line_height(px(20.)))
-                    .when(!episode, |s| s.truncate()),
+                    .when(!episode, |s| s.line_height(px(19.)).truncate()),
             )
-            .child(text(c.caption.clone(), 12., t.muted).truncate().mx(px(2.)))
+            .child(
+                text(c.caption.clone(), 12., t.muted)
+                    .line_height(px(16.))
+                    .truncate()
+                    .mx(px(2.)),
+            )
             .when(episode && !c.progress_label.is_empty(), |s| {
                 s.child(
                     text(c.progress_label.clone(), 12., t.muted)
@@ -686,17 +774,17 @@ impl Browse {
                 .into_any_element()
         };
         if let Some(path) = art {
-            frame = frame.child(
-                picture(
-                    path,
-                    if contain {
-                        ObjectFit::Contain
-                    } else {
-                        ObjectFit::Cover
-                    },
+            frame = if contain {
+                frame.child(
+                    img(PathBuf::from(path))
+                        .size_full()
+                        .rounded(px(12.))
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(fallback),
                 )
-                .with_fallback(fallback),
-            );
+            } else {
+                frame.child(artwork::Cover::new(path, 12.).with_fallback(fallback))
+            };
         } else {
             frame = frame.child(fallback());
         }

@@ -154,12 +154,6 @@ fn fade(color: Hsla, angle: f32) -> gpui::Background {
         linear_color_stop(color.opacity(0.), 1.),
     )
 }
-fn picture(art: &str, fit: ObjectFit) -> gpui::Img {
-    img(PathBuf::from(art))
-        .size_full()
-        .rounded(px(12.))
-        .object_fit(fit)
-}
 fn control_base(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
     center()
         .id(id)

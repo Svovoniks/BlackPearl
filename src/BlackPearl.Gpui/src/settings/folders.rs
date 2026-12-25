@@ -510,8 +510,10 @@ impl Settings {
                             cx,
                             |s, v, cx| s.save("mixedMusic", v, cx),
                         )
-                        .py(px(4.))
-                        .pr(px(4.)),
+                        // GPUI measures the space following the last word
+                        // when wrapping. Let it use the switch's end inset
+                        // for that space, inside the card's padding.
+                        .py(px(4.)),
                     ),
             );
         let mut right = col()

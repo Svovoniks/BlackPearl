@@ -243,12 +243,18 @@ impl Queues {
             .child(
                 div()
                     .id("queue-results")
+                    .relative()
                     .track_focus(&self.results_focus)
                     .aria_label("Videos to add")
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(results),
+                    .child(results)
+                    .child(scrollbar::vertical(
+                        "queue-results-scrollbar",
+                        &self.results_scroll.0.borrow().base_handle,
+                        t,
+                    )),
             )
     }
 
@@ -380,6 +386,12 @@ impl Queues {
                 .child(if group { "Add all" } else { "Add" }),
             );
         }
-        div().w_full().h(px(49.)).child(card)
+        div()
+            .w_full()
+            .h(px(49.))
+            .when(self.results_scroll.is_scrollable(), |d| {
+                d.pr(px(scrollbar::WIDTH))
+            })
+            .child(card)
     }
 }

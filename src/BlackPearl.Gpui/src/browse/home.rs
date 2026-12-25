@@ -251,6 +251,25 @@ fn hero_fade(t: Theme, radius: f32) -> Div {
         )))
 }
 
+fn watched_tint(t: Theme, progress: f32, radius: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if progress > 0. {
+                let fade_end = progress + 28. / f32::from(bounds.size.width).max(1.);
+                let light = linear_gradient(
+                    90.,
+                    linear_color_stop(t.accent.opacity(0.18), progress),
+                    linear_color_stop(t.accent.opacity(0.), fade_end),
+                );
+                window.paint_quad(gpui::fill(bounds, light).corner_radii(px(radius)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn duration(minutes: i32) -> String {
     if minutes >= 60 {
         format!("{} h {:02} m", minutes / 60, minutes % 60)
@@ -346,13 +365,18 @@ impl Browse {
             page = page
                 .child(
                     row()
-                        .mb(px(14.))
-                        .child(semibold("Unwatched", 22., t.ink))
+                        .items_end()
+                        .child(semibold("Unwatched", 22., t.ink).line_height(px(30.)))
                         .child(space())
                         .child(
                             quiet("see-unwatched", t)
+                                .text_size(px(12.5))
+                                .text_color(t.accent)
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .h(px(25.))
                                 .child("See all")
-                                .child(icon(0xe76c, 10., t.muted))
+                                .child(icon(0xe76c, 9., t.accent))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let mut loc = Location::new(BrowsePage::Search);
                                     loc.search.filters[6] = "Unwatched".into();
@@ -363,14 +387,16 @@ impl Browse {
                 .child(
                     self.shelf(
                         0,
-                        self.home.unwatched.len() as f32 * 154. - 14.,
+                        self.home.unwatched.len() as f32 * 154.,
                         row()
                             .id("unwatched-row")
                             .items_start()
                             .gap(px(14.))
                             .w_full()
                             .overflow_x_scroll()
-                            .pb(px(22.))
+                            .pt(px(10.))
+                            .pr(px(14.))
+                            .pb(px(26.))
                             .mb(px(8.))
                             .children(
                                 self.home
@@ -452,15 +478,18 @@ impl Browse {
                 .child(
                     self.shelf(
                         n + 1,
-                        400. + (indices.len() - 1) as f32 * 154.,
+                        416. + (indices.len() - 1) as f32 * 154.,
                         row()
                             .id(("suggestions", n))
                             .items_start()
                             .gap(px(14.))
                             .w_full()
                             .overflow_x_scroll()
-                            .pb(px(30.))
-                            .child(self.spotlight(spot, window, cx))
+                            .pt(px(10.))
+                            .pr(px(14.))
+                            .pb(px(26.))
+                            .mb(px(8.))
+                            .child(self.spotlight(spot, window, cx).mr(px(2.)))
                             .children(
                                 indices
                                     .iter()
@@ -494,7 +523,6 @@ impl Browse {
         let mut frame = div()
             .relative()
             .w_full()
-            .group("shelf")
             .child(content.track_scroll(handle));
         if content_width > viewport {
             for right in [false, true] {
@@ -507,28 +535,35 @@ impl Browse {
                     position - viewport * 0.8
                 };
                 let offset = target.clamp(0., content_width - viewport);
-                frame = frame.child(
-                    center()
-                        .id(("shelf-scroll", n * 2 + usize::from(right)))
-                        .absolute()
-                        .top(px(87.))
-                        .when(right, |s| s.right(px(4.)))
-                        .when(!right, |s| s.left(px(4.)))
-                        .size(px(36.))
-                        .rounded_full()
-                        .bg(t.elevated)
-                        .shadow_md()
-                        .cursor_pointer()
-                        .opacity(0.)
-                        .group_hover("shelf", |s| s.opacity(1.))
-                        .hover(move |s| s.bg(t.hover))
-                        .child(icon(if right { 0xe76c } else { 0xe76b }, 14., t.ink))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home.shelves[n].set_offset(point(px(-offset), px(0.)));
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                );
+                frame = frame
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(64.))
+                            .when(right, |s| s.right_0())
+                            .when(!right, |s| s.left_0())
+                            .bg(fade(t.canvas, if right { 270. } else { 90. })),
+                    )
+                    .child(
+                        center()
+                            .id(("shelf-scroll", n * 2 + usize::from(right)))
+                            .absolute()
+                            .top(px(95.))
+                            .when(right, |s| s.right(px(8.)))
+                            .when(!right, |s| s.left(px(8.)))
+                            .size(px(40.))
+                            .map(t.pebble(false, true))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .child(icon(if right { 0xe76c } else { 0xe76b }, 13., t.ink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.home.shelves[n].set_offset(point(px(-offset), px(0.)));
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    );
             }
         }
         frame
@@ -550,11 +585,18 @@ impl Browse {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.))
+                    .line_height(px(17.))
+                    .mx(px(2.))
                     .truncate()
                     .mt(px(9.))
                     .child(c.title.clone()),
             )
-            .child(text(self.facts(c), 11.5, t.muted).truncate().mt(px(2.)))
+            .child(
+                text(self.facts(c), 11.5, t.muted)
+                    .mx(px(2.))
+                    .truncate()
+                    .mt(px(1.)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.activate(this.db.titles[i].main, Level::Title, cx)
             }))
@@ -588,7 +630,7 @@ impl Browse {
                         .w(px(620.))
                         .max_w_full()
                         .flex()
-                        .child(picture(path, ObjectFit::Cover).rounded_r(px(20.))),
+                        .child(artwork::Cover::new(path, 20.)),
                 )
                 .child(hero_fade(t, 20.));
         }
@@ -603,34 +645,15 @@ impl Browse {
             .relative()
             .h(px(44.))
             .min_w(px(178.))
+            .justify_start()
             .pl(px(20.))
             .pr(px(22.))
             .gap(px(10.))
-            .when(m.duration_ms > 0 && m.position_ms >= 10_000, |s| {
-                let progress = (m.position_ms as f32 / m.duration_ms as f32).clamp(0., 1.);
-                // The watched tint has the silhouette of the whole button,
-                // even when only a sliver of it has been watched.
-                s.child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let fade_end = progress + 28. / f32::from(bounds.size.width).max(1.);
-                            let light = linear_gradient(
-                                90.,
-                                linear_color_stop(t.accent.opacity(0.18), progress),
-                                linear_color_stop(t.accent.opacity(0.), fade_end),
-                            );
-                            window.paint_quad(gpui::fill(bounds, light).corner_radii(px(16.)));
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-            })
+            .child(watched_tint(t, grid::file_progress(m), 16.))
             .child(icon(0xf5b0, 12., t.accent))
             .child(semibold(label, 14., t.ink))
             .when_some(left(m), |s, left| {
-                s.child(text(left, 12.5, t.muted).ml(px(10.)))
+                s.child(text(left, 12.5, t.muted).ml_auto().pl(px(10.)))
             })
             .on_click(self.emit(self.play_pick(c), cx));
         let actions = row()
@@ -704,9 +727,10 @@ impl Browse {
                     .w(px(slot))
                     .p(px(6.))
                     .gap(px(10.))
-                    .rounded(px(12.))
-                    .bg(t.elevated)
-                    .hover(move |s| s.bg(t.hover))
+                    .map(t.pebble(false, true))
+                    .rounded(px(14.))
+                    .relative()
+                    .child(watched_tint(t, grid::file_progress(m), 14.))
                     .child(
                         div()
                             .w(px(36.))
@@ -715,9 +739,7 @@ impl Browse {
                             .rounded(px(8.))
                             .overflow_hidden()
                             .flex_none()
-                            .when_some(episode_art(m), |s, p| {
-                                s.child(picture(p, ObjectFit::Cover).rounded(px(8.)))
-                            }),
+                            .when_some(episode_art(m), |s, p| s.child(artwork::Cover::new(p, 8.))),
                     )
                     .child(
                         col()
@@ -746,10 +768,12 @@ impl Browse {
             .child(
                 col()
                     .w(px(106.))
+                    .pl(px(2.))
+                    .mb(px(12.))
                     .child(semibold("Not finished", 13., t.ink))
                     .child(text(count(total, "title"), 12., t.muted)),
             )
-            .child(tiles)
+            .child(tiles.mb(px(12.)))
             .when(total > columns, |s| {
                 s.child(
                     quiet("more-continue", t)
@@ -998,7 +1022,7 @@ impl Browse {
                         .bottom_0()
                         .w(px(250.))
                         .flex()
-                        .child(picture(path, ObjectFit::Cover).rounded_r(px(12.))),
+                        .child(artwork::Cover::new(path, 12.)),
                 )
                 .child(hero_fade(t, 12.));
         }

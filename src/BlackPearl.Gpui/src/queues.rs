@@ -2,6 +2,7 @@
 use crate::{
     input::{InputEvent, TextInput},
     library::{Library, MediaItem, SavedQueue, store},
+    scrollbar,
     theme::{DISPLAY_FONT, Theme, icon},
 };
 use gpui::{prelude::*, *};
@@ -54,6 +55,7 @@ pub struct Queues {
     insertion: Option<usize>,
     focus: FocusHandle,
     list_focus: FocusHandle,
+    gallery_scroll: UniformListScrollHandle,
     scroll: UniformListScrollHandle,
     menu: Option<Menu>,
     prompt: Option<Prompt>,
@@ -204,6 +206,7 @@ impl Queues {
             insertion: None,
             focus: cx.focus_handle(),
             list_focus: cx.focus_handle().tab_stop(true),
+            gallery_scroll: UniformListScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             menu: None,
             prompt: None,
@@ -754,7 +757,7 @@ impl Render for Queues {
             } else if let Some(q) = self.opened() {
                 page = page.child(self.detail(q, window, cx));
             } else {
-                page = page.child(self.queue_gallery(cx));
+                page = page.child(self.queue_gallery(window, cx));
             }
         }
         if let Some(prompt) = &self.prompt {

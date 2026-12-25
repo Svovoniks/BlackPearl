@@ -346,26 +346,32 @@ impl Browse {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let max = (f32::from(window.viewport_size().height) - 24.).clamp(100., 360.);
+        let heading = match menu {
+            Menu::Filter(i) => Some(match i {
+                0 => "Audio language",
+                1 => "Subtitle language",
+                6 => "Watch state",
+                _ => FILTERS[i].0,
+            }),
+            _ => None,
+        };
+        // Keep the heading and frame fixed. The list alone owns wheel
+        // scrolling and the item indices used by menu_key.
+        let room = (f32::from(window.viewport_size().height) - 24.).max(100.);
+        let max = if heading.is_some() {
+            // Frame padding and border (14), heading and margins (25).
+            (room - 39.).min(340.)
+        } else {
+            room.min(360.) - 14.
+        };
         let choices = self.choices(menu, cx);
         let list =
             col()
                 .id("browse-menu")
-                .occlude()
                 .track_scroll(&self.menu_scroll)
                 .overflow_y_scroll()
-                .bg(t.elevated)
-                .rounded(px(12.))
-                .p(px(6.))
-                .border_1()
-                .border_color(t.line)
-                .shadow_lg()
-                .w(px(230.))
                 .max_h(px(max))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.menu = None;
-                    cx.notify();
-                }))
+                .pr(px(8.))
                 .children(choices.into_iter().enumerate().map(
                     |(index, (label, selected, choice))| {
                         let first = index == 0 && matches!(menu, Menu::Filter(_));
@@ -393,11 +399,39 @@ impl Browse {
                             }))
                     },
                 ));
+        let frame = col()
+            .id("browse-menu-frame")
+            .occlude()
+            .bg(t.elevated)
+            .rounded(px(if heading.is_some() { 14. } else { 12. }))
+            .p(px(6.))
+            .when(heading.is_some(), |d| d.pr(px(4.)))
+            .border_1()
+            .border_color(t.line)
+            .shadow_lg()
+            .w(px(230.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .when_some(heading, |frame, label| {
+                frame.child(
+                    semibold(label, 11., t.muted)
+                        .mx(px(10.))
+                        .mt(px(6.))
+                        .mb(px(4.)),
+                )
+            })
+            .child(col().relative().child(list).child(crate::scrollbar::slim(
+                "browse-menu-scrollbar",
+                &self.menu_scroll,
+                t,
+            )));
         deferred(
             anchored()
                 .position(p)
                 .snap_to_window_with_margin(px(8.))
-                .child(list),
+                .child(frame),
         )
         .into_any_element()
     }

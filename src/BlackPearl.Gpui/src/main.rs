@@ -11,6 +11,7 @@ mod phone;
 mod player;
 mod queues;
 mod rooms;
+mod scrollbar;
 mod settings;
 mod shell;
 mod theme;

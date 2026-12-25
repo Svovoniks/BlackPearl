@@ -36,9 +36,14 @@ impl Shell {
                                 && items.is_empty()
                                 && matches!(rooms.trim(), "" | "[]" | "null");
                             s.library_status = format!(
-                                "{} videos available · {} folders",
+                                "{} videos available · {} {}",
                                 items.iter().filter(|m| m.available).count(),
-                                folders.len()
+                                folders.len(),
+                                if folders.len() == 1 {
+                                    "folder"
+                                } else {
+                                    "folders"
+                                }
                             );
                             if initial {
                                 s.status = s.library_status.clone();
