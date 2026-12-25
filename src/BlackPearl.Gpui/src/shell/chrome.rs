@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::display_baseline;
 
 struct Motion {
     from: f32,
@@ -83,25 +84,6 @@ fn keyboard_focus(color: Hsla) -> impl FnOnce(StyleRefinement) -> StyleRefinemen
             BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.)),
         ])
     }
-}
-
-// The WPF page name and rail brand share a baseline 36 DIPs from the
-// window top. GPUI centers the font metrics in each line box. Use those
-// metrics so both sizes land on that baseline, including fallback fonts.
-fn display_baseline(window: &Window, size: f32, height: f32) -> Pixels {
-    // Use the line metrics that GPUI paints. The raw font descent can be
-    // negative, whereas the shaped line reports a positive distance.
-    let style = TextStyle {
-        font_family: DISPLAY_FONT.into(),
-        font_weight: FontWeight::SEMIBOLD,
-        ..Default::default()
-    };
-    let sample = "BlackPearl";
-    let line =
-        window
-            .text_system()
-            .layout_line(sample, px(size), &[style.to_run(sample.len())], None);
-    (px(height) + line.ascent - line.descent) / 2.
 }
 
 impl Shell {

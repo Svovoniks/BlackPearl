@@ -304,6 +304,18 @@ drag_thumb 1243 215 812; capture playback-end
 click 1243 180; move 222 380; capture playback-up
 move 1243 210; xdotool click 5; move 222 380; capture playback-wheel
 launch -Stop
+# Same glyphs on both lines. A rectangular clip can cut off just the
+# second line's descenders even when the layout reports two full lines.
+python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
+    db.execute("update media set json=json_set(json,'$.title',?) where id in ('m0','m1')",
+               ('Gypsy diving\nGypsy diving',))
+PY
+launch
+focus_app
+click 74 92; move 222 380; capture two-lines
+launch -Stop
 python3 - "$data" <<'PY'
 import functools, pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1])
@@ -316,6 +328,19 @@ def region(name, left, top, right, bottom):
     return b''.join(rgb[3*(1280*y+left):3*(1280*y+right)] for y in range(top,bottom))
 def changed(a, b, rect):
     return region(a,*rect) != region(b,*rect)
+def ink_bottom(name, top, bottom):
+    for y in reversed(range(top, bottom)):
+        row = region(name, 274, y, 440, y+1)
+        if any(min(row[i:i+3]) > 180 for i in range(0, len(row), 3)):
+            return y+1
+    raise AssertionError(f'No Home title ink in {name} at {top}..{bottom}')
+# At 100% WPF starts the Harbour line at 163 and places the baseline
+# 35 pixels down. Its glyphs extend one pixel below it, Noto ends on it.
+bottom = ink_bottom('shelf', 155, 214)
+assert bottom in (198, 199), bottom
+first = ink_bottom('two-lines', 138, 187)
+second = ink_bottom('two-lines', 188, 237)
+assert second - first == 50, (first, second)
 # Check both grip and contents. Nothing on the other side of the
 # queue picker should move when dragging one of its two thumbs.
 for name, x, rect in (

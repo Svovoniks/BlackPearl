@@ -1,5 +1,5 @@
 // The palette and drawing order follow ThemePalette.cs and MainWindow.ApplyStoneTheme.
-use gpui::{Div, Hsla, div, prelude::*, px, rgb, svg};
+use gpui::{Div, FontWeight, Hsla, Pixels, TextStyle, Window, div, prelude::*, px, rgb, svg};
 
 // Follow App.xaml in every environment with the reference families installed.
 // We do not redistribute Windows fonts. Noto and the SVGs below cover systems
@@ -60,6 +60,24 @@ impl From<DesktopFont> for gpui::SharedString {
 }
 pub const DISPLAY_FONT: DesktopFont = DesktopFont::Display;
 pub const BODY_FONT: DesktopFont = DesktopFont::Body;
+
+/// The baseline GPUI paints inside a semibold display line, in DIPs.
+/// Use the same shaped metrics for the sidebar, page titles and Home.
+pub(crate) fn display_baseline(window: &Window, size: f32, height: f32) -> Pixels {
+    // Use the line metrics that GPUI paints. The raw font descent can be
+    // negative, whereas the shaped line reports a positive distance.
+    let style = TextStyle {
+        font_family: DISPLAY_FONT.into(),
+        font_weight: FontWeight::SEMIBOLD,
+        ..Default::default()
+    };
+    let sample = "BlackPearl";
+    let line =
+        window
+            .text_system()
+            .layout_line(sample, px(size), &[style.to_run(sample.len())], None);
+    (px(height) + line.ascent - line.descent) / 2.
+}
 
 #[test]
 fn desktop_font_fallbacks_follow_the_xaml_order() {

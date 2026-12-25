@@ -228,8 +228,10 @@ impl Home {
         };
     }
 }
-/// The brightest point of HeroFade in WPF is 38% across the entire slab.
+/// WPF's HeroFade starts opaque behind the text, reaches alpha 0xE6 at
+/// 38% of the slab and becomes transparent at 80%.
 fn hero_fade(t: Theme, radius: f32) -> Div {
+    let middle = t.surface.opacity(230. / 255.);
     row()
         .absolute()
         .inset_0()
@@ -240,13 +242,13 @@ fn hero_fade(t: Theme, radius: f32) -> Div {
                 .rounded_l(px(radius))
                 .bg(linear_gradient(
                     90.,
-                    linear_color_stop(t.surface.opacity(0.), 0.),
-                    linear_color_stop(t.surface.opacity(0.9), 1.),
+                    linear_color_stop(t.surface, 0.),
+                    linear_color_stop(middle, 1.),
                 )),
         )
         .child(div().h_full().w(relative(0.42)).bg(linear_gradient(
             90.,
-            linear_color_stop(t.surface.opacity(0.9), 0.),
+            linear_color_stop(middle, 0.),
             linear_color_stop(t.surface.opacity(0.), 1.),
         )))
 }
@@ -674,11 +676,28 @@ impl Browse {
                     .child(icon(0xe711, 13., t.ink))
                     .on_click(self.emit(BrowseEvent::HideContinue(m.id.clone()), cx)),
             );
+        // HomeHeroTitle uses WPF's BlockLineHeight. Scale the reference
+        // Sitka Heading family's baseline by its line spacing, then round
+        // to the display pixel. Keep the block in the same layout slot.
+        const TITLE_SIZE: f32 = 46.;
+        const TITLE_LINE: f32 = 50.;
+        let baseline = window.pixel_snap(px(TITLE_LINE * 0.882 / 1.250_222_2));
+        let mut title = serif(c.title.clone(), TITLE_SIZE, t.ink)
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(px(TITLE_LINE))
+            .relative()
+            .top(baseline - crate::theme::display_baseline(window, TITLE_SIZE, TITLE_LINE))
+            .text_ellipsis();
+        // Styled::line_clamp also clips ink to the layout box, cutting off
+        // descenders in fallback fonts. Let the text layout limit the lines.
+        title.text_style().line_clamp = Some(2);
         hero.child(
             col()
                 .relative()
                 .ml(px(34.))
-                .w(px((self.width * 0.58).clamp(380., 500.)))
+                .mr(px(34.))
+                .w(px(500.))
+                .min_w_0()
                 .child(
                     semibold(
                         format!("Continue watching · {}", continue_detail(m)),
@@ -688,18 +707,14 @@ impl Browse {
                     .truncate()
                     .mb(px(8.)),
                 )
-                .child(
-                    serif(c.title.clone(), 46., t.ink)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(px(50.))
-                        .line_clamp(2),
-                )
+                .child(title)
                 .when_some(m.detail_overview(), |s, o| {
                     s.child(
                         text(o.to_string(), 14., t.muted)
                             .mt(px(10.))
                             .line_height(px(21.))
-                            .line_clamp(3),
+                            .line_clamp(3)
+                            .text_ellipsis(),
                     )
                 })
                 .child(actions),
@@ -1061,6 +1076,7 @@ impl Browse {
                         text(d.to_string(), 12., t.muted)
                             .line_height(px(17.))
                             .line_clamp(2)
+                            .text_ellipsis()
                             .mt(px(7.)),
                     )
                 })
