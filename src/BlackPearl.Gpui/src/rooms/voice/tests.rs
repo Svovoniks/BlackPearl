@@ -186,7 +186,7 @@ fn long_room_response_is_removed_without_muting_simultaneous_speech() {
 
 // Short synthetic syllables. A changing glottal pulse train excites three
 // vocal-tract resonances. No recorded speech or microphone is used.
-fn synthetic_voice() -> Vec<Frame> {
+pub(crate) fn synthetic_voice() -> Vec<Frame> {
     let mut phase = 0_f32;
     let mut seed = 4269u32;
     let mut filters = [[0_f32; 2]; 3];

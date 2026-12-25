@@ -572,7 +572,7 @@ impl Shell {
             .relative()
             .overflow_hidden()
             .when(matches!(self.page, Page::Browse(_)), |d| {
-                d.children(self.browse.read(cx).backdrop())
+                d.children(self.browse.read(cx).backdrop(window.scale_factor()))
             })
             .child(self.caption(window, cx))
             .child(

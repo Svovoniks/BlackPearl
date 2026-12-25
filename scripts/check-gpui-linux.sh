@@ -150,6 +150,61 @@ assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'S
 PY
 done
 
+# A square poster, a real tagged stream and a separate subtitle file exercise
+# the film page. The hover box needs 8 DIP to the left of the poster and the
+# backdrop gradient must not leave a bright row at fractional display scales.
+for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
+    export GPUI_X11_SCALE_FACTOR
+    data="$GPUI_CHECK_DIR/detail-$GPUI_X11_SCALE_FACTOR"
+    mkdir "$data"
+    ffmpeg -v error -f lavfi -i 'color=c=teal:size=640x480:duration=2' \
+        -f lavfi -i 'anullsrc=r=44100:cl=stereo' -shortest -c:v libx264 -c:a aac \
+        -metadata:s:a:0 language=eng "$data/Harbour.mp4"
+    printf '1\n00:00:00,100 --> 00:00:01,800\nBonjour !\n' >"$data/Harbour.fr.srt"
+    python3 - "$data" <<'PY'
+import json, pathlib, sqlite3, sys
+root = pathlib.Path(sys.argv[1])
+file = root / 'Harbour.mp4'
+art = pathlib.Path('src/BlackPearl.Desktop/Assets/BlackPearl.png').resolve()
+item = dict(id='film', kind='Movie', title='Harbour 10', year=2009, matched=True,
+            path=str(file), fileSize=file.stat().st_size, poster=str(art),
+            available=True, runtimeMinutes=2, fileRuntimeMinutes=2, overview='A small town on the coast.')
+with sqlite3.connect(root / 'library.db') as db:
+    db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')
+    db.execute('insert into media values(?,?,?)', ('film',str(file),json.dumps(item)))
+PY
+    launch
+    focus_app
+    click 74 176; click 326 311; sleep 1
+    move 262 67; capture hover
+    xdotool mousedown 1; capture pressed
+    xdotool mouseup 1; move 222 380; capture movies
+    click 326 311; move 222 380
+    xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
+    capture narrow
+    launch -Stop
+    python3 - "$data" "$GPUI_X11_SCALE_FACTOR" <<'PY'
+import pathlib, sqlite3, subprocess, sys
+root, scale = pathlib.Path(sys.argv[1]), float(sys.argv[2])
+with sqlite3.connect(root / 'library.db') as db:
+    assert db.execute("""select json_extract(json,'$.fileVideoWidth'),
+        json_extract(json,'$.fileVideoHeight') from media""").fetchone() == (640,480)
+rgb = subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/'hover.png'),
+                               '-f','rawvideo','-pix_fmt','rgb24','-'])
+def pixel(x, y):
+    i = 3 * (y * round(1280*scale) + round(x*scale))
+    return rgb[i:i+3]
+# The side of the rounded button must paint outside the content inset.
+assert pixel(235,round(69*scale))[1] > pixel(230,round(69*scale))[1] + 15, root
+# The white rim of the square artwork is lost with a cropped portrait frame.
+assert min(pixel(552,round(281*scale))) > 150, root
+# The two gradients meet 45% of the way down the 600 DIP background.
+middle = int(270 * scale)
+colors = [pixel(1090,y)[0] for y in range(middle-2,middle+2)]
+assert max(colors)-min(colors) <= 2, (root,colors)
+PY
+done
+
 # Browse a guest's copy of the synthetic catalog, with no network or peer.
 # Opening details used to panic while building the Play in room button.
 export BLACKPEARL_GPUI_GUEST_FIXTURE=1

@@ -430,3 +430,5 @@ impl Drop for Audio {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::synthetic_voice;

@@ -411,7 +411,11 @@ impl Browse {
         footer = footer.child(self.matching_view(m, cx));
         div()
             .id("detail-scroll")
-            .size_full()
+            // Let the left edge of the breadcrumb and expander buttons
+            // extend past the artwork without clipping their hover rings.
+            .h_full()
+            .ml(px(-8.))
+            .pl(px(8.))
             .overflow_y_scroll()
             .track_scroll(&self.route.page)
             .child(

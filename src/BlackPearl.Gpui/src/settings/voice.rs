@@ -616,9 +616,9 @@ mod tests {
         let mut recording = Recording::default();
         let mut input = Capture::new()?;
         let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono)?;
-        let tone: Frame = std::array::from_fn(|i| {
-            (std::f32::consts::TAU * 220. * i as f32 / RATE as f32).sin() * 0.1
-        });
+        // The packaged speech detector rejects a steady sine wave. Use
+        // the same synthetic syllables as a room call, with either detector.
+        let speech = voice::synthetic_voice();
         for _ in 0..50 {
             recording.push(
                 [0.; FRAME],
@@ -631,11 +631,16 @@ mod tests {
         assert_eq!(recording.sent, 0);
         assert!(state.status(true).contains("1 of 10"));
         assert!(state.status(true).contains("held V"));
-        for _ in 0..8 {
-            recording.push(tone, Transmit::default(), &mut input, &mut decoder, &state)?;
+        for &frame in &speech {
+            recording.push(frame, Transmit::default(), &mut input, &mut decoder, &state)?;
         }
-        assert!(recording.sent >= 15 && recording.sent < 58);
-        assert_eq!(recording.samples.len(), 58 * FRAME);
+        let elapsed = 50 + speech.len();
+        assert!(
+            recording.sent > speech.len() && recording.sent < elapsed,
+            "expected speech and pre-roll, received {} of {elapsed} frames",
+            recording.sent
+        );
+        assert_eq!(recording.samples.len(), elapsed * FRAME);
         assert!(recording.samples[..25 * FRAME].iter().all(|&x| x == 0.));
         assert!(
             recording.samples[50 * FRAME..]

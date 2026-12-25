@@ -137,10 +137,13 @@ impl Browse {
     pub fn set_root(&mut self, root: PathBuf) {
         self.artwork.root = root;
     }
-    pub fn backdrop(&self) -> Option<Div> {
+    pub fn backdrop(&self, scale: f32) -> Option<Div> {
         self.route.location.detail.as_ref()?;
         let image = self.artwork.backdrop.clone()?;
         let canvas = self.theme.canvas;
+        // Both pieces of WPF's three-stop gradient must meet on the same
+        // physical row. Fractional edges exposed a bright seam at 125/175%.
+        let middle = (270. * scale).round() / scale;
         Some(
             div()
                 .absolute()
@@ -163,7 +166,7 @@ impl Browse {
                         .left_0()
                         .right_0()
                         .top_0()
-                        .h(px(270.))
+                        .h(px(middle))
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(canvas.opacity(0.), 0.),
@@ -176,7 +179,7 @@ impl Browse {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .h(px(330.))
+                        .top(px(middle))
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(canvas.opacity(79. / 255.), 0.),
