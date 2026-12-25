@@ -510,6 +510,9 @@ impl Shell {
         } else if key.modifiers.control {
             match key.key.as_str() {
                 "b" => self.fold(cx),
+                "f" if self.page == Page::Rooms && self.rooms.read(cx).guest_title().is_some() => {
+                    self.rooms.update(cx, |r, cx| r.guest_search(window, cx));
+                }
                 "f" => self.navigate(Page::Browse(BrowsePage::Search), window, cx),
                 "o" => self.prompt_file(window, cx),
                 _ => return,
@@ -566,6 +569,11 @@ impl Shell {
                             self.browse
                                 .read(cx)
                                 .title()
+                                .unwrap_or_else(|| self.page.name().into())
+                        } else if self.page == Page::Rooms {
+                            self.rooms
+                                .read(cx)
+                                .guest_title()
                                 .unwrap_or_else(|| self.page.name().into())
                         } else {
                             if let Some(owner) = self

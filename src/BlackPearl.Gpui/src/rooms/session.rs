@@ -425,6 +425,10 @@ pub(super) struct Session {
     spoken: Option<(i64, Instant)>,
 }
 impl Session {
+    pub(super) fn artwork_busy(&self) -> bool {
+        self.me.host && self.host.state.media.is_some() && self.host.waiting()
+    }
+
     // A service rejection is final, but a lost signaling socket does not
     // interrupt the already established control, media or voice channels.
     fn discovery_lost(&mut self) {
@@ -982,7 +986,9 @@ impl Session {
                     name if name.starts_with("library-") => {
                         self.queue_message(&id, msg, self.me.host).await?
                     }
-                    name if name.starts_with("catalog-") => self.catalog_message(&id, msg).await?,
+                    name if name.starts_with("catalog-") || name == "artwork-ack" => {
+                        self.catalog_message(&id, msg).await?
+                    }
                     "state-request" if self.me.host => self.publish().await?,
                     "host-state" if !self.me.host && self.roster.host() == Some(&id) => {
                         let state: HostState = msg.read()?;
@@ -1212,6 +1218,7 @@ impl Session {
             self.update(Update::Voice(false, false)).await?;
             self.status("Voice device disconnected. Check your voice settings.");
         }
+        self.catalog.expire_uploads();
         if self.catalog.lease.as_ref().is_some_and(|(id, _, at)| {
             at.elapsed().as_secs() >= 45
                 || !self.peers.contains_key(id)

@@ -443,7 +443,7 @@ impl Coordinator {
         let host = self.state.host().unwrap_or_default().to_owned();
         self.apply(&host, &Wire::new("playback").with(&desired), now);
     }
-    fn waiting(&self) -> bool {
+    pub(super) fn waiting(&self) -> bool {
         self.state
             .people
             .iter()

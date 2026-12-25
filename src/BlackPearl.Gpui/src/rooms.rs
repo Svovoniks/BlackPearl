@@ -2,6 +2,7 @@
 //! does not tear down an active stream or its voice devices.
 mod catalog;
 mod conversion;
+mod guest;
 mod media;
 mod peer;
 mod protocol;
@@ -40,6 +41,7 @@ pub enum RoomEvent {
         seek: bool,
     },
     Stop,
+    AddToHostQueue(String),
     QueueRefused(String),
     Status(String),
 }
@@ -92,7 +94,7 @@ pub struct Rooms {
     catalog_task: Option<Task<()>>,
     catalog_input: Entity<TextInput>,
     catalog_search: Option<Task<()>>,
-    catalog_history: Vec<catalog::Browse>,
+    guest: guest::Guest,
     host_queues: Option<serde_json::Value>,
     queue_edits: Vec<(String, String, serde_json::Value)>,
     assets: Vec<(String, String, String)>,
@@ -141,7 +143,7 @@ impl Rooms {
                 return;
             }
             match event {
-                InputEvent::Escape => this.close_catalog(cx),
+                InputEvent::Escape => this.guest_back(cx),
                 InputEvent::Submit => this.search_catalog(cx),
                 InputEvent::Changed(_) => {
                     this.catalog_search = Some(cx.spawn(async move |view, cx| {
@@ -211,7 +213,7 @@ impl Rooms {
             catalog_task: None,
             catalog_input,
             catalog_search: None,
-            catalog_history: vec![],
+            guest: guest::Guest::new(cx),
             host_queues: None,
             queue_edits: vec![],
             assets: vec![],
@@ -291,6 +293,13 @@ impl Rooms {
                 self.report(reason, cx);
             }
         }
+    }
+    pub(crate) fn guest_title(&self) -> Option<String> {
+        let id = self.viewing.as_deref()?;
+        Some(self.roster.people.iter().find(|p| p.id == id).map_or_else(
+            || "Shared library".to_string(),
+            |p| format!("{}’s library", p.name),
+        ))
     }
     pub fn connected(&self) -> bool {
         self.joined.is_some()
@@ -549,7 +558,7 @@ impl Rooms {
         self.page = None;
         self.catalog_task = None;
         self.catalog_search = None;
-        self.catalog_history.clear();
+        self.guest.reset();
         self.task = None;
         self.sender = None;
         self.active = None;
@@ -802,7 +811,7 @@ impl Rooms {
                     self.viewing = None;
                     self.page = None;
                     self.catalog_search = None;
-                    self.catalog_history.clear();
+                    self.guest.reset();
                     self.report("Library browsing ended.", cx);
                 }
             }
@@ -818,7 +827,13 @@ impl Rooms {
                 }
             }
             Update::Catalog(id, msg) if self.viewing.as_ref() == Some(&id) => {
-                if msg.kind == "catalog-started" {
+                if msg.kind == "catalog-drawn" {
+                    self.guest_drawn(msg, cx);
+                } else if msg.number < 0
+                    && matches!(msg.kind.as_str(), "catalog-artwork-chunk" | "catalog-error")
+                {
+                    self.guest_art(id, msg, cx);
+                } else if msg.kind == "catalog-started" {
                     self.close_catalog(cx);
                 } else if msg.number == self.request {
                     if msg.kind == "catalog-error" {
@@ -831,8 +846,7 @@ impl Rooms {
                         .read::<catalog::Page>()
                         .and_then(catalog::Page::validated)
                     {
-                        self.location.page = page.page;
-                        self.page = Some(page);
+                        self.receive_page(page, cx);
                     } else {
                         self.close_catalog(cx);
                         self.report("The shared library returned an invalid page.", cx);
@@ -1080,51 +1094,6 @@ impl Rooms {
                 }
             });
         }));
-    }
-    fn search_catalog(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.viewing.clone() {
-            let query = catalog::limit(self.catalog_input.read(cx).value(), 100);
-            self.catalog_history.clear();
-            self.browse_catalog(
-                id,
-                catalog::Browse {
-                    query,
-                    category: self.location.category,
-                    ..Default::default()
-                },
-                cx,
-            );
-        }
-    }
-    fn browse_catalog(&mut self, id: String, location: catalog::Browse, cx: &mut Context<Self>) {
-        self.catalog_search = None;
-        if self.catalog_input.read(cx).value() != location.query {
-            self.catalog_input
-                .update(cx, |input, cx| input.set_value(location.query.clone(), cx));
-        }
-        self.request += 1;
-        self.viewing = Some(id.clone());
-        self.page = None;
-        self.location = location;
-        self.send(
-            Command::Catalog(
-                id,
-                Wire::new("catalog-browse")
-                    .number(self.request)
-                    .with(&self.location),
-            ),
-            cx,
-        );
-        cx.notify();
-    }
-    fn close_catalog(&mut self, cx: &mut Context<Self>) {
-        self.catalog_search = None;
-        self.catalog_history.clear();
-        if let Some(id) = self.viewing.take() {
-            self.send(Command::Catalog(id, Wire::new("catalog-release")), cx);
-            self.page = None;
-            cx.notify();
-        }
     }
     fn remember(&mut self, room: &Saved, now: i64) {
         let before = self.details.get(&room.id).and_then(|d| d.last.as_ref());

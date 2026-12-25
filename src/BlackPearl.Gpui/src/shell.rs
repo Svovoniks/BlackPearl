@@ -273,6 +273,9 @@ impl Shell {
         }
         match self.page {
             Page::Player => self.return_from_player(window, cx),
+            Page::Rooms if self.rooms.read(cx).guest_title().is_some() => {
+                self.rooms.update(cx, |r, cx| r.guest_back(cx));
+            }
             Page::Browse(_) => {
                 self.browse.update(cx, |b, cx| b.back(window, cx));
             }

@@ -47,9 +47,11 @@ cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml player::nativ
 bash scripts/check-gpui-linux.sh
 ```
 
-The Linux interaction check also needs Xvfb, xauth, xcompmgr, xdotool, Python 3 and FFmpeg with x11grab and libx264. It uses real input and isolated data, captures screens at 100%, 125%, 150% and 175%, and verifies SQLite state after navigation and paused seeks. Inspect the screenshots under the printed scratch directory. The checks cannot establish visual identity with WPF.
+The Linux interaction check also needs Xvfb, xauth, xcompmgr, xdotool, Python 3 and FFmpeg with x11grab and libx264. It uses real input and isolated data, captures screens at 100%, 125%, 150% and 175%, and verifies SQLite state after navigation and paused seeks. A synthetic shared library exercises guest search, movie and episode details, artwork and queue edits with a disconnected host. The fixture is available only in debug builds launched with a separate development profile. Inspect the screenshots under the printed scratch directory. The checks cannot establish visual identity with WPF.
 
-For reference captures on Windows, create a fresh scratch library using `scripts/scratch-library.ps1`. Set `BLACKPEARL_DATA` only for the WPF checks, pointing at the copy. Run the following for each scale and repeat with a short window. Use a separate untouched copy for the GPUI comparison. The Windows screenshots and databases are private and must stay outside version control.
+For reference captures in the Windows migration worktree, use `./scripts/render-wpf-reference.ps1`. Its `-Plan` switch prints the eight size and scale combinations without launching WPF. A regular run makes a new scratch copy and writes PNGs, clipping diagnostics and a source revision to a private folder under `artifacts`. Leave these files out of version control.
+
+For a single manual capture on Windows, create a fresh scratch library using `scripts/scratch-library.ps1`. Set `BLACKPEARL_DATA` only for the WPF checks, pointing at the copy. Run the following for each scale and repeat with a short window. Use a separate untouched copy for the GPUI comparison. The Windows screenshots and databases are private and must stay outside version control.
 
 ```powershell
 dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --render-screens <output-folder> 1280 850 --scale 1.5

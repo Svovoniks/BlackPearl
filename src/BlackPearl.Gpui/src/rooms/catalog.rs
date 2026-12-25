@@ -150,7 +150,16 @@ fn received_thumbnail(encoded: &str) -> Option<Arc<gpui::Image>> {
 }
 // Decode only a local library poster. Discard metadata and re-encode even
 // already-small JPEGs so an attached file can never hitch a ride on a poster.
-fn jpeg(path: &str, large: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Thumbnail,
+    Standard,
+    FullHd,
+}
+const MAX_HD_BYTES: usize = 1_400_000;
+const PACED_SIZE: usize = 24_000;
+const WINDOW: usize = 2;
+fn jpeg(path: &str, size: Resolution) -> Option<String> {
     const MAX: u64 = 16 * 1024 * 1024;
     if path.contains("://") || path.starts_with("\\\\") || path.starts_with("//") {
         return None;
@@ -177,7 +186,24 @@ fn jpeg(path: &str, large: bool) -> Option<String> {
     limits.max_alloc = Some(80 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    let (sizes, quality, max) = if large {
+    if size == Resolution::FullHd {
+        let w = image.width().min(1920);
+        let h = image.height().min(1080);
+        let frame = image.thumbnail(w, h).to_rgb8();
+        let mut bytes = Vec::new();
+        for quality in [88, 80, 70, 60] {
+            bytes.clear();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+                .encode_image(&frame)
+                .ok()?;
+            if bytes.len() <= MAX_HD_BYTES {
+                return Some(STANDARD.encode(bytes));
+            }
+        }
+        // Keep the transfer paced even when a detailed image only fits
+        // the budget at the desktop's standard 600-pixel resolution.
+    }
+    let (sizes, quality, max) = if size != Resolution::Thumbnail {
         ([600, 480, 360], 88, 100000)
     } else {
         ([160, 100, 64], 65, 4000)
@@ -201,7 +227,67 @@ struct Artwork {
     id: String,
     level: String,
     season: Option<i32>,
+    #[serde(default)]
+    full_hd: bool,
 }
+impl Artwork {
+    fn key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.id,
+            self.level,
+            self.season.map(|n| n.to_string()).unwrap_or_default()
+        )
+    }
+    fn chunks(&self, data: &str, number: i64) -> Vec<Wire> {
+        let key = self.key();
+        let (size, limit) = if self.full_hd {
+            (PACED_SIZE, 80)
+        } else {
+            (8000, 25)
+        };
+        let data = if data.len() <= size * limit { data } else { "" };
+        let count = data.len().div_ceil(size).max(1);
+        (0..count)
+            .map(|index| {
+                let part = &data[index * size..data.len().min((index + 1) * size)];
+                let payload =
+                    json!({"key":key,"index":index,"count":count,"paced":self.full_hd,"data":part});
+                Wire::new("catalog-artwork-chunk")
+                    .number(number)
+                    .with(&payload)
+            })
+            .collect()
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct DrawRequest {
+    pub kind: Option<String>,
+    pub length: usize,
+    pub seed: i32,
+    pub current: Option<String>,
+    pub redraw: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Draw {
+    pub entry: Option<Card>,
+    pub matches: usize,
+    pub unseen: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct View {
+    browse: Browse,
+    loaded_count: usize,
+    #[serde(default)]
+    scroll_fraction: f64,
+    selected_id: Option<String>,
+    hovered_id: Option<String>,
+}
+
 pub(super) struct Offers {
     db: catalog::Catalog,
     paths: HashMap<String, String>,
@@ -293,7 +379,10 @@ impl Offers {
             year: m.year,
             overview: limit(m.detail_overview().unwrap_or_default(), 400),
             runtime_minutes: m.runtime_minutes,
-            thumbnail: c.art.as_deref().and_then(|path| jpeg(path, false)),
+            thumbnail: c
+                .art
+                .as_deref()
+                .and_then(|path| jpeg(path, Resolution::Thumbnail)),
             home_section: section.map(str::to_string),
             episodes: if section.is_some() && m.series.is_some() {
                 c.files.len()
@@ -308,7 +397,69 @@ impl Offers {
             image: None,
         }
     }
-    fn page(&self, b: Browse) -> Result<Page> {
+    pub(super) fn draw(&self, request: DrawRequest) -> Result<Draw> {
+        use sha2::{Digest, Sha256};
+        let kind = match request.kind.as_deref() {
+            None => 0,
+            Some("Movie") => 1,
+            Some("Show") => 2,
+            Some("Anime") => 3,
+            _ => anyhow::bail!("Invalid random pick."),
+        };
+        ensure!(
+            request.length <= 3 && request.current.as_deref().is_none_or(valid_id),
+            "Invalid random pick."
+        );
+        let choices = [kind, request.length, 0];
+        let mut unseen = 0;
+        let mut matches = 0;
+        let mut pick = None;
+        let mut current = None;
+        let mut rank = None;
+        for (i, c) in self.db.titles.iter().enumerate() {
+            if c.started {
+                continue;
+            }
+            unseen += 1;
+            if !self.db.matches_pick(i, choices) {
+                continue;
+            }
+            matches += 1;
+            let item = &self.db.items[c.main];
+            if request.current.as_deref() == Some(&item.id) {
+                current = Some(c);
+                continue;
+            }
+            let key = Sha256::digest(format!("{}:draw:{}", request.seed, item.title_key()));
+            if rank.is_none_or(|old| key < old) {
+                rank = Some(key);
+                pick = Some(c);
+            }
+        }
+        let selected = if request.redraw {
+            pick.or(current)
+        } else {
+            current.or(pick)
+        };
+        Ok(Draw {
+            entry: selected.map(|c| self.entry(c, Some("draw"))),
+            matches,
+            unseen,
+        })
+    }
+    fn describe_view(&self, view: &View) -> Result<String> {
+        ensure!(
+            view.loaded_count <= 100000
+                && (0.0..=1.0).contains(&view.scroll_fraction)
+                && [&view.selected_id, &view.hovered_id]
+                    .into_iter()
+                    .flatten()
+                    .all(|id| self.paths.contains_key(id)),
+            "Invalid library view."
+        );
+        self.location(&view.browse)
+    }
+    pub(super) fn page(&self, b: Browse) -> Result<Page> {
         let location = self.location(&b)?;
         let q = b.query.trim().to_lowercase();
         let kind = ["", "Movie", "Show", "Anime"][b.category as usize];
@@ -419,12 +570,6 @@ impl Offers {
         })
     }
     fn artwork(&self, a: Artwork, number: i64) -> Vec<Wire> {
-        let key = format!(
-            "{}:{}:{}",
-            a.id,
-            a.level,
-            a.season.map(|n| n.to_string()).unwrap_or_default()
-        );
         let data = self
             .db
             .by_id
@@ -448,22 +593,17 @@ impl Offers {
                     }
                     _ => None,
                 }?;
-                jpeg(&art, true)
+                jpeg(
+                    &art,
+                    if a.full_hd {
+                        Resolution::FullHd
+                    } else {
+                        Resolution::Standard
+                    },
+                )
             })
             .unwrap_or_default();
-        let count = data.len().div_ceil(8000).max(1);
-        // Older clients accept the 600 px copy for a full-HD request.
-        (0..count)
-            .map(|index| {
-                let part = &data[index * 8000..data.len().min((index + 1) * 8000)];
-                let payload = json!({
-                    "key":key, "index":index, "count":count, "paced":false, "data":part
-                });
-                Wire::new("catalog-artwork-chunk")
-                    .number(number)
-                    .with(&payload)
-            })
-            .collect()
+        a.chunks(&data, number)
     }
     fn start(&self, id: &str, resume: bool) -> Option<Command> {
         let m = &self.db.items[*self.db.by_id.get(id)?];
@@ -481,20 +621,29 @@ impl Offers {
 
 enum Work {
     Page(Browse),
+    Draw(DrawRequest),
     Art(Artwork),
 }
 pub(super) struct Completed {
     generation: u64,
+    paced: bool,
     messages: Vec<Wire>,
+}
+struct Upload {
+    number: i64,
+    touched: Instant,
+    chunks: std::vec::IntoIter<Wire>,
 }
 #[derive(Default)]
 pub(super) struct Catalog {
+    uploads: VecDeque<Upload>,
     pub offers: Option<Arc<Offers>>,
     pub lease: Option<(String, String, Instant)>,
     pub viewing: Option<String>,
     pub viewing_active: bool,
     limits: HashMap<String, (Instant, u16)>,
     location: String,
+    view: Option<View>,
     query: String,
     generation: u64,
     jobs: VecDeque<(i64, Work)>,
@@ -520,7 +669,47 @@ impl Catalog {
         *count = count.saturating_add(1);
         *count <= 80
     }
+    pub fn expire_uploads(&mut self) {
+        self.uploads.retain(|u| u.touched.elapsed().as_secs() < 30);
+    }
+    // The WPF peer acknowledges each paced chunk. Two outstanding chunks
+    // allow a continuous transfer without queuing an entire JPEG ahead of controls.
+    fn window(&mut self, mut messages: Vec<Wire>) -> Vec<Wire> {
+        self.expire_uploads();
+        let Some(first) = messages.first() else {
+            return messages;
+        };
+        let number = first.number;
+        self.uploads.retain(|u| u.number != number);
+        if messages.len() > WINDOW {
+            if self.uploads.len() >= 2 {
+                self.uploads.pop_front();
+            }
+            self.uploads.push_back(Upload {
+                number,
+                touched: Instant::now(),
+                chunks: messages.split_off(WINDOW).into_iter(),
+            });
+        }
+        messages
+    }
+    fn acknowledge(&mut self, viewer: &str, number: i64) -> Option<Wire> {
+        if !self.owns(viewer) {
+            return None;
+        }
+        self.expire_uploads();
+        let i = self.uploads.iter().position(|u| u.number == number)?;
+        let upload = &mut self.uploads[i];
+        upload.touched = Instant::now();
+        let next = upload.chunks.next();
+        if upload.chunks.len() == 0 {
+            self.uploads.remove(i);
+        }
+        next
+    }
     pub fn release(&mut self) {
+        self.uploads.clear();
+        self.view = None;
         self.lease = None;
         self.generation = self.generation.wrapping_add(1);
         self.jobs.clear();
@@ -542,6 +731,7 @@ impl Catalog {
         };
         let generation = self.generation;
         self.running = Some(tokio::task::spawn_blocking(move || {
+            let paced = matches!(&work, Work::Art(a) if a.full_hd);
             let messages = match work {
                 Work::Page(b) => {
                     vec![offers.page(b).map(|p| p.wire(number)).unwrap_or_else(|_| {
@@ -550,18 +740,29 @@ impl Catalog {
                             .with_text("Invalid library search.")
                     })]
                 }
+                Work::Draw(request) => vec![
+                    offers
+                        .draw(request)
+                        .map(|d| Wire::new("catalog-drawn").number(number).with(&d))
+                        .unwrap_or_else(|_| {
+                            Wire::new("catalog-error")
+                                .number(number)
+                                .with_text("Invalid random pick.")
+                        }),
+                ],
                 Work::Art(a) => offers.artwork(a, number),
             };
             Completed {
                 generation,
+                paced,
                 messages,
             }
         }));
     }
     pub fn share(&self) -> Wire {
-        let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()));
+        let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()) | 2);
         if let Some((id, name, _)) = &self.lease {
-            msg.with(&json!({"peer":id,"name":name,"location":self.location,"query":self.query,"updatedAt":now_ms()}))
+            msg.with(&json!({"peer":id,"name":name,"location":self.location,"query":self.query,"view":self.view,"updatedAt":now_ms()}))
         } else {
             msg
         }
@@ -581,7 +782,7 @@ impl Session {
             self.catalog.lease.as_ref().map(|(_, name, _)| name.clone()),
         ));
     }
-    pub(super) async fn catalog_ready(&self, done: Completed) {
+    pub(super) async fn catalog_ready(&mut self, done: Completed) {
         let Some((id, _, _)) = &self.catalog.lease else {
             return;
         };
@@ -592,7 +793,12 @@ impl Session {
             return;
         }
         if let Some(p) = self.peers.get(id).filter(|p| p.negotiated) {
-            for msg in done.messages {
+            let messages = if done.paced {
+                self.catalog.window(done.messages)
+            } else {
+                done.messages
+            };
+            for msg in messages {
                 if p.send(&msg).await.is_err() {
                     break;
                 }
@@ -604,6 +810,14 @@ impl Session {
             return Ok(());
         };
         match msg.kind.as_str() {
+            "artwork-ack" => {
+                if let Some(next) = self.catalog.acknowledge(id, msg.number)
+                    && let Some(p) = self.peers.get(id).filter(|p| p.negotiated)
+                {
+                    p.send(&next).await?;
+                }
+                return Ok(());
+            }
             "catalog-share" => {
                 if self.catalog.viewing.as_deref() == Some(id) {
                     let owns = msg
@@ -621,13 +835,17 @@ impl Session {
                     .try_send(Update::Sharing(id.into(), msg.number & 1 == 1));
                 return Ok(());
             }
-            "catalog-page" | "catalog-error" | "catalog-started" => {
+            "catalog-page"
+            | "catalog-error"
+            | "catalog-started"
+            | "catalog-artwork-chunk"
+            | "catalog-drawn" => {
                 if self.catalog.viewing.as_deref() == Some(id) {
                     let _ = self.tx.try_send(Update::Catalog(id.into(), msg));
                 }
                 return Ok(());
             }
-            "catalog-pointer" | "catalog-follow" | "catalog-artwork-chunk" | "catalog-drawn" => {
+            "catalog-pointer" => {
                 return Ok(());
             }
             _ => {}
@@ -654,6 +872,47 @@ impl Session {
                     self.publish_catalog().await;
                     return Ok(());
                 }
+                "catalog-draw" if owns => {
+                    let request = if msg.data.is_none() {
+                        Some(DrawRequest::default())
+                    } else {
+                        msg.read::<DrawRequest>().ok()
+                    };
+                    if let Some(request) = request {
+                        self.catalog
+                            .jobs
+                            .retain(|(_, work)| !matches!(work, Work::Draw(_)));
+                        self.catalog
+                            .jobs
+                            .push_back((msg.number, Work::Draw(request)));
+                        return Ok(());
+                    }
+                    error("Invalid random pick.")
+                }
+                "catalog-follow" if owns => {
+                    if let Ok(view) = msg.read::<View>()
+                        && let Ok(location) =
+                            self.catalog.offers.as_ref().unwrap().describe_view(&view)
+                    {
+                        self.catalog.location = location;
+                        self.catalog.query = view.browse.query.clone();
+                        self.catalog.view = Some(view);
+                        self.catalog.lease = Some((id.into(), person.name.clone(), Instant::now()));
+                        self.publish_catalog().await;
+                        return Ok(());
+                    }
+                    error("Invalid library view.")
+                }
+                "catalog-view" if owns && msg.data.is_none() => {
+                    let catalog = self.catalog.offers.as_ref().unwrap();
+                    if let Some(i) = msg.target.as_ref().and_then(|id| catalog.db.by_id.get(id)) {
+                        self.catalog.location = limit(&catalog.db.items[*i].queue_title(), 240);
+                        self.catalog.query.clear();
+                        self.catalog.lease = Some((id.into(), person.name.clone(), Instant::now()));
+                        self.publish_catalog().await;
+                    }
+                    return Ok(());
+                }
                 "catalog-browse" | "catalog-view" if msg.kind == "catalog-browse" || owns => {
                     let Ok((b, location)) = msg.read::<Browse>().and_then(|b| {
                         let location = self.catalog.offers.as_ref().unwrap().location(&b)?;
@@ -664,6 +923,7 @@ impl Session {
                     self.catalog.lease = Some((id.into(), person.name.clone(), Instant::now()));
                     self.catalog.location = location;
                     self.catalog.query = b.query.clone();
+                    self.catalog.view = None;
                     if msg.kind == "catalog-view" {
                         self.publish_catalog().await;
                         return Ok(());
@@ -709,6 +969,9 @@ impl Session {
                         )
                         && self.catalog.jobs.len() < 12
                     {
+                        if art.full_hd && self.artwork_busy() {
+                            return self.peers[id].send(&art.chunks("", msg.number)[0]).await;
+                        }
                         self.catalog.jobs.push_back((msg.number, Work::Art(art)));
                         return Ok(());
                     }
@@ -973,6 +1236,7 @@ mod tests {
                     id: id.into(),
                     level: "movie".into(),
                     season: None,
+                    full_hd: false,
                 },
                 -12,
             )
@@ -995,6 +1259,137 @@ mod tests {
             art("no-media")[0].read::<serde_json::Value>().unwrap()["data"],
             ""
         );
+    }
+    #[test]
+    fn guest_random_pick_keeps_matches_and_redraws_from_the_unstarted_pool() {
+        let db = Offers::new(vec![
+            film(1),
+            film(2),
+            MediaItem {
+                watched: true,
+                ..film(3)
+            },
+            episode(1, 1),
+        ]);
+        let a = DrawRequest {
+            kind: Some("Movie".into()),
+            length: 2,
+            seed: 42,
+            ..Default::default()
+        };
+        let result = db.draw(a.clone()).unwrap();
+        assert_eq!(result.matches, 2);
+        assert_eq!(result.unseen, 3);
+        let id = result.entry.unwrap().id;
+        let keep = DrawRequest {
+            current: Some(id.clone()),
+            seed: -3,
+            ..a.clone()
+        };
+        assert_eq!(db.draw(keep.clone()).unwrap().entry.unwrap().id, id);
+        assert_ne!(
+            db.draw(DrawRequest {
+                redraw: true,
+                ..keep
+            })
+            .unwrap()
+            .entry
+            .unwrap()
+            .id,
+            id
+        );
+        assert_eq!(
+            db.draw(DrawRequest {
+                length: 1,
+                ..a.clone()
+            })
+            .unwrap()
+            .matches,
+            0
+        );
+        assert!(db.draw(DrawRequest { length: 99, ..a }).is_err());
+    }
+    #[test]
+    fn follow_describes_only_shared_selections_and_bounded_scroll() {
+        let db = Offers::new(vec![film(1)]);
+        let mut v = View {
+            browse: Browse::default(),
+            loaded_count: 1,
+            scroll_fraction: 0.25,
+            selected_id: Some("film-1".into()),
+            hovered_id: None,
+        };
+        assert_eq!(db.describe_view(&v).unwrap(), "All titles");
+        v.scroll_fraction = 1.1;
+        assert!(db.describe_view(&v).is_err());
+        v.scroll_fraction = 1.0;
+        v.hovered_id = Some("unknown".into());
+        assert!(db.describe_view(&v).is_err());
+    }
+
+    #[test]
+    fn full_hd_maintains_aspect_without_upscaling_or_revealing_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (width, height, expected)) in [
+            (2000, 250, (1920, 240)),
+            (240, 1200, (216, 1080)),
+            (100, 50, (100, 50)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = dir.path().join(format!("large-{i}.png"));
+            image::RgbImage::new(width, height).save(&file).unwrap();
+            let encoded = jpeg(file.to_str().unwrap(), Resolution::FullHd).unwrap();
+            let data = STANDARD.decode(encoded).unwrap();
+            assert!(data.len() <= MAX_HD_BYTES);
+            assert_eq!(
+                image::ImageReader::new(Cursor::new(&data))
+                    .with_guessed_format()
+                    .unwrap()
+                    .into_dimensions()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledgements_advance_only_the_active_viewer_and_request() {
+        let mut c = Catalog {
+            lease: Some(("guest".into(), "Viewer".into(), Instant::now())),
+            ..Default::default()
+        };
+        let request = Artwork {
+            id: "film".into(),
+            level: "movie".into(),
+            season: None,
+            full_hd: true,
+        };
+        let data = "a".repeat(4 * PACED_SIZE + 10);
+        let chunks = |n| request.chunks(&data, n);
+        let initial = c.window(chunks(-32));
+        assert_eq!(initial.len(), 2);
+        assert!(c.acknowledge("guest", -30).is_none());
+        assert!(c.acknowledge("other", -32).is_none());
+        for index in 2..5 {
+            let frame = c.acknowledge("guest", -32).unwrap();
+            let v: serde_json::Value = frame.read().unwrap();
+            assert_eq!(v["index"], index);
+            assert_eq!(v["count"], 5);
+            assert_eq!(v["paced"], true);
+            assert!(frame.encode().unwrap().len() < 65536);
+        }
+        assert!(c.acknowledge("guest", -32).is_none());
+        for i in 1..=3 {
+            c.window(chunks(i));
+        }
+        assert!(c.acknowledge("guest", 1).is_none());
+        c.uploads.front_mut().unwrap().touched -= std::time::Duration::from_secs(31);
+        assert!(c.acknowledge("guest", 2).is_none());
+        c.release();
+        assert!(c.acknowledge("guest", 3).is_none());
+        assert!(c.uploads.is_empty());
     }
     #[test]
     fn exclusive_lease_expires_and_revocation_invalidates_queued_replies() {

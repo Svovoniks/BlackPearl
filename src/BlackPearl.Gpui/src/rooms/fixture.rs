@@ -242,8 +242,18 @@ async fn two_clients_stream_seek_and_change_roles() {
         std::fs::write(file.path(), &bytes).unwrap();
         let path = file.path().to_string_lossy().into_owned();
         use super::super::catalog::{Browse, Offers, Page};
+        let poster = tempfile::NamedTempFile::with_suffix(".png").unwrap();
+        let pixels = image::RgbImage::from_fn(720, 240, |x, y| {
+            image::Rgb([
+                (x * y) as u8,
+                (x * 137 + y * 47) as u8,
+                (y * 17 + x * 29) as u8,
+            ])
+        });
+        pixels.save(poster.path()).unwrap();
         let offered = Offers::new(vec![crate::library::MediaItem {
             path: path.clone(),
+            poster: Some(poster.path().to_string_lossy().into_owned()),
             id: "video-id".into(),
             title: "Test video".into(),
             ..Default::default()
@@ -301,6 +311,90 @@ async fn two_clients_stream_seek_and_change_roles() {
                 break;
             }
         }
+        // A follow event describes only the owner's published IDs. Unknown
+        // selections must not be echoed to other guests in the share state.
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-follow").number(10).with(&json!({
+                "browse":Browse::default(), "loadedCount":1, "selectedId":"not-offered"
+            })),
+        ))
+        .await;
+        loop {
+            if let Update::Catalog(_, response) = bob.next().await {
+                assert_eq!(response.number, 10);
+                assert_eq!(response.kind, "catalog-error");
+                break;
+            }
+        }
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-follow").number(11).with(&json!({
+                "browse":Browse::default(), "loadedCount":1, "scrollFraction":0.5,
+                "selectedId":"video-id"
+            })),
+        ))
+        .await;
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-draw")
+                .number(-20)
+                .with(&json!({"kind":"Movie","seed": -17, "redraw":true})),
+        ))
+        .await;
+        loop {
+            if let Update::Catalog(_, response) = bob.next().await {
+                assert_eq!(response.number, -20);
+                assert_eq!(response.kind, "catalog-drawn");
+                let draw: super::super::catalog::Draw = response.read().unwrap();
+                assert_eq!(draw.matches, 1);
+                assert_eq!(draw.entry.unwrap().id, "video-id");
+                break;
+            }
+        }
+
+        // The large image needs more than two chunks. Any missing ack
+        // or command route stalls here, before the next media stream starts.
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-artwork")
+                .number(-7)
+                .with(&json!({"id":"video-id","level":"movie","fullHd":true})),
+        ))
+        .await;
+        let mut data = String::new();
+        let mut index = 0;
+        loop {
+            let Update::Catalog(_, response) = bob.next().await else {
+                continue;
+            };
+            assert_eq!(response.kind, "catalog-artwork-chunk");
+            assert_eq!(response.number, -7);
+            let chunk: serde_json::Value = response.read().unwrap();
+            assert_eq!(chunk["key"], "video-id:movie:");
+            assert_eq!(chunk["index"], index);
+            assert_eq!(chunk["paced"], true);
+            let count = chunk["count"].as_i64().unwrap();
+            assert!((3..=80).contains(&count));
+            let part = chunk["data"].as_str().unwrap();
+            assert!(part.len() <= 24000);
+            data.push_str(part);
+            bob.send(Command::Catalog(
+                ALICE.into(),
+                Wire::new("artwork-ack").number(-7),
+            ))
+            .await;
+            index += 1;
+            if index == count {
+                break;
+            }
+        }
+        use base64::Engine as _;
+        let bytes_jpeg = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let received = image::load_from_memory(&bytes_jpeg).unwrap();
+        assert_eq!((received.width(), received.height()), (720, 240));
         alice.send(Command::EndLibrarySession).await;
         loop {
             if let Update::CatalogEnded(id) = bob.next().await {

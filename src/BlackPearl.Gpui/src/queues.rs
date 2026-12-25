@@ -312,7 +312,25 @@ impl Queues {
         cx.notify();
     }
 
+    // The host may have left or sent an unreadable snapshot. A guest ID
+    // must never fall back to a video with the same ID in our own library.
+    pub fn offer_host_add(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.is_some() {
+            self.open_offer(vec![id], window, cx);
+        } else {
+            status(cx, "The host’s queues are no longer available.");
+        }
+    }
+
     pub fn offer_add(&mut self, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.is_none() {
+            self.open_offer(ids, window, cx);
+        } else {
+            status(cx, "Close the shared library to add local videos.");
+        }
+    }
+
+    fn open_offer(&mut self, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if ids.is_empty() {
             status(cx, "No available videos to add.");
             return;

@@ -589,6 +589,12 @@ impl Shell {
                 }
             }
             RoomEvent::Status(s) => self.status = s.clone(),
+            RoomEvent::AddToHostQueue(id) => {
+                if self.rooms.read(cx).host_queues().is_some() {
+                    self.queues
+                        .update(cx, |q, cx| q.offer_host_add(id.clone(), window, cx));
+                }
+            }
             RoomEvent::QueueRefused(reason) => {
                 self.status = reason.clone();
                 self.queues

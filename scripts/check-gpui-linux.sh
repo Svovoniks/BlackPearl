@@ -87,6 +87,53 @@ assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'S
 PY
 done
 
+# Browse a guest's copy of the synthetic catalog, with no network or peer.
+# Opening details used to panic while building the Play in room button.
+export BLACKPEARL_GPUI_GUEST_FIXTURE=1
+for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
+    export GPUI_X11_SCALE_FACTOR
+    data="$GPUI_CHECK_DIR/guest-$GPUI_X11_SCALE_FACTOR"
+    mkdir "$data"
+    launch
+    focus_app
+    click 74 271; capture grid
+    click 315 219; capture movie
+    click 738 260; capture picker
+    click 811 287; capture refusal
+    click 738 260; click 805 325
+    xdotool type alpha; capture create
+    xdotool key Return; sleep 0.35
+    xdotool key Escape; sleep 0.35
+    click 515 219; capture series
+    click 322 212; capture season
+    click 359 210; capture episode
+    click 745 266
+    for level in episode season series; do xdotool key Escape; sleep 0.35; done
+    xdotool key ctrl+f; sleep 0.35
+    xdotool type moon; sleep 0.35; capture search
+    xdotool key Escape; sleep 0.35
+    click 265 66; capture home
+    xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
+    capture short
+    launch -Stop
+    python3 - "$data" <<'PY'
+import hashlib, pathlib, sqlite3, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+db = sqlite3.connect(root / 'library.db')
+assert db.execute('select count(*) from media').fetchone()==(0,)
+assert not db.execute("select key from settings where key like 'position:%' or key like 'played:%' or key='queues'").fetchall()
+assert len({hashlib.sha256(p.read_bytes()).digest() for p in root.glob('*.png')}) == 11
+# Sample the painted artwork in the first four columns after normalizing DPI.
+# The two matches for "moon" should replace the grid. Only one title resumes.
+for state, expected in [('grid',4),('search',2),('home',1)]:
+    rgb = subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root / (state+'.png')),
+        '-vf','scale=1280:850,crop=1280:1:0:294','-f','rawvideo','-pix_fmt','rgb24','-'])
+    samples = [rgb[x*3:x*3+3] for x in (330,515,710,900)]
+    assert [max(pixel)>40 for pixel in samples] == [i < expected for i in range(4)], (state,samples)
+PY
+done
+unset BLACKPEARL_GPUI_GUEST_FIXTURE
+
 # A real file with no audio, and two quick seeks while paused. A throttled
 # position update used to leave SQLite one seek behind the visible frame.
 export GPUI_X11_SCALE_FACTOR=1

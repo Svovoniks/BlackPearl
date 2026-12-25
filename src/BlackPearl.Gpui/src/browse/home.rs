@@ -12,6 +12,33 @@ pub(super) const MYSTERY: [&[&str]; 3] = [
     ],
     &["haven't started", "watched before"],
 ];
+impl Catalog {
+    pub(crate) fn matches_pick(&self, i: usize, [kind, length, seen]: [usize; 3]) -> bool {
+        let c = &self.titles[i];
+        let m = &self.items[c.main];
+        if usize::from(c.started) != seen
+            || kind > 0 && m.kind != ["", "Movie", "Show", "Anime"][kind]
+        {
+            return false;
+        }
+        let minutes = c
+            .files
+            .iter()
+            .map(|&i| &self.items[i])
+            .filter(|m| m.available && !m.is_virtual)
+            .map(runtime)
+            .find(|&min| min > 0)
+            .unwrap_or(0);
+        match length {
+            1 => matches!(minutes, 1..=30),
+            2 => matches!(minutes, 1..=120),
+            3 if m.series.is_some() => self.playable(c).len() >= 6,
+            3 => minutes > 120,
+            _ => true,
+        }
+    }
+}
+
 const KINDS: [&str; 3] = ["Anime", "Show", "Movie"];
 
 #[derive(Default)]
@@ -91,30 +118,6 @@ impl Home {
         });
         self.rows[row].truncate(7);
     }
-    fn matches(db: &Catalog, i: usize, [kind, length, seen]: [usize; 3]) -> bool {
-        let c = &db.titles[i];
-        let m = &db.items[c.main];
-        if usize::from(c.started) != seen
-            || kind > 0 && m.kind != ["", "Movie", "Show", "Anime"][kind]
-        {
-            return false;
-        }
-        let minutes = c
-            .files
-            .iter()
-            .map(|&i| &db.items[i])
-            .filter(|m| m.available && !m.is_virtual)
-            .map(runtime)
-            .find(|&min| min > 0)
-            .unwrap_or(0);
-        match length {
-            1 => matches!(minutes, 1..=30),
-            2 => matches!(minutes, 1..=120),
-            3 if m.series.is_some() => db.playable(c).len() >= 6,
-            3 => minutes > 120,
-            _ => true,
-        }
-    }
     pub fn draw(&mut self, db: &Catalog, redraw: bool) {
         let pool = || self.unseen.iter().chain(&self.seen).copied();
         let current = self
@@ -124,7 +127,7 @@ impl Home {
             .and_then(|i| db.title_for.get(i))
             .copied();
         if !self.fixed
-            && (redraw || current.is_none() || !pool().any(|i| Self::matches(db, i, self.choice)))
+            && (redraw || current.is_none() || !pool().any(|i| db.matches_pick(i, self.choice)))
         {
             let mut options = vec![];
             for seen in 0..2 {
@@ -135,7 +138,7 @@ impl Home {
                             (!redraw
                                 || Some(i) != current
                                 || self.unseen.len() + self.seen.len() == 1)
-                                && Self::matches(db, i, choice)
+                                && db.matches_pick(i, choice)
                         }) {
                             options.push(choice);
                         }
@@ -147,7 +150,7 @@ impl Home {
             }
         }
         let mut matches: Vec<_> = pool()
-            .filter(|&i| Self::matches(db, i, self.choice))
+            .filter(|&i| db.matches_pick(i, self.choice))
             .collect();
         self.can_draw = if self.fixed {
             matches.len() > 1
