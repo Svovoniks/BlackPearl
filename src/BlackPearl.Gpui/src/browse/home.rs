@@ -44,6 +44,9 @@ const KINDS: [&str; 3] = ["Anime", "Show", "Movie"];
 #[derive(Default)]
 pub(super) struct Home {
     continuing: Vec<usize>,
+    // Slot zero is Resume (See all when empty). A pill keeps its focus
+    // as a new title takes its place.
+    focus: Vec<FocusHandle>,
     unseen: Vec<usize>,
     seen: Vec<usize>,
     unwatched: Vec<usize>,
@@ -116,7 +119,7 @@ impl MysteryArt {
 }
 
 impl Home {
-    pub fn rebuild(&mut self, db: &Catalog) {
+    pub fn rebuild(&mut self, db: &Catalog, cx: &gpui::App) {
         self.continuing.clear();
         self.seen.clear();
         self.unseen.clear();
@@ -146,6 +149,9 @@ impl Home {
         self.continuing
             .sort_by_key(|&i| Reverse(db.titles[i].last_played));
         self.continuing.truncate(20);
+        self.focus.resize_with(self.continuing.len().max(1), || {
+            cx.focus_handle().tab_stop(true)
+        });
         let newest = |&i: &usize| {
             let c = &db.titles[i];
             (Reverse(c.added), db.items[c.main].title_key())
@@ -309,6 +315,29 @@ fn continue_detail(m: &MediaItem) -> String {
     detail
 }
 
+/// WPF excludes the space between words when checking whether the word
+/// before it fits. GPUI can wrap that whole word when only the space
+/// overflows. Break at the space in that case, preserving the stored title.
+fn hero_title(window: &Window, title: &str, size: f32, width: Pixels) -> String {
+    let mut text = title.to_owned();
+    if !text.contains(' ') || text.contains(['\r', '\n']) {
+        return text;
+    }
+    let line = window.text_system().layout_line(
+        text.clone(),
+        px(size),
+        &[crate::theme::display_style().to_run(text.len())],
+        None,
+    );
+    if let Some(end) = line.index_for_x(width)
+        && end > 0
+        && text.as_bytes().get(end) == Some(&b' ')
+    {
+        text.replace_range(end..end + 1, "\n");
+    }
+    text
+}
+
 impl Browse {
     fn facts(&self, c: &Card) -> String {
         let m = &self.db.items[c.main];
@@ -323,7 +352,7 @@ impl Browse {
         }
         facts.join(" · ")
     }
-    fn play_pick(&self, c: &Card) -> BrowseEvent {
+    pub(super) fn play_pick(&self, c: &Card) -> BrowseEvent {
         let files = self.db.playable(c);
         if self.db.items[c.main].series.is_some() {
             let start = c
@@ -340,6 +369,105 @@ impl Browse {
             BrowseEvent::Play(self.db.items[c.main].id.clone())
         }
     }
+    pub(super) fn continue_card(&self, slot: usize) -> Option<(&Card, &MediaItem)> {
+        let c = self.db.titles.get(*self.home.continuing.get(slot)?)?;
+        Some((c, &self.db.items[c.next.unwrap_or(c.main)]))
+    }
+
+    pub(super) fn resume_label(m: &MediaItem) -> &'static str {
+        if m.position_ms >= 10_000 {
+            "Resume"
+        } else if m.series.is_some() {
+            "Play next episode"
+        } else {
+            "Play"
+        }
+    }
+
+    pub(super) fn focus_continue(&self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.home.focus.get(slot) {
+            target.focus(window, cx);
+        }
+    }
+
+    pub(super) fn remove_continue(
+        &mut self,
+        slot: usize,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((card, item)) = self.continue_card(slot) else {
+            return;
+        };
+        let event = BrowseEvent::HideContinue {
+            id: item.id.clone(),
+            title: card.title.clone(),
+        };
+        if keyboard {
+            // The list refreshes asynchronously. Focus an existing slot that
+            // will still be present after it shrinks, or Resume for the last pill.
+            if self.home.continuing.len() == 1 || slot > 0 || self.focus.is_focused(window) {
+                let target = slot.min(self.home.continuing.len().saturating_sub(2));
+                self.focus_continue(target, window, cx);
+            }
+        }
+        self.menu = None;
+        cx.emit(event);
+        cx.notify();
+    }
+
+    fn continue_target(&self, target: Div, slot: usize, cx: &Context<Self>) -> Div {
+        // The keyboard menu opens at its card, even if the pointer is on another screen.
+        let anchor = Rc::new(std::cell::Cell::new(Point::default()));
+        let bounds = anchor.clone();
+        target
+            .on_children_prepainted(move |children, _, _| {
+                let child = if slot == 0 {
+                    children.last()
+                } else {
+                    children.first()
+                };
+                if let Some(b) = child {
+                    bounds.set(b.bottom_left());
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_menu(
+                        Menu::Continue {
+                            slot,
+                            keyboard: false,
+                        },
+                        e.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                let key = &e.keystroke;
+                if key.key == "menu" || (key.key == "f10" && key.modifiers.shift) {
+                    this.show_menu(
+                        Menu::Continue {
+                            slot,
+                            keyboard: true,
+                        },
+                        anchor.get(),
+                        window,
+                        cx,
+                    );
+                } else if slot > 0 && key.key == "delete" {
+                    this.remove_continue(slot, true, window, cx);
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+            }))
+    }
+
     pub(super) fn home_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut page = col().w_full().pr(px(8.)).pb(px(16.));
@@ -372,6 +500,9 @@ impl Browse {
                         .child(space())
                         .child(
                             quiet("see-unwatched", t)
+                                .when(self.home.continuing.is_empty(), |s| {
+                                    s.track_focus(&self.home.focus[0])
+                                })
                                 .text_size(px(12.5))
                                 .text_color(t.accent)
                                 .gap(px(6.))
@@ -636,14 +767,9 @@ impl Browse {
                 )
                 .child(hero_fade(t, 20.));
         }
-        let label = if m.position_ms >= 10_000 {
-            "Resume"
-        } else if m.series.is_some() {
-            "Play next episode"
-        } else {
-            "Play"
-        };
+        let label = Self::resume_label(m);
         let play = control("hero-play", t)
+            .track_focus(&self.home.focus[0])
             .relative()
             .h(px(44.))
             .min_w(px(178.))
@@ -664,6 +790,7 @@ impl Browse {
             .child(play)
             .child(
                 control("hero-details", t)
+                    .tab_index(0)
                     .h(px(44.))
                     .px(px(18.))
                     .child("Details")
@@ -671,18 +798,26 @@ impl Browse {
             )
             .child(
                 control("hero-hide", t)
+                    .tab_index(0)
                     .size(px(44.))
                     .px_0()
                     .child(icon(0xe711, 13., t.ink))
-                    .on_click(self.emit(BrowseEvent::HideContinue(m.id.clone()), cx)),
+                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.remove_continue(0, e.mouse_position().is_none(), window, cx);
+                    })),
             );
         // HomeHeroTitle uses WPF's BlockLineHeight. Scale the reference
         // Sitka Heading family's baseline by its line spacing, then round
         // to the display pixel. Keep the block in the same layout slot.
         const TITLE_SIZE: f32 = 46.;
         const TITLE_LINE: f32 = 50.;
+        const MAX_WIDTH: f32 = 500.;
+        const INSET: f32 = 34.;
         let baseline = window.pixel_snap(px(TITLE_LINE * 0.882 / 1.250_222_2));
-        let mut title = serif(c.title.clone(), TITLE_SIZE, t.ink)
+        let width = (self.width - 8. - 2. * INSET).clamp(0., MAX_WIDTH);
+        let label = hero_title(window, &c.title, TITLE_SIZE, px(width));
+        let mut title = serif(label, TITLE_SIZE, t.ink)
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(px(TITLE_LINE))
             .relative()
@@ -691,12 +826,11 @@ impl Browse {
         // Styled::line_clamp also clips ink to the layout box, cutting off
         // descenders in fallback fonts. Let the text layout limit the lines.
         title.text_style().line_clamp = Some(2);
-        hero.child(
+        self.continue_target(hero, 0, cx).child(
             col()
                 .relative()
-                .ml(px(34.))
-                .mr(px(34.))
-                .w(px(500.))
+                .mx(px(INSET))
+                .w(px(MAX_WIDTH))
                 .min_w_0()
                 .child(
                     semibold(
@@ -730,50 +864,66 @@ impl Browse {
             - 12.)
             .max(100.);
         let tiles = row().flex_1().flex_wrap().gap(px(12.)).children(
-            self.home.continuing.iter().skip(1).take(visible).map(|&i| {
-                let c = &self.db.titles[i];
-                let m = &self.db.items[c.next.unwrap_or(c.main)];
-                let id = m.id.clone();
-                row()
-                    .id(("continue", i))
-                    .group("continue")
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .w(px(slot))
-                    .p(px(6.))
-                    .gap(px(10.))
-                    .map(t.pebble(false, true))
-                    .rounded(px(14.))
-                    .relative()
-                    .child(watched_tint(t, grid::file_progress(m), 14.))
-                    .child(
-                        div()
-                            .w(px(36.))
-                            .h(px(52.))
-                            .bg(t.well)
-                            .rounded(px(8.))
-                            .overflow_hidden()
-                            .flex_none()
-                            .when_some(episode_art(m), |s, p| s.child(artwork::Cover::new(p, 8.))),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(semibold(c.title.clone(), 13., t.ink).truncate())
-                            .child(text(continue_detail(m), 11.5, t.muted).truncate()),
-                    )
-                    .child(
-                        center()
-                            .id(("hide", i))
-                            .size(px(16.))
-                            .opacity(0.)
-                            .group_hover("continue", |s| s.opacity(1.))
-                            .child(icon(0xe711, 10., t.muted))
-                            .on_click(self.emit(BrowseEvent::HideContinue(id.clone()), cx)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_details(id.clone(), cx)))
-            }),
+            self.home
+                .continuing
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(visible)
+                .map(|(place, &i)| {
+                    let c = &self.db.titles[i];
+                    let m = &self.db.items[c.next.unwrap_or(c.main)];
+                    let id = m.id.clone();
+                    self.continue_target(row(), place, cx)
+                        .id(("continue", place))
+                        .group("continue")
+                        .track_focus(&self.home.focus[place])
+                        .focus_visible(crate::theme::keyboard_focus(t.accent))
+                        .cursor_pointer()
+                        .w(px(slot))
+                        .p(px(6.))
+                        .gap(px(10.))
+                        .map(t.pebble(false, true))
+                        .rounded(px(14.))
+                        .relative()
+                        .child(watched_tint(t, grid::file_progress(m), 14.))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(52.))
+                                .bg(t.well)
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .flex_none()
+                                .when_some(episode_art(m), |s, p| {
+                                    s.child(artwork::Cover::new(p, 8.))
+                                }),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(semibold(c.title.clone(), 13., t.ink).truncate())
+                                .child(text(continue_detail(m), 11.5, t.muted).truncate()),
+                        )
+                        .child(
+                            center()
+                                .id(("hide", i))
+                                .size(px(16.))
+                                .opacity(0.)
+                                .group_hover("continue", |s| s.opacity(1.))
+                                .child(icon(0xe711, 10., t.muted))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_continue(place, false, window, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            if !e.is_right_click() {
+                                this.open_details(id.clone(), cx);
+                            }
+                        }))
+                }),
         );
         row()
             .w_full()

@@ -58,7 +58,7 @@ pub enum BrowseEvent {
     AddTitle(String),
     WatchTogether(String),
     Restart(String),
-    HideContinue(String),
+    HideContinue { id: String, title: String },
     PlayAll(Vec<String>),
     SetWatched(Vec<String>, bool),
     QueueMany(Vec<String>),
@@ -77,6 +77,7 @@ impl EventEmitter<BrowseEvent> for Browse {}
 enum Menu {
     Filter(usize),
     Mystery(usize),
+    Continue { slot: usize, keyboard: bool },
     Card(usize),
 }
 
@@ -167,7 +168,7 @@ fn control_base(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
         .text_size(px(14.))
         .text_color(t.ink)
         .bg(t.elevated)
-        .focus_visible(move |s| s.border_1().border_color(t.accent))
+        .focus_visible(crate::theme::keyboard_focus(t.accent))
 }
 fn control(id: impl Into<gpui::ElementId>, t: Theme) -> Stateful<Div> {
     control_base(id, t).map(t.pebble(false, true))
@@ -265,7 +266,7 @@ impl Browse {
     }
     pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
         self.db = Catalog::new(items);
-        self.home.rebuild(&self.db);
+        self.home.rebuild(&self.db, cx);
         self.refresh(cx);
     }
     pub fn navigate(&mut self, page: BrowsePage, window: &mut Window, cx: &mut Context<Self>) {

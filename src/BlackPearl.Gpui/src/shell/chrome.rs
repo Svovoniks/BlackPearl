@@ -1,5 +1,5 @@
 use super::*;
-use crate::theme::display_baseline;
+use crate::theme::{display_baseline, keyboard_focus};
 
 struct Motion {
     from: f32,
@@ -75,14 +75,6 @@ impl Rail {
     }
     pub fn set_theme(&mut self, t: Theme) {
         self.pearl = pearl(t);
-    }
-}
-
-fn keyboard_focus(color: Hsla) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
-    move |style| {
-        style.shadow(vec![
-            BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.)),
-        ])
     }
 }
 

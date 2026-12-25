@@ -61,16 +61,31 @@ impl From<DesktopFont> for gpui::SharedString {
 pub const DISPLAY_FONT: DesktopFont = DesktopFont::Display;
 pub const BODY_FONT: DesktopFont = DesktopFont::Body;
 
+/// A focus border would reflow adjacent buttons when their width is automatic.
+pub(crate) fn keyboard_focus(
+    color: Hsla,
+) -> impl FnOnce(gpui::StyleRefinement) -> gpui::StyleRefinement {
+    move |style| {
+        style.shadow(vec![
+            gpui::BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.)),
+        ])
+    }
+}
+
+pub(crate) fn display_style() -> TextStyle {
+    TextStyle {
+        font_family: DISPLAY_FONT.into(),
+        font_weight: FontWeight::SEMIBOLD,
+        ..Default::default()
+    }
+}
+
 /// The baseline GPUI paints inside a semibold display line, in DIPs.
 /// Use the same shaped metrics for the sidebar, page titles and Home.
 pub(crate) fn display_baseline(window: &Window, size: f32, height: f32) -> Pixels {
     // Use the line metrics that GPUI paints. The raw font descent can be
     // negative, whereas the shaped line reports a positive distance.
-    let style = TextStyle {
-        font_family: DISPLAY_FONT.into(),
-        font_weight: FontWeight::SEMIBOLD,
-        ..Default::default()
-    };
+    let style = display_style();
     let sample = "BlackPearl";
     let line =
         window

@@ -5,6 +5,8 @@ enum Choice {
     Filter(usize, String),
     Mystery(usize, usize),
     Action(BrowseEvent),
+    Details(String),
+    HideContinue(usize, bool),
     Open(usize),
     Select(usize),
 }
@@ -227,6 +229,24 @@ impl Browse {
                     )
                 })
                 .collect(),
+            Menu::Continue { slot, keyboard } => {
+                let Some((card, item)) = self.continue_card(slot) else {
+                    return Vec::new();
+                };
+                vec![
+                    (
+                        Self::resume_label(item).into(),
+                        false,
+                        Choice::Action(self.play_pick(card)),
+                    ),
+                    ("Details".into(), false, Choice::Details(item.id.clone())),
+                    (
+                        "Remove from Continue watching".into(),
+                        false,
+                        Choice::HideContinue(slot, keyboard),
+                    ),
+                ]
+            }
             Menu::Card(i) => {
                 let Some(c) = self.cards.get(i) else {
                     return Vec::new();
@@ -290,10 +310,14 @@ impl Browse {
             }
         }
     }
-    fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         match choice {
             Choice::Action(event) => cx.emit(event),
+            Choice::Details(id) => self.open_details(id, cx),
+            Choice::HideContinue(slot, keyboard) => {
+                self.remove_continue(slot, keyboard, window, cx)
+            }
             Choice::Open(i) => {
                 let c = &self.cards[i];
                 self.activate(c.main, c.level, cx);
@@ -311,7 +335,7 @@ impl Browse {
         }
         cx.notify();
     }
-    pub(super) fn menu_key(&mut self, key: &str, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((menu, _)) = self.menu else {
             return;
         };
@@ -327,12 +351,29 @@ impl Browse {
             "down" => self.menu_index = (self.menu_index + 1) % len,
             "home" => self.menu_index = 0,
             "end" => self.menu_index = len - 1,
-            "enter" | "space" => {
-                if let Some((_, _, choice)) = choices.get(self.menu_index) {
-                    self.choose(choice.clone(), cx);
+            "delete" => {
+                if let Menu::Continue {
+                    slot: slot @ 1.., ..
+                } = menu
+                {
+                    self.remove_continue(slot, true, window, cx);
                 }
             }
-            "escape" | "tab" => self.menu = None,
+            "enter" | "space" => {
+                if let Some((_, _, choice)) = choices.get(self.menu_index) {
+                    self.choose(choice.clone(), window, cx);
+                }
+            }
+            "escape" | "tab" => {
+                self.menu = None;
+                if let Menu::Continue {
+                    slot,
+                    keyboard: true,
+                } = menu
+                {
+                    self.focus_continue(slot, window, cx);
+                }
+            }
             _ => (),
         }
         self.menu_scroll.scroll_to_item(self.menu_index);
@@ -375,6 +416,7 @@ impl Browse {
                 .children(choices.into_iter().enumerate().map(
                     |(index, (label, selected, choice))| {
                         let first = index == 0 && matches!(menu, Menu::Filter(_));
+                        let remove = matches!(choice, Choice::HideContinue(..));
                         row()
                             .id(("menu-row", index))
                             .flex_none()
@@ -384,8 +426,15 @@ impl Browse {
                             .gap(px(8.))
                             .rounded(px(7.))
                             .when(index == self.menu_index, |s| s.bg(t.hover))
-                            .hover(move |s| s.bg(t.hover))
+                            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                                if *inside && this.menu_index != index {
+                                    this.menu_index = index;
+                                    cx.notify();
+                                }
+                            }))
+                            .active(move |s| s.bg(t.accent_soft))
                             .when(first, |s| s.mb(px(6.)).border_b_1().border_color(t.line))
+                            .when(remove, |s| s.mt(px(4.)).border_t_1().border_color(t.line))
                             .child(
                                 text(label, 13., if first { t.muted } else { t.ink })
                                     .flex_1()
@@ -393,9 +442,13 @@ impl Browse {
                                     .when(selected, |s| s.font_weight(FontWeight::SEMIBOLD)),
                             )
                             .when(selected, |s| s.child(icon(0xe73e, 12., t.accent)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .when(
+                                remove && matches!(menu, Menu::Continue { slot: 1.., .. }),
+                                |s| s.child(text("Del", 12., t.muted)),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.choose(choice.clone(), cx);
+                                this.choose(choice.clone(), window, cx);
                             }))
                     },
                 ));
@@ -409,7 +462,11 @@ impl Browse {
             .border_1()
             .border_color(t.line)
             .shadow_lg()
-            .w(px(230.))
+            .w(px(if matches!(menu, Menu::Continue { .. }) {
+                300.
+            } else {
+                230.
+            }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();

@@ -63,7 +63,7 @@ impl Rooms {
             .whitespace_nowrap()
             .tab_index(0)
             .map(t.pebble(primary, true))
-            .focus_visible(move |s| s.border_1().border_color(t.accent))
+            .focus_visible(crate::theme::keyboard_focus(t.accent))
             .when(matches!(id, "create" | "empty-create"), |s| {
                 s.child(icon(0xe710, 13., if primary { t.accent } else { t.ink }))
             })

@@ -317,16 +317,41 @@ launch -Stop
 python3 - "$data" <<'PY'
 import pathlib, sqlite3, sys
 with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
-    db.execute("update media set json=json_set(json,'$.title',?) where id in ('m0','m1')",
+    db.execute("update media set json=json_set(json,'$.title',?) where id='m0'",
                ('Gypsy diving\nGypsy diving',))
+    # Three unfinished movies. Use dates in the past so the real Remove
+    # timestamp is newer and the order is independent of queue playback.
+    db.execute("delete from settings where key glob 'played:*' or key glob 'position:*'")
+    for i in range(3):
+        db.executemany('insert or replace into settings values(?,?)', [
+            (f'played:m{i}',str(1700000000000-120000*i)),
+            (f'position:m{i}','22000'), (f'duration:m{i}','90000')])
 PY
 launch
 focus_app
 click 74 92; move 222 380; capture two-lines
+# A second right click should immediately switch the menu to the pill.
+move 382 189; xdotool click 3; move 222 380; capture hero-menu
+move 405 446; xdotool click 3; move 222 380; capture pill-menu
+xdotool key Escape; capture closed
+xdotool key Tab Tab; capture details-focus
+xdotool key Tab Tab Menu; capture keyboard-menu
+xdotool key Escape Delete; capture remaining
+# After Delete, the replacement card has focus. Remove it from its own
+# menu, then open the banner menu from Resume without another Tab.
+xdotool key shift+F10; sleep .2; xdotool key End Return; capture banner-only
+xdotool key Menu; capture resume-menu
+xdotool key Escape
+move 382 189; xdotool click 3; sleep .2; click 455 283; capture all-removed
 launch -Stop
 python3 - "$data" <<'PY'
-import functools, pathlib, subprocess, sys
+import functools, pathlib, sqlite3, subprocess, sys
 root = pathlib.Path(sys.argv[1])
+with sqlite3.connect(root / 'library.db') as db:
+    assert db.execute("select count(*) from media").fetchone() == (24,)
+    for i in range(3):
+        assert db.execute("select value from settings where key=?", (f'position:m{i}',)).fetchone() == ('22000',)
+        assert db.execute("select value from settings where key=?", (f'continue-hidden:m{i}',)).fetchone()
 @functools.cache
 def frame(name):
     return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(root / (name+'.png')),
@@ -349,6 +374,24 @@ assert bottom in (198, 199), bottom
 first = ink_bottom('two-lines', 138, 187)
 second = ink_bottom('two-lines', 188, 237)
 assert second - first == 50, (first, second)
+hero = (385, 192, 673, 304)
+pill = (410, 450, 695, 562)
+assert changed('two-lines','hero-menu',hero)
+assert not changed('two-lines','pill-menu',hero)
+assert changed('two-lines','pill-menu',pill)
+assert not changed('two-lines','closed',hero)
+assert not changed('two-lines','closed',pill)
+assert changed('closed','details-focus',(456,286,548,339))
+# The Details shadow fades into the next button. Inspect the X itself,
+# which used to move two pixels when the focus border changed layout.
+def remove_icon(name):
+    row = region(name,556,297,592,330)
+    return {i for i in range(0,len(row),3) if min(row[i:i+3]) > 128}
+assert remove_icon('closed') and remove_icon('closed') == remove_icon('details-focus')
+assert changed('closed','keyboard-menu',(350,492,640,605))
+assert changed('closed','remaining',(571,421,770,483))
+assert changed('banner-only','resume-menu',(280,340,559,449))
+assert changed('banner-only','all-removed',hero)
 # Check both grip and contents. Nothing on the other side of the
 # queue picker should move when dragging one of its two thumbs.
 for name, x, rect in (

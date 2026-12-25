@@ -212,7 +212,7 @@ impl Shell {
             ToggleWatched(id) => self
                 .item(id)
                 .map(|m| self.library.mark_watched(id, !m.watched)),
-            HideContinue(id) => Some(self.library.hide_continue(id, true)),
+            HideContinue { id, .. } => Some(self.library.hide_continue(id, true)),
             SetWatched(ids, watched) => Some(
                 self.library
                     .mark_many_watched(ids.iter().map(String::as_str), *watched),
@@ -221,7 +221,14 @@ impl Shell {
         };
         if let Some(result) = edit {
             match result {
-                Ok(()) => self.reload(false, None, window, cx),
+                Ok(()) => {
+                    if let HideContinue { title, .. } = event {
+                        self.status = format!(
+                            "Removed {title} from Continue watching. It comes back once you play it."
+                        );
+                    }
+                    self.reload(false, None, window, cx);
+                }
                 Err(e) => self.status = e.to_string(),
             }
         }
@@ -282,7 +289,7 @@ impl Shell {
                     self.lookup.update(cx, |l, cx| l.fix_match(m, window, cx));
                 }
             }
-            ToggleWatched(_) | HideContinue(_) | SetWatched(_, _) => {}
+            ToggleWatched(_) | HideContinue { .. } | SetWatched(_, _) => {}
         }
         cx.notify();
     }

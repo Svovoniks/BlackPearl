@@ -35,7 +35,7 @@ fn action_base(id: &'static str, t: Theme) -> Stateful<Div> {
         .rounded(px(11.))
         .text_size(px(14.))
         .text_color(t.ink)
-        .focus_visible(move |s| s.border_1().border_color(t.accent))
+        .focus_visible(crate::theme::keyboard_focus(t.accent))
 }
 const TABS: [(&str, u8, bool, bool); 6] = [
     ("Home", 0, true, false),
