@@ -186,7 +186,7 @@ PY
     capture narrow
     launch -Stop
     python3 - "$data" "$GPUI_X11_SCALE_FACTOR" <<'PY'
-import pathlib, sqlite3, subprocess, sys
+import math, pathlib, sqlite3, subprocess, sys
 root, scale = pathlib.Path(sys.argv[1]), float(sys.argv[2])
 with sqlite3.connect(root / 'library.db') as db:
     assert db.execute("""select json_extract(json,'$.fileVideoWidth'),
@@ -200,6 +200,17 @@ def pixel(x, y):
 assert pixel(235,round(69*scale))[1] > pixel(230,round(69*scale))[1] + 15, root
 # The white rim of the square artwork is lost with a cropped portrait frame.
 assert min(pixel(552,round(281*scale))) > 150, root
+# The detail poster has no inset highlight. Compare its top center to
+# the otherwise empty margin above the shell artwork.
+# GPUI snaps each edge separately, with half pixels rounded toward zero.
+# At 125%, the top row is 137, and the margin adds 7 more pixels.
+def snap(dip):
+    return math.ceil(dip*scale - 0.5)
+assert pixel(400,snap(110)) == pixel(400,snap(117)), root
+# The 6 DIP top margin and Sitka Heading baseline are separate from the poster.
+bottom = max(y for y in range(round(111*scale),round(174*scale))
+             if any(pixel(x,y)[1] > 164 for x in range(618,724))) + 1
+assert abs(bottom-(snap(110)+snap(6)+snap(38*0.882))) <= 1, (root,bottom)
 # The two gradients meet 45% of the way down the 600 DIP background.
 middle = int(270 * scale)
 colors = [pixel(1090,y)[0] for y in range(middle-2,middle+2)]

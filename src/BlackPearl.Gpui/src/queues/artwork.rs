@@ -36,7 +36,7 @@ impl Asset for Poster {
                 reader.decode().ok()
             })?;
             let mut data = match source.shape {
-                Shape::Backdrop => image.thumbnail(96, 144).blur(6.).into_rgba8(),
+                Shape::Backdrop => crate::theme::blurred_artwork(image, 96, 144, 6.),
                 Shape::Still => image.thumbnail(224, 200).into_rgba8(),
                 Shape::Cover => image
                     .resize_to_fill(136, 200, FilterType::Triangle)

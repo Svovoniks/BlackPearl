@@ -721,7 +721,7 @@ impl Browse {
             .h(px(h))
             .rounded(px(12.))
             .bg(t.elevated)
-            .shadow(t.poster())
+            .when(!contain, |frame| frame.shadow(t.poster()))
             .overflow_hidden();
         let title = title.to_owned();
         let fallback = move || {

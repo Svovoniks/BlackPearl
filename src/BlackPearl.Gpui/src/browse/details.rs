@@ -152,6 +152,10 @@ impl Browse {
         if versions.len() > 1 {
             metadata.push(version_label(&self.db.items, i, &versions));
         }
+        // DetailTitle uses Sitka Heading's natural baseline. Move the ink
+        // within the line box, preserving the metadata and button positions.
+        let baseline = window.pixel_snap(px(38. * 0.882));
+        let title_offset = baseline - crate::theme::display_baseline(window, 38., 48.);
         let header = col()
             .flex_1()
             .min_w_0()
@@ -163,6 +167,8 @@ impl Browse {
                 serif(m.episode_display_title(), 38., t.ink)
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(48.))
+                    .relative()
+                    .top(title_offset)
                     .mb(px(10.)),
             )
             .child(
@@ -375,7 +381,34 @@ impl Browse {
             Some((size.width.0, size.height.0))
         });
         let dims = poster_size(image, self.width - 300.);
-        let poster = self.frame(art, m.shown_title(), dims.0, dims.1, true);
+        // The detail page in MainWindow.xaml layers four translucent
+        // rounded borders behind the poster. A grid card's inset highlight
+        // would paint a light stripe over the top row of the image.
+        let poster = div()
+            .relative()
+            .flex_none()
+            .w(px(dims.0))
+            .h(px(dims.1))
+            .children(
+                [
+                    (9., -3., 15., 0x0a),
+                    (6., -1., 11., 0x0f),
+                    (3., 1., 7., 0x14),
+                    (1., 3., 4., 0x1a),
+                ]
+                .into_iter()
+                .map(|(spread, top, bottom, opacity)| {
+                    div()
+                        .absolute()
+                        .left(px(-spread))
+                        .right(px(-spread))
+                        .top(px(top))
+                        .bottom(px(-bottom))
+                        .rounded(px(12. + spread))
+                        .bg(rgba(opacity))
+                }),
+            )
+            .child(self.frame(art, m.shown_title(), dims.0, dims.1, true));
         let mut footer = col()
             .border_t_1()
             .border_color(t.line)

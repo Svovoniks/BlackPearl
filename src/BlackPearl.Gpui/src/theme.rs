@@ -72,6 +72,60 @@ pub(crate) fn keyboard_focus(
     }
 }
 
+pub(crate) fn blurred_artwork(
+    image: image::DynamicImage,
+    width: u32,
+    height: u32,
+    sigma: f32,
+) -> image::RgbaImage {
+    // WPF filters premultiplied Pbgra32. Filtering straight channels makes
+    // transparent black bleed into the colour, then the GPU applies alpha
+    // a second time at the edge of a cutout or logo.
+    if !image.color().has_alpha() {
+        return image
+            .resize(width, height, image::imageops::FilterType::Triangle)
+            .blur(sigma)
+            .into_rgba8();
+    }
+    let mut pixels = image.into_rgba8();
+    for image::Rgba([r, g, b, a]) in pixels.pixels_mut() {
+        if *a < 255 {
+            for channel in [r, g, b] {
+                *channel = ((u16::from(*channel) * u16::from(*a) + 127) / 255) as u8;
+            }
+        }
+    }
+    let mut pixels = image::DynamicImage::ImageRgba8(pixels)
+        .resize(width, height, image::imageops::FilterType::Triangle)
+        .blur(sigma)
+        .into_rgba8();
+    // The GPUI upload converts straight RGBA to straight BGRA.
+    for image::Rgba([r, g, b, a]) in pixels.pixels_mut() {
+        let alpha = u32::from(*a);
+        if (1..255).contains(&alpha) {
+            for channel in [r, g, b] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+#[test]
+fn blur_preserves_the_colour_of_a_translucent_edge() {
+    let input = image::RgbaImage::from_fn(320, 64, |x, _| {
+        if x < 160 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    });
+    let output = blurred_artwork(input.into(), 160, 640, 5.5);
+    let [red, green, blue, alpha] = output.get_pixel(80, 16).0;
+    assert!((50..200).contains(&alpha));
+    assert_eq!([blue, green, red], [0, 0, 255]);
+}
+
 pub(crate) fn display_style() -> TextStyle {
     TextStyle {
         font_family: DISPLAY_FONT.into(),

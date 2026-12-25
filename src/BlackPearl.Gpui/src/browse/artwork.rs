@@ -77,12 +77,7 @@ fn blur(path: &str) -> Option<Arc<RenderImage>> {
         .ok()?
         .decode()
         .ok()?;
-    let pixels = image
-        .resize(160, 640, image::imageops::FilterType::Triangle)
-        .blur(5.5)
-        .to_rgba8();
-    let mut pixels = pixels;
-    // RenderImage consumes BGRA.
+    let mut pixels = crate::theme::blurred_artwork(image, 160, 640, 5.5);
     for p in pixels.pixels_mut() {
         p.0.swap(0, 2);
     }
@@ -448,15 +443,19 @@ impl gpui::Asset for HomeBlur {
             if !row {
                 return blur(&path);
             }
-            let mut pixels = image::ImageReader::open(path)
+            let image = image::ImageReader::open(path)
                 .ok()?
                 .with_guessed_format()
                 .ok()?
                 .decode()
-                .ok()?
-                .resize_exact(180, 95, image::imageops::FilterType::Triangle)
-                .blur(6.)
-                .to_rgba8();
+                .ok()?;
+            // WPF fades a stretched copy of the same blur used in Details.
+            let mut pixels = image::imageops::resize(
+                &crate::theme::blurred_artwork(image, 160, 640, 5.5),
+                180,
+                95,
+                image::imageops::FilterType::Triangle,
+            );
             for (x, y, p) in pixels.enumerate_pixels_mut() {
                 let x = x as f32 / 179.;
                 let y = y as f32 / 94.;
