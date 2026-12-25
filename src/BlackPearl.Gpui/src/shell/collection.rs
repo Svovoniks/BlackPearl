@@ -1,6 +1,14 @@
 use super::*;
 
 impl Shell {
+    pub(super) fn show_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.acquisition.update(cx, |a, cx| a.review(cx));
+        self.navigate(Page::Settings, window, cx);
+        self.settings.update(cx, |s, cx| {
+            s.refresh_downloads(cx);
+            s.open_downloads(cx);
+        });
+    }
     // A scan, an edit and a metadata refresh can finish in any order.
     // The newest request must win even if an earlier snapshot takes longer.
     pub(super) fn reload(

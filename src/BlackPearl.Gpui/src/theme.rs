@@ -1,35 +1,84 @@
 // The palette and drawing order follow ThemePalette.cs and MainWindow.ApplyStoneTheme.
 use gpui::{Div, Hsla, div, prelude::*, px, rgb, svg};
 
-static WINDOW_ICONS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+// Follow App.xaml in every environment with the reference families installed.
+// We do not redistribute Windows fonts. Noto and the SVGs below cover systems
+// where those families are absent.
+struct Fonts {
+    display: &'static str,
+    body: &'static str,
+    icons: Option<&'static str>,
+}
 
-pub fn initialize_fonts(cx: &gpui::App) {
-    if cfg!(windows) {
-        WINDOW_ICONS.get_or_init(|| {
-            if cx
-                .text_system()
-                .all_font_names()
-                .iter()
-                .any(|name| name == "Segoe Fluent Icons")
-            {
-                "Segoe Fluent Icons"
+impl Fonts {
+    fn choose(has: impl Fn(&str) -> bool) -> Self {
+        Self {
+            display: ["Sitka Heading", "Georgia"]
+                .into_iter()
+                .find(|f| has(f))
+                .unwrap_or("Noto Serif"),
+            body: if has("Segoe UI") {
+                "Segoe UI"
             } else {
-                "Segoe MDL2 Assets"
-            }
-        });
+                "Noto Sans"
+            },
+            icons: ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+                .into_iter()
+                .find(|f| has(f)),
+        }
     }
 }
 
-pub const DISPLAY_FONT: &str = if cfg!(windows) {
-    "Sitka Heading"
-} else {
-    "Noto Serif"
-};
-pub const BODY_FONT: &str = if cfg!(windows) {
-    "Segoe UI"
-} else {
-    "Noto Sans"
-};
+static FONTS: std::sync::OnceLock<Fonts> = std::sync::OnceLock::new();
+pub fn initialize_fonts(cx: &gpui::App) {
+    FONTS.get_or_init(|| {
+        let installed = cx.text_system().all_font_names();
+        Fonts::choose(|family| {
+            installed
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(family))
+        })
+    });
+}
+
+#[derive(Clone, Copy)]
+pub enum DesktopFont {
+    Display,
+    Body,
+}
+impl From<DesktopFont> for gpui::SharedString {
+    fn from(font: DesktopFont) -> Self {
+        let fonts = FONTS
+            .get()
+            .expect("initialize desktop fonts before opening windows");
+        match font {
+            DesktopFont::Display => fonts.display,
+            DesktopFont::Body => fonts.body,
+        }
+        .into()
+    }
+}
+pub const DISPLAY_FONT: DesktopFont = DesktopFont::Display;
+pub const BODY_FONT: DesktopFont = DesktopFont::Body;
+
+#[test]
+fn desktop_font_fallbacks_follow_the_xaml_order() {
+    let win11 = Fonts::choose(|_| true);
+    assert_eq!(
+        (win11.display, win11.body, win11.icons),
+        ("Sitka Heading", "Segoe UI", Some("Segoe Fluent Icons"))
+    );
+    let legacy = Fonts::choose(|n| matches!(n, "Georgia" | "Segoe MDL2 Assets"));
+    assert_eq!(
+        (legacy.display, legacy.icons),
+        ("Georgia", Some("Segoe MDL2 Assets"))
+    );
+    let fallback = Fonts::choose(|_| false);
+    assert_eq!(
+        (fallback.display, fallback.body, fallback.icons),
+        ("Noto Serif", "Noto Sans", None)
+    );
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -150,9 +199,9 @@ pub fn icon(code: u32, size: f32, color: Hsla) -> Div {
         .items_center()
         .justify_center()
         .text_color(color);
-    if cfg!(windows) {
+    if let Some(family) = FONTS.get().and_then(|f| f.icons) {
         return base
-            .font_family(*WINDOW_ICONS.get().unwrap_or(&"Segoe MDL2 Assets"))
+            .font_family(family)
             .text_size(px(size))
             .line_height(px(size))
             .child(char::from_u32(code).unwrap_or_default().to_string());

@@ -20,7 +20,7 @@ mod retention;
 mod scan;
 pub(crate) mod store;
 mod tracks;
-pub(crate) use tracks::language;
+pub(crate) use tracks::{language, subtitle_language};
 mod wanted;
 
 fn null_default<'de, D, T>(de: D) -> Result<T, D::Error>

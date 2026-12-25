@@ -1,7 +1,8 @@
-//! Optional, local-only subtitle identification. FFmpeg decodes a bounded
+//! Optional, local-only audio and subtitle identification. FFmpeg decodes a bounded
 //! sample. Picture streams go through Tesseract before language detection.
 //! Missing tools and failed decodes are never cached as a detected language.
-use super::native::Track;
+mod speech;
+use super::native::{LanguageStatus, Track};
 use crate::library::{Library, language};
 use std::{
     collections::{HashMap, HashSet},
@@ -28,6 +29,8 @@ type Detection<T> = Result<T, &'static str>;
 #[derive(Default)]
 pub(super) struct Detector {
     file: PathBuf,
+    audio: bool,
+    pending: HashSet<i64>,
     attempted: HashSet<i64>,
     found: HashMap<i64, String>,
     cancel: Arc<AtomicBool>,
@@ -41,6 +44,7 @@ impl Drop for Detector {
     }
 }
 struct Sample {
+    audio: bool,
     id: i64,
     ordinal: Option<i64>,
     path: PathBuf,
@@ -56,14 +60,19 @@ fn local(path: &Path) -> bool {
 }
 
 impl Detector {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, audio: bool) -> Self {
         let mut detector = Self::default();
         detector.file = file;
+        detector.audio = audio;
         detector
     }
     pub fn hint(&self) -> Option<&'static str> {
         if self.updates.is_some() {
-            Some("Identifying subtitle languages…")
+            Some(if self.audio {
+                "Identifying audio languages…"
+            } else {
+                "Identifying subtitle languages…"
+            })
         } else {
             self.warning
         }
@@ -79,13 +88,19 @@ impl Detector {
         if let Some(rx) = &self.updates {
             loop {
                 match rx.try_recv() {
-                    Ok((id, Ok(Some(lang)))) => {
-                        self.found.insert(id, lang);
+                    Ok((id, result)) => {
+                        self.pending.remove(&id);
+                        match result {
+                            Ok(Some(lang)) => {
+                                self.found.insert(id, lang);
+                            }
+                            Err(message) => self.warning = Some(message),
+                            Ok(None) => (),
+                        }
                     }
-                    Ok((_, Err(message))) => self.warning = Some(message),
-                    Ok((_, Ok(None))) => {}
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
+                        self.pending.clear();
                         self.updates = None;
                         completed = true;
                         break;
@@ -95,19 +110,34 @@ impl Detector {
         }
         let mut ordinal = 0;
         let mut jobs = vec![];
+        let selected = tracks.iter().find(|t| t.selected).map(|t| t.id);
         for track in tracks {
             if track.external.is_none() {
                 ordinal += 1;
             }
-            if let Some(lang) = self.found.get(&track.id) {
-                track.language = lang.clone();
+            if !self.audio
+                && let Some(file) = track.external.as_deref().map(Path::new)
+                && local(file)
+                && let Some(code) = crate::library::subtitle_language(file)
+            {
+                track.language = code.to_owned();
+                track.status = LanguageStatus::Named;
                 continue;
             }
-            if self.running()
-                || language(&track.language).is_some()
-                || self.attempted.len() >= 16
-                || !self.attempted.insert(track.id)
-            {
+            if let Some(lang) = self.found.get(&track.id) {
+                track.language = lang.clone();
+                track.status = LanguageStatus::Detected;
+                continue;
+            }
+            if language(&track.language).is_some() || self.audio && track.external.is_some() {
+                continue;
+            }
+            track.status = if self.pending.contains(&track.id) {
+                LanguageStatus::Pending
+            } else {
+                LanguageStatus::Unknown
+            };
+            if self.running() || self.attempted.len() >= 32 || !self.attempted.insert(track.id) {
                 continue;
             }
             let path = track
@@ -115,7 +145,10 @@ impl Detector {
                 .as_deref()
                 .map_or_else(|| self.file.clone(), PathBuf::from);
             if local(&path) {
+                self.pending.insert(track.id);
+                track.status = LanguageStatus::Pending;
                 jobs.push(Sample {
+                    audio: self.audio,
                     id: track.id,
                     path,
                     bitmap: track.bitmap,
@@ -124,12 +157,13 @@ impl Detector {
             }
         }
         if !jobs.is_empty() {
+            jobs.sort_by_key(|sample| Some(sample.id) != selected);
             let cancel = self.cancel.clone();
             let library = library.cloned();
             let (tx, rx) = mpsc::channel();
             self.updates = Some(rx);
             if thread::Builder::new()
-                .name("BlackPearl subtitle languages".into())
+                .name("BlackPearl track languages".into())
                 .spawn(move || {
                     for sample in jobs {
                         if cancel.load(Ordering::Acquire) {
@@ -143,7 +177,11 @@ impl Detector {
                 })
                 .is_err()
             {
-                self.warning = Some(UNREADABLE);
+                self.warning = Some(if self.audio {
+                    speech::FAILED
+                } else {
+                    UNREADABLE
+                });
             }
         }
         completed
@@ -155,11 +193,14 @@ fn detect(
     library: Option<&Library>,
     cancel: &AtomicBool,
 ) -> Detection<Option<String>> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(UNREADABLE);
+    }
     if !local(&sample.path) || !sample.path.is_file() {
         return Ok(None);
     }
     if let (Some(ordinal), Some(library)) = (sample.ordinal, library)
-        && let Ok(Some(value)) = library.track_language(&sample.path, false, ordinal)
+        && let Ok(Some(value)) = library.track_language(&sample.path, sample.audio, ordinal)
     {
         return Ok((!value.is_empty()).then_some(value));
     }
@@ -168,16 +209,19 @@ fn detect(
         .metadata()
         .ok()
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    let text = if sample.bitmap {
-        let images = bitmap_sample(sample, cancel)?;
-        recognize(&images, cancel)?
+    let result = if sample.audio {
+        speech::detect(sample, cancel)?
     } else {
-        text_sample(sample, cancel)?
+        let text = if sample.bitmap {
+            let images = bitmap_sample(sample, cancel)?;
+            recognize(&images, cancel)?
+        } else {
+            text_sample(sample, cancel)?
+        };
+        identify(&text).map(str::to_string)
     };
-    let result = identify(&text).map(str::to_string);
     if !cancel.load(Ordering::Acquire)
         && let (Some(ordinal), Some(library)) = (sample.ordinal, library)
-        && result.is_some()
         && metadata.is_some()
         && sample
             .path
@@ -186,20 +230,50 @@ fn detect(
             .and_then(|m| Some((m.len(), m.modified().ok()?)))
             == metadata
     {
-        let _ = library.cache_track_language(&sample.path, false, ordinal, result.as_deref());
+        let _ =
+            library.cache_track_language(&sample.path, sample.audio, ordinal, result.as_deref());
     }
     Ok(result)
 }
 
+// A short forced track can be mistaken for a neighbouring language. As on
+// desktop, split on lines, discard tiny remainders and require a majority of
+// the whole sample (including the chunks too uncertain to vote).
 fn identify(text: &str) -> Option<&'static str> {
-    if text.chars().filter(|c| c.is_alphabetic()).count() < 60 {
+    if text.len() < 150 || text.chars().filter(|c| c.is_alphabetic()).count() < 40 {
         return None;
     }
-    let estimate = whatlang::detect(text)?;
-    if !estimate.is_reliable() {
-        return None;
+    let confidence = if text.len() < 400 { 0.95 } else { 0.7 };
+    let mut votes: HashMap<&str, usize> = HashMap::new();
+    let mut chunks = 0;
+    let mut tally = |chunk: &str| {
+        chunks += 1;
+        if let Some(estimate) = whatlang::detect(chunk)
+            && estimate.is_reliable()
+            && estimate.confidence() >= confidence
+            && let Some(code) = language(estimate.lang().code())
+        {
+            *votes.entry(code).or_default() += 1;
+        }
+    };
+    let mut chunk = String::new();
+    let mut split = false;
+    for line in text.lines() {
+        if !chunk.is_empty() && chunk.len() + line.len() + 1 > 1000 {
+            tally(&chunk);
+            chunk.clear();
+            split = true;
+        }
+        chunk.push_str(line);
+        chunk.push('\n');
     }
-    language(estimate.lang().code())
+    if !split || chunk.len() >= 500 {
+        tally(&chunk)
+    }
+    votes
+        .into_iter()
+        .find(|(_, n)| *n * 2 > chunks)
+        .map(|(code, _)| code)
 }
 
 use crate::media_tools::command as tool;
@@ -212,13 +286,22 @@ fn run(
     limit: usize,
     missing: &'static str,
     cancel: &AtomicBool,
+    diagnostics: bool,
 ) -> Detection<Vec<u8>> {
     if cancel.load(Ordering::Acquire) {
         return Err(UNREADABLE);
     }
     let mut child = command
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
+        .stderr(if diagnostics {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if diagnostics {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -226,7 +309,11 @@ fn run(
         })
         .spawn()
         .map_err(|_| missing)?;
-    let stdout = child.stdout.take().ok_or(UNREADABLE)?;
+    let stdout: Box<dyn Read + Send> = if diagnostics {
+        Box::new(child.stderr.take().ok_or(UNREADABLE)?)
+    } else {
+        Box::new(child.stdout.take().ok_or(UNREADABLE)?)
+    };
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
@@ -242,7 +329,7 @@ fn run(
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None)
-                if started.elapsed() < Duration::from_secs(12)
+                if started.elapsed() < Duration::from_secs(30)
                     && !cancel.load(Ordering::Acquire) =>
             {
                 thread::sleep(Duration::from_millis(35))
@@ -267,8 +354,8 @@ fn run(
 fn ffmpeg(sample: &Sample) -> Command {
     let mut command = tool("ffmpeg");
     command.args(["-nostdin","-v","error","-protocol_whitelist","file",
-        "-format_whitelist","matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,asf,ogg,srt,ass,webvtt,microdvd,vobsub,sup",
-        "-probesize","3000000","-analyzeduration","3000000","-t","300","-threads","1","-i"]).arg(&sample.path);
+        "-format_whitelist","matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,asf,ogg,srt,ass,webvtt,microdvd,vobsub,sup,flv,mp3,flac,wav,aac",
+        "-probesize","3000000","-analyzeduration","3000000","-t",if sample.audio {"720"}else{"600"},"-threads","1","-i"]).arg(&sample.path);
     command
 }
 fn text_sample(sample: &Sample, cancel: &AtomicBool) -> Detection<String> {
@@ -278,14 +365,14 @@ fn text_sample(sample: &Sample, cancel: &AtomicBool) -> Detection<String> {
         "-map",
         &format!("0:s:{stream}"),
         "-frames:s",
-        "48",
+        "144",
         "-c:s",
         "srt",
         "-f",
         "srt",
         "pipe:1",
     ]);
-    let bytes = run(command, None, 512 * 1024, MISSING_FFMPEG, cancel)?;
+    let bytes = run(command, None, 512 * 1024, MISSING_FFMPEG, cancel, false)?;
     let mut text = String::new();
     for line in String::from_utf8_lossy(&bytes).lines() {
         if line.contains("-->") || !line.chars().any(|c| c.is_alphabetic()) {
@@ -336,6 +423,7 @@ fn bitmap_sample(sample: &Sample, cancel: &AtomicBool) -> Detection<Vec<u8>> {
         WIDTH * HEIGHT * MAX_SAMPLES,
         MISSING_FFMPEG,
         cancel,
+        false,
     )?;
     // Remove empty frames, duplicated subtitle events and blank margins. Feed
     // all lines in one image to avoid starting a new OCR engine for every line.
@@ -389,7 +477,7 @@ fn tesseract() -> Command {
 fn recognize(image: &[u8], cancel: &AtomicBool) -> Detection<String> {
     let mut list = tesseract();
     list.arg("--list-langs");
-    let available = run(list, None, 32768, MISSING_OCR, cancel)?;
+    let available = run(list, None, 32768, MISSING_OCR, cancel, false)?;
     let models = String::from_utf8_lossy(&available);
     let mut best = (0., String::new());
     let mut tried = false;
@@ -422,6 +510,7 @@ fn recognize(image: &[u8], cancel: &AtomicBool) -> Detection<String> {
             1024 * 1024,
             MISSING_OCR,
             cancel,
+            false,
         )?;
         let mut confidence = 0.;
         let mut count = 0;
@@ -463,13 +552,161 @@ fn recognize(image: &[u8], cancel: &AtomicBool) -> Detection<String> {
 mod tests {
     use super::*;
     #[test]
+    fn mixed_subtitles_require_a_majority_of_substantial_chunks() {
+        let english="Every morning we used to walk into town and stop at the little bakery to pick up bread for breakfast. ".repeat(7);
+        let weak =
+            "Мы отправились в небольшое путешествие за город и провели выходные на берегу озера. "
+                .repeat(5);
+        assert_eq!(identify(&weak), None);
+        let russian = concat!(
+            "В субботу утром мы решили навестить наших друзей, которые живут в соседнем городе. ",
+            "Дорога оказалась длинной, но из окна поезда открывался прекрасный вид на реку и лес. ",
+            "Мы встретились на вокзале и отправились гулять по старым улицам. ",
+            "Мы отправились в небольшое путешествие за город и провели выходные на берегу озера."
+        );
+        assert!((500..1000).contains(&english.len()) && (500..1000).contains(&russian.len()));
+        assert_eq!(identify(&format!("{english}\n{russian}")), None);
+        assert_eq!(
+            identify(&format!("{english}\n{russian}\n{russian}")),
+            Some("ru")
+        );
+        assert_eq!(
+            identify(&format!("{english}\nКороткая подпись")),
+            Some("en")
+        );
+        assert_eq!(identify(&english[..149]), None);
+    }
+    #[test]
+    fn simultaneous_audio_and_subtitle_ids_load_distinct_cached_languages() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Library::open(temp.path()).unwrap();
+        let path = temp.path().join("cached.mkv");
+        std::fs::write(&path, b"cache fixture").unwrap();
+        for (audio, expected) in [(true, "ja"), (false, "fr")] {
+            db.cache_track_language(&path, audio, 1, Some(expected))
+                .unwrap();
+        }
+        let track = || Track {
+            id: 19,
+            language: "und".into(),
+            selected: true,
+            label: "Track 19".into(),
+            external: None,
+            bitmap: false,
+            status: LanguageStatus::Tagged,
+        };
+        let mut audio = Detector::new(path.clone(), true);
+        let mut subtitles = Detector::new(path, false);
+        let mut a = [track()];
+        let mut s = [track()];
+        for (detector, tracks) in [(&mut audio, &mut a), (&mut subtitles, &mut s)] {
+            detector.enrich(tracks, Some(&db));
+            assert_eq!(tracks[0].status, LanguageStatus::Pending);
+            let start = Instant::now();
+            while !detector.enrich(tracks, Some(&db)) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(tracks[0].status, LanguageStatus::Detected);
+        }
+        assert_eq!(a[0].language, "ja");
+        assert_eq!(s[0].language, "fr");
+        assert_eq!(super::super::languages::label(&s[0]), "Detected - [French]");
+        let stop = audio.cancel.clone();
+        drop(audio);
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sidecar_text_is_rechecked_and_embedded_negatives_are_cached() {
+        if crate::media_tools::location("ffmpeg").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = Library::open(temp.path()).unwrap();
+        let path = temp.path().join("episode.srt");
+        std::fs::write(&path,"1\n00:00:00,500 --> 00:00:08,100\n<i>One summer evening I took the children down to the water and watched the sun disappear behind the hill. They asked if they could stay a little longer, but we had to get home before dark.</i>\n").unwrap();
+        let mut sample = Sample {
+            id: 1,
+            ordinal: None,
+            audio: false,
+            path: path.clone(),
+            bitmap: false,
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            detect(&sample, Some(&db), &cancel).unwrap().as_deref(),
+            Some("en")
+        );
+        assert_eq!(db.track_language(&path, false, 1).unwrap(), None);
+        std::fs::write(&path, "1\n00:00:00,500 --> 00:00:08,100\nOK\n").unwrap();
+        sample.ordinal = Some(1);
+        assert!(detect(&sample, Some(&db), &cancel).unwrap().is_none());
+        assert_eq!(
+            db.track_language(&path, false, 1).unwrap().as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn named_sidecars_take_priority_without_ocr_or_speech() {
+        let mut detector = Detector::new("Film.mkv".into(), false);
+        for (file, expected) in [("Film.ru.forced.srt", "ru"), ("Film_pt-BR.sdh.ass", "pt")] {
+            let mut tracks = [Track {
+                id: 1,
+                language: String::new(),
+                label: file.into(),
+                status: LanguageStatus::Tagged,
+                selected: true,
+                external: Some(file.into()),
+                bitmap: false,
+            }];
+            detector.enrich(&mut tracks, None);
+            assert!(!detector.running());
+            assert_eq!(tracks[0].status, LanguageStatus::Named);
+            assert_eq!(tracks[0].language, expected);
+        }
+    }
+
+    #[test]
+    fn cancelled_decode_stops_the_running_helper() {
+        if crate::media_tools::location("ffmpeg").is_none() {
+            return;
+        }
+        let mut command = tool("ffmpeg");
+        command.args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono",
+            "-t",
+            "10",
+            "-f",
+            "null",
+            "-",
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let start = Instant::now();
+        let worker = thread::spawn(move || run(command, None, 1024, MISSING_FFMPEG, &flag, false));
+        thread::sleep(Duration::from_millis(150));
+        cancel.store(true, Ordering::Release);
+        assert!(worker.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn short_or_remote_samples_do_not_guess_a_language() {
         assert_eq!(identify("OK"), None);
         assert!(!local(Path::new("http://127.0.0.1:8080/movie")));
         assert!(!local(Path::new(r"\\remote\files\movie.mkv")));
         assert_eq!(
             identify(
-                "This is an isolated subtitle language test. There are several words and enough context to identify this language with confidence."
+                "This is an isolated subtitle language test. There are several words and enough context to identify this language with confidence. People are waiting at the bus stop and talking about the weather."
             ),
             Some("en")
         );

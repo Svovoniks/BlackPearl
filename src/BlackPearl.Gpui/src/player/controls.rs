@@ -749,6 +749,9 @@ impl Player {
                 if self.state.audio.is_empty() {
                     list = list.child(quiet("No audio tracks."));
                 }
+                if let Some(hint) = self.audio_detector.hint() {
+                    tail = tail.child(quiet(hint));
+                }
                 if !self.preferences.audio.is_empty() {
                     tail = tail.child(quiet(&format!(
                         "Settings › Preferred audio: {}",

@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod background;
 mod configure;
 mod downloads;
 mod follow;
@@ -53,6 +54,9 @@ pub struct Acquisition {
     plugins: Vec<Plugin>,
     shows: Vec<Show>,
     settings: follow::Settings,
+    registration: Option<bool>,
+    background_issue: Option<String>,
+    last_revision: Option<String>,
     checking: bool,
     acting: bool,
     active: HashSet<String>,
@@ -111,6 +115,9 @@ impl Acquisition {
             plugins: Vec::new(),
             shows: Vec::new(),
             settings: Default::default(),
+            registration: None,
+            background_issue: None,
+            last_revision: None,
             checking: false,
             acting: false,
             active: HashSet::new(),
@@ -123,7 +130,7 @@ impl Acquisition {
             notice: None,
         };
         s.refresh(cx);
-        if automatic() {
+        if background::supported(&s.root) {
             if s.settings.enabled {
                 let pending = s
                     .shows
@@ -145,6 +152,19 @@ impl Acquisition {
                     cx.background_executor().timer(Duration::from_secs(5)).await;
                     if this
                         .update(cx, |s, cx| {
+                            if s.settings.enabled
+                                && !s.checking
+                                && !s.acting
+                                && background::revision(&s.lib) != s.last_revision
+                            {
+                                s.reload(cx);
+                                if let Some(Dialog::Ready(refs)) = &s.dialog
+                                    && s.pending(refs).is_empty()
+                                {
+                                    s.close(cx);
+                                }
+                                cx.emit(AcquisitionEvent::Changed);
+                            }
                             if Instant::now() >= next {
                                 next = Instant::now() + Duration::from_secs(3600);
                                 if s.settings.enabled && !s.shows.is_empty() {
@@ -193,12 +213,48 @@ impl Acquisition {
         self.reload(cx);
     }
     fn reload(&mut self, cx: &mut Context<Self>) {
+        let desktop = self.settings.desktop_icon;
+        self.last_revision = background::revision(&self.lib);
         self.settings = follow::settings(&self.lib).unwrap_or_default();
+        let enabled = self.settings.enabled;
+        let schedule = self.registration != Some(enabled);
+        if background::supported(&self.root)
+            && ((schedule && (enabled || self.registration.is_some()))
+                || desktop != self.settings.desktop_icon)
+        {
+            self.sync_background(schedule, cx);
+        }
+        self.registration = Some(enabled);
         match follow::shows(&self.lib) {
             Ok(shows) => self.shows = shows,
             Err(e) => status(cx, e.to_string()),
         }
         cx.notify();
+    }
+    fn sync_background(&mut self, schedule: bool, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let lib = self.lib.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { background::synchronize(&root, &lib, schedule) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if schedule || result.is_err() {
+                    s.background_issue = result.err().map(|e| {
+                        format!("Background checks or notifications may be unavailable. {e}")
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn review(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        if matches!(self.dialog, Some(Dialog::Ready(_))) {
+            self.close(cx);
+        }
     }
     pub fn is_open(&self) -> bool {
         self.dialog.is_some() || self.picker.is_some()
@@ -380,6 +436,9 @@ impl Acquisition {
             stop: self.lifetime.clone(),
         }
     }
+    pub(crate) fn check_state(&self) -> (bool, bool) {
+        (self.checking, !self.shows.is_empty())
+    }
     pub fn check_now(&mut self, cx: &mut Context<Self>) {
         if self.checking {
             return;
@@ -399,7 +458,9 @@ impl Acquisition {
         let key = crate::settings::tmdb_key(&self.root, cx);
         cx.spawn(async move |this, cx| {
             let key = key.await.unwrap_or_default();
-            let result = cx.background_spawn(async move { engine.check(&key) }).await;
+            let result = cx
+                .background_spawn(async move { engine.run_check(&key) })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.checking = false;
                 s.finished(result, cx);
@@ -414,7 +475,7 @@ impl Acquisition {
         self.acting = true;
         cx.notify();
         let engine = self.engine();
-        let job = cx.background_spawn(async move { engine.act(action, refs) });
+        let job = cx.background_spawn(async move { engine.run_action(action, refs) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |s, cx| {
@@ -467,6 +528,7 @@ impl Acquisition {
             Err(e) => self.dialog = Some(Dialog::Error(e.to_string())),
             Ok(()) => {
                 self.close(cx);
+                self.sync_background(false, cx);
                 self.reload(cx);
                 cx.emit(AcquisitionEvent::Changed);
                 status(cx, "Stopped auto-downloading.");

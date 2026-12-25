@@ -13,6 +13,9 @@ if [[ ${1:-} != --on-display ]]; then
     mkdir -p .tools
     GPUI_CHECK_DIR="$(mktemp -d "$PWD/.tools/gpui-check.XXXXXX")"
     echo "Scratch data and renders in $GPUI_CHECK_DIR"
+    # Give the checks their own executable so -Stop cannot close a running
+    # development window, even while testing the same build.
+    cp -p "$project/target/debug/blackpearl" "$GPUI_CHECK_DIR/blackpearl"
     export XDG_SESSION_TYPE=x11
     unset WAYLAND_DISPLAY
     exec xvfb-run -a -s '-screen 0 2500x1800x24' bash "$0" --on-display
@@ -21,7 +24,7 @@ fi
 : "${GPUI_CHECK_DIR:?Missing test directory}"
 xcompmgr -n >"$GPUI_CHECK_DIR/compositor.log" 2>&1 &
 compositor=$!
-launch() { pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui -Data "$data" "$@"; }
+launch() { pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui -Exe "$GPUI_CHECK_DIR/blackpearl" -Data "$data" "$@"; }
 finish() {
     launch -Stop
     kill "$compositor" 2>/dev/null || true
@@ -62,18 +65,25 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     move 64 316; xdotool mousedown 1; move 64 134; sleep 0.25
     xdotool mouseup 1; capture dragged
     click 32 32; click 74 788; capture settings
+    click 480 64; capture downloads
+    click 282 216; click 282 416; click 430 336; capture countdown
+    click 590 64; capture profile
+    click 274 64
     xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
     capture short
     launch -Stop
     python3 - "$data" <<'PY'
-import hashlib, pathlib, sqlite3, sys
+import hashlib, json, pathlib, sqlite3, sys
 root = pathlib.Path(sys.argv[1])
 rows = sqlite3.connect(root / 'library.db')
 assert rows.execute("select value from settings where key='railCollapsed'").fetchone()==('false',)
+prefs = json.loads(rows.execute("select value from settings where key='follow-settings'").fetchone()[0])
+assert prefs['enabled'] and prefs['countdown'] and prefs['desktopIcon'], prefs
+assert not rows.execute("select value from settings where key='gpui-follow-desktop'").fetchall()
 screens = list(root.glob('*.png'))
-assert len(screens)==13
+assert len(screens)==16
 assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
-assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 12, 'Some pages did not change'
+assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'Some pages did not change'
 PY
 done
 

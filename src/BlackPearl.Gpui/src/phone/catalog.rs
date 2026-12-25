@@ -582,11 +582,18 @@ impl Listing<'_> {
             }
             let position_ms = msg["positionMs"].as_i64().unwrap_or(m.position_ms).max(0);
             let queue = queue.map(|(saved, places, cursor)| (saved.id.clone(), places[cursor].0));
+            if self.host.background && !self.host.reserve_open() {
+                return Ok(error(
+                    "opening",
+                    "BlackPearl is opening on the PC. Try again in a moment.",
+                ));
+            }
             if !self.host.event(PhoneEvent::Play {
                 id: m.id.clone(),
                 position_ms,
                 queue,
             }) {
+                self.host.opening.lock().unwrap().take();
                 return Ok(error(
                     "opening",
                     "The PC isn't ready. Ask again in a moment.",

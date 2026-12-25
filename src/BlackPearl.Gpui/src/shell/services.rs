@@ -26,7 +26,12 @@ impl Shell {
                         if this
                             .update_in(cx, |s, w, cx| {
                                 w.activate_window();
-                                s.open_path(file, w, cx);
+                                match file {
+                                    crate::handoff::Request::Media(path) => {
+                                        s.open_path(path, w, cx)
+                                    }
+                                    crate::handoff::Request::Downloads => s.show_downloads(w, cx),
+                                }
                             })
                             .is_err()
                         {
@@ -95,7 +100,12 @@ impl Shell {
     fn phone_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Bound each pass to keep a burst of seeks from starving window events.
         for _ in 0..32 {
-            let Some(event) = self.phone.poll() else {
+            let pending = if self.items.is_empty() {
+                None
+            } else {
+                self.phone_play.take()
+            };
+            let Some(event) = pending.or_else(|| self.phone.poll()) else {
                 break;
             };
             match event {

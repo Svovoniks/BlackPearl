@@ -122,8 +122,19 @@ impl Api {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum LanguageStatus {
+    #[default]
+    Tagged,
+    Named,
+    Pending,
+    Detected,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Track {
+    pub status: LanguageStatus,
     pub id: i64,
     pub selected: bool,
     pub label: String,
@@ -414,6 +425,7 @@ impl Client {
                     | "xsub"
             );
             list.push(Track {
+                status: LanguageStatus::Tagged,
                 id,
                 selected,
                 label,
@@ -711,6 +723,8 @@ mod tests {
                 "1",
                 "-map",
                 "1",
+                "-map",
+                "1",
                 "-metadata:s:a:0",
                 "language=fra",
                 "-metadata:s:a:1",
@@ -745,7 +759,8 @@ mod tests {
                     && !v.paused
                     && v.position >= 500
                     && v.duration > 6800
-                    && v.audio.len() == 2
+                    && v.audio.len() == 3
+                    && crate::library::language(&v.audio[2].language).is_none()
                     && v.audio[1].selected
             })
         };

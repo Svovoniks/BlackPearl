@@ -140,6 +140,7 @@ pub struct Player {
     focus: FocusHandle,
     library: Option<crate::library::Library>,
     detector: detection::Detector,
+    audio_detector: detection::Detector,
     voice_pressed: bool,
     voice_duck: f32,
     media: media::Controls,
@@ -166,6 +167,7 @@ pub struct Player {
     room: room::Room,
     tracks_set: bool,
     manual_subtitles: bool,
+    manual_audio: bool,
     default_subtitle: i64,
     repeat: Repeat,
     shuffle: bool,
@@ -223,6 +225,7 @@ impl Player {
             focus: cx.focus_handle(),
             library: None,
             detector: Default::default(),
+            audio_detector: Default::default(),
             voice_pressed: false,
             voice_duck: 1.,
             media: media::Controls::new(window),
@@ -252,6 +255,7 @@ impl Player {
             preferences: Preferences::default(),
             tracks_set: false,
             manual_subtitles: false,
+            manual_audio: false,
             default_subtitle: -1,
             queue_rows: Vec::new(),
             queue_detail: String::new(),
@@ -298,7 +302,8 @@ impl Player {
         self.clear_session(cx);
         self.title = title;
         self.local_path = (!path.to_string_lossy().contains("://")).then(|| path.clone());
-        self.detector = detection::Detector::new(path.clone());
+        self.detector = detection::Detector::new(path.clone(), false);
+        self.audio_detector = detection::Detector::new(path.clone(), true);
         self.state.position = start_ms.max(0);
         self.state.paused = false;
         self.last_progress = Instant::now();
@@ -355,6 +360,7 @@ impl Player {
         self.title.clear();
         self.local_path = None;
         self.detector = Default::default();
+        self.audio_detector = Default::default();
         self.caption.clear();
         self.music = None;
         self.error = None;
@@ -364,6 +370,7 @@ impl Player {
         self.room_clock = Default::default();
         self.room = Default::default();
         self.manual_subtitles = false;
+        self.manual_audio = false;
         self.default_subtitle = -1;
         self.countdown = None;
         self.countdown_paused = None;
@@ -641,6 +648,11 @@ impl Player {
         }
         let sampled = updates.state.is_some();
         if let Some(mut state) = updates.state {
+            let audio_detected = state.ready
+                && self.music.is_none()
+                && self
+                    .audio_detector
+                    .enrich(&mut state.audio, self.library.as_ref());
             let detected = state.ready
                 && self
                     .detector
@@ -653,8 +665,8 @@ impl Player {
             self.state = state;
             self.room_clock.sample();
             self.apply_tracks(cx);
-            if detected {
-                self.complete_detection(cx);
+            if detected || audio_detected {
+                self.complete_detection(audio_detected, cx);
                 redraw = true;
             }
             // The UI can have applied the seek optimistically. Compare with
@@ -876,6 +888,7 @@ impl Player {
                 self.volume_shown = Some(Instant::now());
             }
             Action::Audio(id) => {
+                self.manual_audio = true;
                 self.tracks
                     .remember(self.show_key.as_deref(), false, id, &self.state.audio);
                 self.send(Command::Audio(id));

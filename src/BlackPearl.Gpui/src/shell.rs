@@ -75,6 +75,7 @@ pub struct Shell {
     lookup: Entity<Lookup>,
     acquisition: Entity<Acquisition>,
     phone: Phone,
+    phone_play: Option<PhoneEvent>,
     dialog: bool,
     playback: playback::Playback,
     sharing: sharing::Sharing,
@@ -116,7 +117,9 @@ impl Shell {
             cx.new(|cx| Acquisition::new(library.clone(), options.data.clone(), theme, window, cx));
         settings.update(cx, |s, cx| s.set_acquisition(acquisition.clone(), cx));
         browse.update(cx, |b, cx| b.set_acquisition(acquisition.clone(), cx));
-        let phone = Phone::new(library.clone(), options.data.clone());
+        let mut phone = Phone::new(library.clone(), options.data.clone());
+        phone.window = options.background;
+        phone.sync_startup();
         cx.subscribe_in(&acquisition, window, Self::acquisition_event)
             .detach();
         cx.observe(&rooms, |s, _, cx| s.room_update(cx)).detach();
@@ -165,6 +168,7 @@ impl Shell {
             lookup,
             acquisition,
             phone,
+            phone_play: options.play,
             player,
             dialog: false,
             items: vec![],
@@ -182,6 +186,9 @@ impl Shell {
         }
         shell.start_phone(window, cx);
         shell.reload(true, options.file, window, cx);
+        if options.downloads.is_some() {
+            shell.show_downloads(window, cx);
+        }
         let handle = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = handle.update(cx, |s, cx| s.shutdown(cx));
@@ -191,7 +198,7 @@ impl Shell {
     }
 
     fn shutdown(&mut self, cx: &mut Context<Self>) {
-        self.phone.stop();
+        self.phone.close_window();
         self.cancel_scan();
         self.save_playback(false, cx);
         self.settings.update(cx, |s, cx| s.on_leave(cx));
@@ -331,6 +338,12 @@ impl Shell {
                 ) {
                     self.phone.sync();
                     self.phone_status(cx);
+                }
+                if matches!(
+                    *key,
+                    "phoneRemote" | "phoneRemoteWhileClosed" | "phoneRemoteAtSignIn"
+                ) {
+                    self.phone.sync_startup();
                 }
                 if matches!(*key, "plugins" | "follow-settings") {
                     self.acquisition.update(cx, |a, cx| a.refresh(cx));

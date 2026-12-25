@@ -82,7 +82,7 @@ impl Player {
         let local_preferences = initial && (!self.in_room || self.is_host);
         let show = self.show_key.as_deref();
         let audio = embedded_id(&self.state.audio, self.room.audio).or_else(|| {
-            local_preferences
+            (local_preferences && !self.audio_detector.running() && !self.manual_audio)
                 .then(|| {
                     self.tracks
                         .selected(show, false, &self.state.audio)
@@ -123,7 +123,11 @@ impl Player {
             subtitles = match self.room.subtitles {
                 Some(-1) => Some(-1),
                 Some(i) => embedded_id(&self.state.subtitles, Some(i)),
-                None if local_preferences && !self.manual_subtitles && !self.detector.running() => {
+                None if local_preferences
+                    && !self.manual_subtitles
+                    && !self.detector.running()
+                    && !self.audio_detector.running() =>
+                {
                     let chosen = self.tracks.selected(show, true, &self.state.subtitles);
                     self.manual_subtitles = chosen.is_some();
                     chosen
@@ -172,7 +176,26 @@ impl Player {
             }
         }
     }
-    pub(super) fn complete_detection(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn complete_detection(&mut self, audio_complete: bool, cx: &mut Context<Self>) {
+        if self.audio_detector.running() || (self.in_room && !self.is_host) {
+            return;
+        }
+        let mut audio = self.state.audio.iter().find(|t| t.selected).map(|t| t.id);
+        // Re-run the same priority order once the languages are known. A
+        // manual choice or a room update made while decoding always wins.
+        if audio_complete && !self.manual_audio && (!self.in_room || self.room.audio.is_none()) {
+            let target = self
+                .tracks
+                .selected(self.show_key.as_deref(), false, &self.state.audio)
+                .or_else(|| self.preferences.pick_audio(&self.state.audio).map(|t| t.id));
+            if let Some(id) = target {
+                if audio != Some(id) {
+                    self.send(Command::Audio(id));
+                }
+                audio = Some(id);
+                self.publish_tracks(audio, None, cx);
+            }
+        }
         if self.manual_subtitles
             || self.detector.running()
             || (self.in_room
@@ -186,7 +209,6 @@ impl Player {
             .iter()
             .find(|t| t.selected)
             .map_or(-1, |t| t.id);
-        let audio = self.state.audio.iter().find(|t| t.selected).map(|t| t.id);
         let carried = self
             .tracks
             .selected(self.show_key.as_deref(), true, &self.state.subtitles);
@@ -231,6 +253,7 @@ mod tests {
     #[test]
     fn embedded_ordinals_exclude_sidecars_and_are_not_native_track_ids() {
         let track = |id, external| Track {
+            status: Default::default(),
             id,
             external,
             bitmap: false,

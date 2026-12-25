@@ -1,6 +1,6 @@
 //! A session has one serialized control loop. WebSocket messages establish
 //! identity and the roster. No file bytes, paths or playback go to discovery.
-use super::catalog::{Catalog, Offer};
+use super::catalog::{Catalog, Offers};
 use super::{conversion, queues};
 use super::{
     media::{Bridge, Local},
@@ -254,7 +254,8 @@ pub(super) enum Command {
     Subtitle(String, std::path::PathBuf),
     Quality(&'static str),
     Queues(queues::Request),
-    Share(Option<Vec<Offer>>),
+    Share(Option<Arc<Offers>>),
+    EndLibrarySession,
     Catalog(String, Wire),
     Send(Wire),
     Start(String, String, i64),
@@ -269,6 +270,7 @@ pub(super) enum Update {
     QueueRefused(String),
     Browser(Option<String>),
     Sharing(String, bool),
+    CatalogEnded(String),
     Catalog(String, Wire),
     Joined(Welcome),
     State(Box<Snapshot>, Box<Snapshot>, i64),
@@ -341,7 +343,12 @@ pub(super) async fn run(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = 0;
     loop {
+        session.catalog.advance();
         tokio::select! {
+            result=async {session.catalog.running.as_mut().unwrap().await}, if session.catalog.running.is_some()=>{
+                session.catalog.running=None;
+                if let Ok(done)=result {session.catalog_ready(done).await;}
+            }
             _=session.tx.closed()=>break,
             command=commands.recv()=>match command{
                 None =>break,
@@ -397,7 +404,7 @@ pub(super) struct Session {
     restore: Option<Restore>,
     entry: Entry,
     socket: Socket,
-    me: Welcome,
+    pub(super) me: Welcome,
     pub(super) tx: async_channel::Sender<Update>,
     events: mpsc::Sender<peer::Event>,
     pub(super) peers: HashMap<String, Peer>,
@@ -465,7 +472,7 @@ impl Session {
         self.peers.clear();
         self.attempts.clear();
         self.roster = Snapshot::default();
-        self.catalog.lease = None;
+        self.catalog.release();
         self.catalog.viewing = None;
         if let Some(bridge) = &self.bridge {
             bridge.pipe.send_replace(None);
@@ -545,10 +552,21 @@ impl Session {
             }
             Command::Share(offered) => {
                 self.catalog.offers = offered;
-                self.catalog.lease = None;
+                self.catalog.release();
+                self.publish_catalog().await;
+            }
+            Command::EndLibrarySession => {
+                self.catalog.release();
                 self.publish_catalog().await;
             }
             Command::Catalog(target, msg) => {
+                if msg.kind == "catalog-release" {
+                    self.catalog.viewing_active = false;
+                    self.catalog.viewing = None;
+                    if !self.peers.contains_key(&target) {
+                        return Ok(());
+                    }
+                }
                 let peer = self
                     .peers
                     .get(&target)
@@ -672,7 +690,22 @@ impl Session {
                 }
                 self.me.host = roster.host() == Some(self.me.peer.as_str());
                 self.roster = roster;
-                self.peers.retain(|id, _| self.roster.permitted(id));
+                if self
+                    .catalog
+                    .lease
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| !self.roster.permitted(id))
+                {
+                    self.catalog.release();
+                    self.publish_catalog().await;
+                }
+                self.peers.retain(|id, _| {
+                    let allowed = self.roster.permitted(id);
+                    if !allowed {
+                        self.catalog.forget(id);
+                    }
+                    allowed
+                });
                 self.attempts.retain(|id, _| self.roster.permitted(id));
                 if role_changed {
                     self.local = None;
@@ -839,6 +872,17 @@ impl Session {
         if self.peers.remove(id).is_none() {
             return Ok(());
         }
+        self.catalog.forget(id);
+        if self
+            .catalog
+            .lease
+            .as_ref()
+            .is_some_and(|(owner, _, _)| owner == id)
+        {
+            self.catalog.release();
+            self.publish_catalog().await;
+        }
+        let _ = self.tx.try_send(Update::Sharing(id.into(), false));
         if self.roster.host() == Some(id) {
             if let Some(bridge) = &self.bridge {
                 bridge.pipe.send_replace(None);
@@ -1168,13 +1212,12 @@ impl Session {
             self.update(Update::Voice(false, false)).await?;
             self.status("Voice device disconnected. Check your voice settings.");
         }
-        if self
-            .catalog
-            .lease
-            .as_ref()
-            .is_some_and(|(id, _, at)| at.elapsed().as_secs() >= 45 || !self.peers.contains_key(id))
-        {
-            self.catalog.lease = None;
+        if self.catalog.lease.as_ref().is_some_and(|(id, _, at)| {
+            at.elapsed().as_secs() >= 45
+                || !self.peers.contains_key(id)
+                || !self.roster.permitted(id)
+        }) {
+            self.catalog.release();
             self.publish_catalog().await;
         }
         if tick % 5 == 1

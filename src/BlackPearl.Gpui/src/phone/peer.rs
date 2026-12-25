@@ -309,6 +309,12 @@ impl Session {
             let mut welcome = json!({"type":"welcome","protocol":1,"app":env!("CARGO_PKG_VERSION"),"pc":self.host.name,
                 "pcId":self.host.id,"canStart":self.host.can_start,
                 "features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","versions","shuffle","tracks","acquire","add-title","sound","ping","media-links"]});
+            if self.host.background {
+                welcome["features"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|v| v != "sound");
+            }
             if let Some(lan) = lan {
                 welcome["lan"] = lan.clone()
             }
@@ -341,6 +347,9 @@ impl Session {
                     .await?
             }
             _ if phone.is_none() => (),
+            "listen" | "clock" | "command" if self.host.background => {
+                self.send(error("nothing-playing", "BlackPearl isn't open on the PC. Choose a video in Library to play it on the PC or here.")).await?;
+            }
             "listen" | "clock" => {
                 if let (Some(phone), Some(req)) = (phone.as_deref(), msg["request"].as_i64()) {
                     let reply = if kind == "listen" {

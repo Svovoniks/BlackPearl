@@ -90,6 +90,9 @@ pub struct Rooms {
     location: catalog::Browse,
     request: i64,
     catalog_task: Option<Task<()>>,
+    catalog_input: Entity<TextInput>,
+    catalog_search: Option<Task<()>>,
+    catalog_history: Vec<catalog::Browse>,
     host_queues: Option<serde_json::Value>,
     queue_edits: Vec<(String, String, serde_json::Value)>,
     assets: Vec<(String, String, String)>,
@@ -129,6 +132,25 @@ impl Rooms {
             InputEvent::Changed(_) => {
                 this.error = None;
                 cx.notify();
+            }
+        })
+        .detach();
+        let catalog_input = cx.new(|cx| TextInput::new("Search shared library", theme, cx));
+        cx.subscribe(&catalog_input, |this, _, event: &InputEvent, cx| {
+            if this.viewing.is_none() {
+                return;
+            }
+            match event {
+                InputEvent::Escape => this.close_catalog(cx),
+                InputEvent::Submit => this.search_catalog(cx),
+                InputEvent::Changed(_) => {
+                    this.catalog_search = Some(cx.spawn(async move |view, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                        let _ = view.update(cx, |this, cx| this.search_catalog(cx));
+                    }));
+                }
             }
         })
         .detach();
@@ -187,6 +209,9 @@ impl Rooms {
             location: Default::default(),
             request: 0,
             catalog_task: None,
+            catalog_input,
+            catalog_search: None,
+            catalog_history: vec![],
             host_queues: None,
             queue_edits: vec![],
             assets: vec![],
@@ -209,6 +234,8 @@ impl Rooms {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.catalog_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
         cx.notify();
     }
     fn setting(&self, key: &str) -> String {
@@ -521,6 +548,8 @@ impl Rooms {
         self.viewing = None;
         self.page = None;
         self.catalog_task = None;
+        self.catalog_search = None;
+        self.catalog_history.clear();
         self.task = None;
         self.sender = None;
         self.active = None;
@@ -768,6 +797,15 @@ impl Rooms {
                 }
             }
             Update::Browser(name) => self.browser = name,
+            Update::CatalogEnded(id) => {
+                if self.viewing.as_ref() == Some(&id) {
+                    self.viewing = None;
+                    self.page = None;
+                    self.catalog_search = None;
+                    self.catalog_history.clear();
+                    self.report("Library browsing ended.", cx);
+                }
+            }
             Update::Sharing(id, available) => {
                 if available {
                     self.sharing.insert(id);
@@ -789,11 +827,15 @@ impl Rooms {
                             msg.text.unwrap_or_else(|| "Library unavailable.".into()),
                             cx,
                         );
-                    } else if let Ok(page) = msg.read::<catalog::Page>()
-                        && page.entries.len() <= 8
-                        && page.page <= 100000
+                    } else if let Ok(page) = msg
+                        .read::<catalog::Page>()
+                        .and_then(catalog::Page::validated)
                     {
+                        self.location.page = page.page;
                         self.page = Some(page);
+                    } else {
+                        self.close_catalog(cx);
+                        self.report("The shared library returned an invalid page.", cx);
                     }
                 }
             }
@@ -1028,51 +1070,7 @@ impl Rooms {
         self.catalog_task = Some(cx.spawn(async move |view, cx| {
             let offered = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut offers = library
-                        .all()
-                        .ok()?
-                        .into_iter()
-                        .filter(|item| {
-                            item.available
-                                && !item.is_virtual
-                                && !item.is_extra
-                                && !item.is_music()
-                                && !item.id.is_empty()
-                                && item.id.len() <= 128
-                        })
-                        .map(|item| {
-                            let title = item.queue_title().chars().take(180).collect();
-                            let card = catalog::Card {
-                                id: item.id,
-                                title,
-                                caption: item.year.map(|y| y.to_string()).unwrap_or_default(),
-                                level: if item.episode.is_some() {
-                                    "episode"
-                                } else {
-                                    "movie"
-                                }
-                                .into(),
-                                episode: item.episode,
-                                season: item.season,
-                                year: item.year,
-                                kind: item.kind,
-                                overview: item
-                                    .overview
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(400)
-                                    .collect(),
-                            };
-                            catalog::Offer {
-                                card,
-                                path: item.path,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    offers.sort_by_cached_key(|o| o.card.title.to_lowercase());
-                    Some(offers)
-                })
+                .spawn(async move { library.all().ok().map(catalog::Offers::new) })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 if let Some(offers) = offered {
@@ -1083,7 +1081,27 @@ impl Rooms {
             });
         }));
     }
+    fn search_catalog(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.viewing.clone() {
+            let query = catalog::limit(self.catalog_input.read(cx).value(), 100);
+            self.catalog_history.clear();
+            self.browse_catalog(
+                id,
+                catalog::Browse {
+                    query,
+                    category: self.location.category,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
     fn browse_catalog(&mut self, id: String, location: catalog::Browse, cx: &mut Context<Self>) {
+        self.catalog_search = None;
+        if self.catalog_input.read(cx).value() != location.query {
+            self.catalog_input
+                .update(cx, |input, cx| input.set_value(location.query.clone(), cx));
+        }
         self.request += 1;
         self.viewing = Some(id.clone());
         self.page = None;
@@ -1100,6 +1118,8 @@ impl Rooms {
         cx.notify();
     }
     fn close_catalog(&mut self, cx: &mut Context<Self>) {
+        self.catalog_search = None;
+        self.catalog_history.clear();
         if let Some(id) = self.viewing.take() {
             self.send(Command::Catalog(id, Wire::new("catalog-release")), cx);
             self.page = None;

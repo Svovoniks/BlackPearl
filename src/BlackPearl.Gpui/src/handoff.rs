@@ -9,6 +9,12 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Media(PathBuf),
+    Downloads,
+}
+
 pub(crate) struct Handoff {
     root: PathBuf,
     inbox: Option<TempDir>,
@@ -18,7 +24,7 @@ pub(crate) struct Handoff {
 impl Handoff {
     /// An invocation with no file opens a new window. It takes over the
     /// inbox once the first window releases the profile lock.
-    pub fn open(root: &Path, file: Option<&Path>) -> io::Result<Option<Self>> {
+    pub fn open(root: &Path, file: Option<&Path>, downloads: bool) -> io::Result<Option<Self>> {
         fs::create_dir_all(root)?;
         let root = std::path::absolute(root)?;
         let lock = File::options()
@@ -35,12 +41,17 @@ impl Handoff {
         if handoff.claim()? {
             return Ok(Some(handoff));
         }
-        let Some(file) = file.filter(|f| f.is_file()) else {
-            return Ok(Some(handoff));
-        };
-        let file = std::path::absolute(file)?;
-        let Some(text) = file.to_str() else {
-            return Ok(Some(handoff));
+        let text = if downloads {
+            String::from("downloads")
+        } else {
+            let Some(file) = file.filter(|f| f.is_file()) else {
+                return Ok(Some(handoff));
+            };
+            let file = std::path::absolute(file)?;
+            let Some(text) = file.to_str() else {
+                return Ok(Some(handoff));
+            };
+            text.to_owned()
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut request: Option<PathBuf> = None;
@@ -59,7 +70,7 @@ impl Handoff {
                 break;
             }
             if request.is_none() {
-                request = handoff.send(text).ok();
+                request = handoff.send(&text).ok();
             }
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -110,7 +121,7 @@ impl Handoff {
         Ok(file)
     }
 
-    pub fn receive(&mut self) -> io::Result<Option<PathBuf>> {
+    pub fn receive(&mut self) -> io::Result<Option<Request>> {
         if !self.claim()? {
             return Ok(None);
         }
@@ -124,10 +135,13 @@ impl Handoff {
                 continue;
             }
             let media = fs::read_to_string(&file).ok().map(PathBuf::from);
-            if fs::remove_file(&file).is_ok()
-                && let Some(path) = media.filter(|p| p.is_absolute() && p.is_file())
-            {
-                return Ok(Some(path));
+            if fs::remove_file(&file).is_ok() {
+                if media.as_deref() == Some(Path::new("downloads")) {
+                    return Ok(Some(Request::Downloads));
+                }
+                if let Some(path) = media.filter(|p| p.is_absolute() && p.is_file()) {
+                    return Ok(Some(Request::Media(path)));
+                }
             }
         }
         Ok(None)
@@ -138,23 +152,44 @@ impl Handoff {
 mod tests {
     use super::*;
     #[test]
+    fn reviews_go_to_the_existing_window_without_opening_a_media_path() {
+        let root = tempfile::tempdir().unwrap();
+        let mut existing = Handoff::open(root.path(), None, false).unwrap().unwrap();
+        let dir = root.path().to_path_buf();
+        let review = std::thread::spawn(move || Handoff::open(&dir, None, true).unwrap().is_none());
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(message) = existing.receive().unwrap() {
+                assert_eq!(message, Request::Downloads);
+                break;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(review.join().unwrap());
+        assert_eq!(existing.receive().unwrap(), None);
+    }
+    #[test]
     fn opening_a_file_respects_the_profile_and_successor_window() {
         let root = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let clip = root.path().join("A film • Пример.mkv");
         fs::write(&clip, []).unwrap();
-        let mut first = Handoff::open(root.path(), None).unwrap().unwrap();
-        let mut second = Handoff::open(root.path(), None).unwrap().unwrap();
-        let mut unrelated = Handoff::open(other.path(), Some(&clip)).unwrap().unwrap();
+        let mut first = Handoff::open(root.path(), None, false).unwrap().unwrap();
+        let mut second = Handoff::open(root.path(), None, false).unwrap().unwrap();
+        let mut unrelated = Handoff::open(other.path(), Some(&clip), false)
+            .unwrap()
+            .unwrap();
         for window in [&mut first, &mut second] {
             let path = clip.clone();
             let dir = root.path().to_path_buf();
-            let sender =
-                std::thread::spawn(move || Handoff::open(&dir, Some(&path)).unwrap().is_none());
+            let sender = std::thread::spawn(move || {
+                Handoff::open(&dir, Some(&path), false).unwrap().is_none()
+            });
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Some(file) = window.receive().unwrap() {
-                    assert_eq!(file, clip);
+                    assert_eq!(file, Request::Media(clip.clone()));
                     break;
                 }
                 assert!(Instant::now() < deadline);

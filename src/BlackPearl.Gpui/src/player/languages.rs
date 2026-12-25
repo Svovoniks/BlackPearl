@@ -1,4 +1,4 @@
-use super::native::Track;
+use super::native::{LanguageStatus, Track};
 use serde::Deserialize;
 
 #[derive(Default)]
@@ -23,11 +23,36 @@ pub fn label(track: &Track) -> String {
     use isolang::Language;
     let title = track.label.trim();
     let raw = track.language.trim();
+    let base = title.strip_suffix(" · und").unwrap_or(title);
+    let base = if base.is_empty() || base == "und" {
+        "Track"
+    } else {
+        base
+    };
+    match track.status {
+        LanguageStatus::Pending => return format!("{base} · identifying language"),
+        LanguageStatus::Unknown => return format!("{base} - [Unknown language]"),
+        _ => (),
+    }
     let language = code(raw)
         .and_then(|code| Language::from_639_1(code).or_else(|| Language::from_639_3(code)));
     let Some(name) = language.map(|language| language.to_name()) else {
         return title.to_owned();
     };
+    if track.status == LanguageStatus::Named {
+        return format!("{base} - [{name}]");
+    }
+    if track.status == LanguageStatus::Detected {
+        let generic = base == "Track"
+            || base
+                .strip_prefix("Track ")
+                .is_some_and(|s| s.parse::<i64>().is_ok());
+        return if generic {
+            format!("Detected - [{name}]")
+        } else {
+            format!("{base} · detected - [{name}]")
+        };
+    }
     let title = title.strip_suffix(&format!(" · {raw}")).unwrap_or(title);
     let bare = title
         .rsplit_once('.')
@@ -116,6 +141,7 @@ mod tests {
     use super::*;
     fn track(id: i64, language: &str, label: &str) -> Track {
         Track {
+            status: Default::default(),
             id,
             bitmap: false,
             external: None,
@@ -219,6 +245,7 @@ mod session_tests {
     use super::*;
     fn track(id: i64, name: &str, lang: &str) -> Track {
         Track {
+            status: Default::default(),
             id,
             bitmap: false,
             external: None,

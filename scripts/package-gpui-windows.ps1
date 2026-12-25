@@ -32,6 +32,20 @@ $files = [ordered]@{
     'ffmpeg.exe' = Join-Path $MediaDirectory 'ffmpeg.exe'
     'README.md' = Join-Path $project 'README.md'
     'LICENSE-gpui' = Join-Path $project 'LICENSE-gpui'
+    'Assets/NewEpisodes.ico' = Join-Path $root 'src/BlackPearl.Desktop/Assets/NewEpisodes.ico'
+    'Assets/BlackPearl.png' = Join-Path $root 'src/BlackPearl.Desktop/Assets/BlackPearl.png'
+}
+$model = 'ggml-tiny-q5_1.bin'
+$cli = Join-Path $MediaDirectory 'whisper-cli.exe'
+if (Test-Path -LiteralPath $cli) {
+    $bin = Join-Path $MediaDirectory $model
+    if ((Get-FileHash -LiteralPath $bin).Hash -ne '818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7') {
+        throw 'Use the Whisper Tiny model pinned by BlackPearl.Desktop.'
+    }
+    $files['whisper-cli.exe'] = $cli
+    $files["Models/$model"] = $bin
+    $files['media-licenses/LICENSE-whisper.txt'] = Join-Path $root 'src/BlackPearl.Desktop/Models/LICENSE-whisper.txt'
+    $files['media-licenses/LICENSE-whisper-cpp.txt'] = Join-Path $MediaDirectory 'LICENSE-whisper-cpp.txt'
 }
 foreach ($entry in $files.GetEnumerator()) {
     if (!(Test-Path -LiteralPath $entry.Value -PathType Leaf)) { throw "Missing $($entry.Value)" }

@@ -1,6 +1,7 @@
 //! Desktop end of BlackPearl Mobile's remote-v1 protocol (PHONE-REMOTE.md).
 //! The UI exchanges snapshots and player actions with a dedicated worker. No
 //! runtime, listener, identity or connections exist until the user opts in.
+pub(crate) mod background;
 mod catalog;
 mod convert;
 mod media;
@@ -60,6 +61,8 @@ pub struct Phone {
     root: PathBuf,
     running: Option<Worker>,
     status: String,
+    pub(crate) window: Option<background::Window>,
+    background: bool,
 }
 
 struct Worker {
@@ -80,6 +83,8 @@ struct Host {
     status: Mutex<String>,
     pairing: Mutex<Option<(String, Instant)>>,
     stopped: AtomicBool,
+    background: bool,
+    opening: Mutex<Option<Instant>>,
     ready: AtomicBool,
     connected: AtomicUsize,
     events: ui::SyncSender<PhoneEvent>,
@@ -91,11 +96,17 @@ struct Host {
 
 impl Phone {
     pub fn new(library: Library, root: PathBuf) -> Self {
+        Self::start(library, root, false)
+    }
+
+    fn start(library: Library, root: PathBuf, background: bool) -> Self {
         let mut phone = Self {
             library,
             root,
             running: None,
             status: String::new(),
+            background,
+            window: None,
         };
         phone.sync();
         phone
@@ -126,7 +137,9 @@ impl Phone {
     fn launch(&self) -> Result<Worker> {
         let (tx, events) = ui::sync_channel(128);
         let (stop, stopped) = oneshot::channel();
-        let host = Arc::new(Host::load(self.library.clone(), self.root.clone(), tx)?);
+        let mut host = Host::load(self.library.clone(), self.root.clone(), tx)?;
+        host.background = self.background;
+        let host = Arc::new(host);
         let remote = host.clone();
         std::thread::Builder::new()
             .name("phone-remote".into())
@@ -258,6 +271,8 @@ impl Host {
             status: Mutex::new("Starting phone access…".into()),
             pairing: Mutex::default(),
             stopped: AtomicBool::new(false),
+            background: false,
+            opening: Mutex::default(),
             ready: AtomicBool::new(false),
             connected: AtomicUsize::new(0),
             events,
@@ -282,7 +297,7 @@ impl Host {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
                     self.status("Your other BlackPearl window has the phone remote. This one takes over when it closes.");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(_) => return,
             }

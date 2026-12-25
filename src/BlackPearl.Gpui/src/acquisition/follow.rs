@@ -32,7 +32,7 @@ pub(super) struct Settings {
     pub enabled: bool,
     pub countdown: bool,
     countdown_minutes: i32,
-    desktop_icon: bool,
+    pub desktop_icon: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -87,7 +87,7 @@ pub(super) struct Tracked {
     attempts: u32,
     pub releases: Option<Vec<Release>>,
     options: Option<Options>,
-    token: Option<String>,
+    pub token: Option<String>,
     notified_at: i64,
     pub start_at: i64,
     sent_at: i64,
@@ -117,12 +117,12 @@ pub(super) struct Show {
     checked_at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct EpisodeRef {
     key: String,
     season: i32,
     episode: i32,
-    token: Option<String>,
+    pub token: Option<String>,
 }
 impl EpisodeRef {
     fn matches(&self, e: &Tracked) -> bool {

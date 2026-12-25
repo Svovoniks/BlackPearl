@@ -43,7 +43,7 @@ pub(crate) fn language(s: &str) -> Option<&'static str> {
     Some(lang.to_639_1().unwrap_or_else(|| lang.to_639_3()))
 }
 
-fn subtitle_language(file: &Path) -> Option<&'static str> {
+pub(crate) fn subtitle_language(file: &Path) -> Option<&'static str> {
     for token in stem(file)
         .split(['.', '_'])
         .skip(1)

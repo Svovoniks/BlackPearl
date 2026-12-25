@@ -797,7 +797,7 @@ impl Rooms {
             .child(
                 self.tile()
                     .w_full()
-                    .max_w(px(580.))
+                    .max_w(px(740.))
                     .max_h_full()
                     .child(
                         row()
@@ -809,6 +809,81 @@ impl Rooms {
                                 }),
                             ),
                     )
+                    .child(
+                        row().flex_wrap().children(
+                            [
+                                ("shared-home", "Home", 0, true, false),
+                                ("shared-all", "All", 0, false, false),
+                                ("shared-movies", "Movies", 1, false, false),
+                                ("shared-shows", "Shows", 2, false, false),
+                                ("shared-anime", "Anime", 3, false, false),
+                                ("shared-unwatched", "Unwatched", 0, false, true),
+                            ]
+                            .into_iter()
+                            .map(
+                                |(key, label, category, home, unwatched)| {
+                                    let target = peer.clone();
+                                    let selected = self.location.parent_id.is_none()
+                                        && self.location.home == home
+                                        && self.location.unwatched == unwatched
+                                        && self.location.category == category;
+                                    self.button(key, label, selected, cx, move |this, _, cx| {
+                                        this.catalog_history.clear();
+                                        let query = if home || unwatched {
+                                            String::new()
+                                        } else {
+                                            catalog::limit(this.catalog_input.read(cx).value(), 100)
+                                        };
+                                        this.browse_catalog(
+                                            target.clone(),
+                                            catalog::Browse {
+                                                category,
+                                                home,
+                                                unwatched,
+                                                query,
+                                                ..Default::default()
+                                            },
+                                            cx,
+                                        )
+                                    })
+                                },
+                            ),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .when(!self.catalog_history.is_empty(), |d| {
+                                let target = peer.clone();
+                                d.child(self.button(
+                                    "shared-back",
+                                    "Back",
+                                    false,
+                                    cx,
+                                    move |this, _, cx| {
+                                        if let Some(previous) = this.catalog_history.pop() {
+                                            this.browse_catalog(target.clone(), previous, cx)
+                                        }
+                                    },
+                                ))
+                            })
+                            .child(div().min_w_0().flex_1().child(self.catalog_input.clone()))
+                            .when(!self.location.query.is_empty(), |d| {
+                                d.child(self.button(
+                                    "shared-clear",
+                                    "Clear",
+                                    false,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.catalog_input
+                                            .update(cx, |input, cx| input.set_value("", cx));
+                                        this.search_catalog(cx);
+                                    },
+                                ))
+                            }),
+                    )
+                    .when_some(self.page.as_ref(), |d, page| {
+                        d.child(self.label(page.location.clone()).truncate())
+                    })
                     .when(self.page.is_none(), |d| {
                         d.child(self.hint("Loading library…"))
                     })
@@ -823,7 +898,9 @@ impl Rooms {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .when(page.entries.is_empty(), |d| {
-                                    d.child(self.hint("No videos to show."))
+                                    d.child(self.hint(
+                                        "No matching titles. Try another search or category.",
+                                    ))
                                 })
                                 .children(page.entries.iter().enumerate().map(|(i, entry)| {
                                     let peer = peer.clone();
@@ -839,18 +916,56 @@ impl Rooms {
                                         .cursor_pointer()
                                         .hover(move |d| d.bg(t.hover))
                                         .child(
+                                            div()
+                                                .w(px(40.))
+                                                .h(px(56.))
+                                                .flex_none()
+                                                .rounded(px(5.))
+                                                .overflow_hidden()
+                                                .bg(t.hover)
+                                                .when_some(entry.image.clone(), |d, image| {
+                                                    d.child(
+                                                        img(image)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
                                             column()
                                                 .flex_1()
+                                                .when_some(
+                                                    entry.home_section.as_deref(),
+                                                    |d, section| {
+                                                        d.child(text(
+                                                            match section {
+                                                                "suggestions" => "Suggestions",
+                                                                "continue" => "Continue watching",
+                                                                "mystery" => "Random pick",
+                                                                _ => "Unwatched",
+                                                            },
+                                                            11.,
+                                                            t.accent,
+                                                        ))
+                                                    },
+                                                )
                                                 .child(self.label(entry.title.clone()).truncate())
                                                 .child(self.hint(entry.caption.clone()).truncate()),
                                         )
                                         .child(text(
-                                            if folder { "Open" } else { "Play" },
+                                            if folder {
+                                                "Open"
+                                            } else if entry.position_ms > 0 {
+                                                "Resume"
+                                            } else {
+                                                "Play"
+                                            },
                                             13.,
                                             t.accent,
                                         ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if folder {
+                                                this.catalog_history.push(this.location.clone());
                                                 this.browse_catalog(
                                                     peer.clone(),
                                                     catalog::Browse {
@@ -862,13 +977,14 @@ impl Rooms {
                                                 );
                                             } else {
                                                 this.request += 1;
+                                                let mut message = Wire::new("catalog-watch")
+                                                    .number(this.request)
+                                                    .to(&item.id);
+                                                if item.position_ms > 0 {
+                                                    message = message.with_text("resume");
+                                                }
                                                 this.send(
-                                                    Command::Catalog(
-                                                        peer.clone(),
-                                                        Wire::new("catalog-watch")
-                                                            .number(this.request)
-                                                            .to(&item.id),
-                                                    ),
+                                                    Command::Catalog(peer.clone(), message),
                                                     cx,
                                                 );
                                             }
@@ -887,6 +1003,7 @@ impl Rooms {
                                         false,
                                         cx,
                                         move |this, _, cx| {
+                                            this.catalog_history.clear();
                                             this.browse_catalog(
                                                 target.clone(),
                                                 Default::default(),
@@ -1006,13 +1123,30 @@ impl Rooms {
                     )
                     .when_some(
                         self.browser.as_ref().filter(|_| self.live(room)),
-                        |d, name| d.child(self.hint(format!("{name} is browsing your library"))),
+                        |d, name| {
+                            d.child(
+                                row()
+                                    .flex_wrap()
+                                    .child(self.hint(format!("{name} is browsing your library")))
+                                    .child(self.button(
+                                        "end-library-session",
+                                        "End session",
+                                        false,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.send(Command::EndLibrarySession, cx);
+                                        },
+                                    )),
+                            )
+                        },
                     )
                     .children(
                         self.roster
                             .people
                             .iter()
-                            .filter(|p| self.live(room) && self.sharing.contains(&p.id))
+                            .filter(|p| {
+                                p.approved && self.live(room) && self.sharing.contains(&p.id)
+                            })
                             .enumerate()
                             .map(|(index, p)| {
                                 let id = p.id.clone();
@@ -1021,7 +1155,14 @@ impl Rooms {
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.browse_catalog(id.clone(), Default::default(), cx)
+                                        this.browse_catalog(
+                                            id.clone(),
+                                            catalog::Browse {
+                                                home: true,
+                                                ..Default::default()
+                                            },
+                                            cx,
+                                        )
                                     }))
                             }),
                     ),

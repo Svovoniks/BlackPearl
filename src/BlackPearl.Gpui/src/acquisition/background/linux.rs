@@ -1,0 +1,292 @@
+use super::*;
+use std::{
+    os::unix::fs::PermissionsExt,
+    process::{Command, Stdio},
+};
+
+const NAME: &str = "blackpearl-gpui-episodes";
+pub(super) const EXT: &str = "desktop";
+const HEADER: &str = "# Managed by BlackPearl GPUI episode following\n";
+
+pub(super) fn desktop() -> Result<PathBuf> {
+    let configured = Command::new("xdg-user-dir")
+        .arg("DESKTOP")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_absolute());
+    let home = PathBuf::from(env::var_os("HOME").context("No home directory.")?);
+    let path = configured.unwrap_or_else(|| home.join("Desktop"));
+    ensure!(
+        path != home && path.is_dir(),
+        "No desktop folder is configured."
+    );
+    Ok(path)
+}
+
+fn quote(path: &Path, unit: bool) -> Result<String> {
+    let s = path
+        .to_str()
+        .context("The executable path must be Unicode.")?;
+    ensure!(
+        path.is_absolute() && !s.chars().any(char::is_control),
+        "Invalid executable path."
+    );
+    let mut s = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    if unit {
+        s = s.replace('$', "$$");
+    } else {
+        s = s
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+            .replace('\\', "\\\\");
+    }
+    Ok(format!("\"{s}\""))
+}
+
+pub(super) fn shortcut(exe: &Path, args: &str, title: &str) -> Result<Vec<u8>> {
+    let name = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>()
+        .replace('\\', "\\\\");
+    Ok(format!("[Desktop Entry]\nType=Application\nName={name}\nExec={} {args}\nIcon=folder-download\nTerminal=false\n",quote(exe,false)?).into_bytes())
+}
+
+pub(super) fn prepare(f: &tempfile::NamedTempFile) -> Result<()> {
+    Ok(f.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))?)
+}
+
+fn units(exe: &Path) -> Result<[String; 2]> {
+    let service = format!(
+        "{HEADER}[Unit]\nDescription=Check followed BlackPearl episodes\n[Service]\nType=exec\nExitType=cgroup\nEnvironment=BLACKPEARL_EPISODE_JOB=1\nExecStart={} --check-episodes\nRuntimeMaxSec=55min\n",
+        quote(exe, true)?
+    );
+    let timer = format!(
+        "{HEADER}[Unit]\nDescription=Check for new BlackPearl episodes hourly\n[Timer]\nOnStartupSec=2min\nOnCalendar=hourly\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
+    );
+    Ok([service, timer])
+}
+
+fn control(args: &[&str]) -> Result<()> {
+    let output = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Couldn't set up the hourly episode check. {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+pub(super) fn schedule(enable: bool, exe: &Path) -> Result<()> {
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .context("No configuration folder.")?
+        .join("systemd/user");
+    let timer = format!("{NAME}.timer");
+    let files = [dir.join(format!("{NAME}.service")), dir.join(&timer)];
+    for file in &files {
+        if file.try_exists()? {
+            ensure!(
+                file.symlink_metadata()?.is_file() && fs::read_to_string(file)?.starts_with(HEADER),
+                "A different task already uses this file name."
+            );
+        }
+    }
+    if enable {
+        fs::create_dir_all(&dir)?;
+        for (path, text) in files.iter().zip(units(exe)?) {
+            if fs::read_to_string(path).ok().as_deref() != Some(&text) {
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+                tmp.write_all(text.as_bytes())?;
+                tmp.persist(path)?;
+            }
+        }
+        control(&["daemon-reload"])?;
+        control(&["enable", "--now", &timer])?;
+    } else {
+        if files[1].exists() {
+            control(&["disable", "--now", &timer])?;
+        }
+        for file in files {
+            if file.try_exists()? {
+                fs::remove_file(file)?;
+            }
+        }
+        control(&["daemon-reload"])?;
+    }
+    Ok(())
+}
+
+pub(super) fn show(notice: &Notice) -> Result<()> {
+    if let Some(token) = &notice.token {
+        // Keep listening for actions if the desktop app closes mid-countdown.
+        let mut listener = Command::new(env::current_exe()?)
+            .arg(format!("--episode-notice={token}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        std::thread::spawn(move || {
+            let _ = listener.wait();
+        });
+    } else {
+        let status = notify(notice).status()?;
+        ensure!(status.success(), "No notification service is available.");
+    }
+    Ok(())
+}
+
+fn notify(notice: &Notice) -> Command {
+    let mut cmd = Command::new("notify-send");
+    cmd.arg("--app-name=BlackPearl");
+    if notice.token.is_some() {
+        cmd.args([
+            "--expire-time=600000",
+            if notice.countdown {
+                "--action=approve=Download now"
+            } else {
+                "--action=approve=Download"
+            },
+            "--action=open=Review",
+            "--action=skip=Skip",
+        ]);
+    }
+    cmd.arg("--")
+        .arg(&notice.heading)
+        .arg(quick_xml::escape::escape(&notice.body).as_ref());
+    cmd
+}
+
+pub(super) fn listen(engine: &Engine, token: &str) -> Result<()> {
+    let current = pending(&engine.lib)?;
+    let ids = current
+        .iter()
+        .filter(|p| p.id.token.as_deref() == Some(token))
+        .map(|p| p.id.clone())
+        .collect::<Vec<_>>();
+    let Some(notice) = ready(&current, &ids) else {
+        return Ok(());
+    };
+    let mut child = notify(&notice).stdout(Stdio::piped()).spawn()?;
+    let end = Instant::now() + Duration::from_secs(605);
+    loop {
+        if child.try_wait()?.is_some() {
+            let out = child.wait_with_output()?;
+            let verb = String::from_utf8_lossy(&out.stdout);
+            let verb = verb.trim();
+            if matches!(verb, "approve" | "skip" | "open") {
+                let exe = env::current_exe()?;
+                let link = format!("{SCHEME}:{verb}?token={token}");
+                // A window opened from the timer must outlive the one-hour
+                // job. The user manager gives it a separate application unit.
+                let status = if verb == "open" && env::var_os("BLACKPEARL_EPISODE_JOB").is_some() {
+                    Command::new("systemd-run")
+                        .args(["--user", "--collect", "--quiet", "--"])
+                        .arg(exe)
+                        .arg(link)
+                        .status()?
+                } else {
+                    Command::new(exe).arg(link).status()?
+                };
+                ensure!(status.success(), "Could not open the episode action.");
+            }
+            break;
+        }
+        if Instant::now() >= end
+            || !follow::settings(&engine.lib)?.enabled
+            || !pending(&engine.lib)?.iter().any(|p| {
+                ids.contains(&p.id)
+                    && p.start_at
+                        == current
+                            .iter()
+                            .find(|c| c.id == p.id)
+                            .map_or(0, |c| c.start_at)
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+pub(super) fn remove(_token: &str) {
+    // The per-notice listener exits as soon as the pending set changes.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schedule_registers_and_removes_only_its_own_units() -> Result<()> {
+        // Use a separate process to avoid changing HOME or PATH in concurrent tests.
+        const TEST: &str = "BLACKPEARL_TEST_TIMER";
+        if let Some(dir) = env::var_os(TEST) {
+            let root = PathBuf::from(dir);
+            ensure!(
+                root.join("mock").is_file()
+                    && env::var_os("PATH").as_ref() == Some(&root.as_os_str().to_os_string()),
+                "Need an isolated timer fixture."
+            );
+            let dir = root.join("systemd/user");
+            let exe = root.join("example/blackpearl");
+            schedule(true, &exe)?;
+            let timer = dir.join(format!("{NAME}.timer"));
+            let unit = dir.join(format!("{NAME}.service"));
+            let [service, timing] = units(&exe)?;
+            assert_eq!(fs::read_to_string(&unit)?, service);
+            assert_eq!(fs::read_to_string(&timer)?, timing);
+            schedule(false, &exe)?;
+            assert!(!timer.exists() && !unit.exists());
+            let calls = fs::read_to_string(root.join("calls"))?;
+            assert!(calls.contains("--user enable --now blackpearl-gpui-episodes.timer"));
+            assert!(calls.contains("--user disable --now blackpearl-gpui-episodes.timer"));
+            fs::write(&timer, "foreign file")?;
+            assert!(schedule(true, &exe).is_err());
+            assert!(schedule(false, &exe).is_err());
+            assert_eq!(fs::read_to_string(&timer)?, "foreign file");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mock = root.join("systemctl");
+        fs::write(root.join("mock"), "")?;
+        fs::write(&mock, "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\n")?;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700))?;
+        let out=Command::new(env::current_exe()?).args(["--exact","acquisition::background::linux::tests::schedule_registers_and_removes_only_its_own_units"]).env(TEST,root)
+            .env("HOME",root).env("XDG_CONFIG_HOME",root).env("PATH",root).output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(root.join("calls").is_file());
+        Ok(())
+    }
+    #[test]
+    fn schedule_is_per_user_and_runs_the_unpacked_binary_without_a_shell() -> Result<()> {
+        let exe = Path::new("/opt/Test 5%/$USER/blackpearl");
+        let [service, timer] = units(exe)?;
+        assert!(service.contains("ExecStart=\"/opt/Test 5%%/$$USER/blackpearl\" --check-episodes"));
+        assert!(timer.contains("OnCalendar=hourly"));
+        assert!(units(Path::new("/bad\nExecStart=cmd")).is_err());
+        let bytes = shortcut(exe, "blackpearl-gpui-downloads:open", "Episode\nExec=no")?;
+        let file = String::from_utf8(bytes)?;
+        assert_eq!(file.lines().filter(|l| l.starts_with("Exec=")).count(), 1);
+        Ok(())
+    }
+}

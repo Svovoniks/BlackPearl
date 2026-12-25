@@ -4,15 +4,21 @@ This is a development preview of the Rust desktop app for Windows x64 and Linux.
 
 ## Try a portable Windows build
 
-Extract the entire archive to a writable folder and open `blackpearl.exe`. Leave `ffmpeg.exe`, `ffprobe.exe` and `libmpv-2.dll` beside it. The preview stores data in `%LOCALAPPDATA%\BlackPearl-GPUI-preview`. A graphics driver with the Vulkan runtime is required by some Windows media builds. No installer, sign-in task, file association, or update is registered by the preview.
+Extract the entire archive to a writable folder and open `blackpearl.exe`. Leave `ffmpeg.exe`, `ffprobe.exe` and `libmpv-2.dll` beside it. The preview stores data in `%LOCALAPPDATA%\BlackPearl-GPUI-preview`. A graphics driver with the Vulkan runtime is required by some Windows media builds. The portable preview registers no installer or media file associations. Keep the extracted folder in place while using the optional background features below.
 
 A regular Linux launch uses `$XDG_DATA_HOME/BlackPearl-GPUI-preview`, defaulting to `~/.local/share/BlackPearl-GPUI-preview`. A media path can be supplied as the sole positional argument. The executable accepts `--data-dir DIRECTORY` or `BLACKPEARL_GPUI_DATA` to select a separate profile. Never use an installed app's live directory for migration tests. Development launches use their own location as described below.
+
+## Background features
+
+The normal preview profile can check followed shows while the window is closed. Enabling auto-download or following a show sets up an hourly task for the current user. Windows uses Task Scheduler and a preview-specific notification identity and link scheme. Linux uses a systemd user timer, `notify-send` with action support and the configured XDG desktop folder. Review pauses the countdown for those episodes and opens Downloads. Turn off the feature in Downloads before moving or removing the portable build.
+
+A paired phone can keep accessing the library after the last window closes if enabled in Profile. Sign-in is a separate opt-in. The Linux phone host needs a tray that supports StatusNotifierItem. The background host polls for folder changes and cannot use a personal metadata key stored through the main window. Turn off background access and sign-in before deleting the executable. Launches from the Cargo target directory, the development script and custom profiles skip system registration and background hosting.
 
 ## Build from the repository root
 
 Use stable Rust with Cargo, a C/C++ toolchain, CMake and PowerShell 7. The manifest pins GPUI and gpui_platform to 0.3.0. On Windows, install the Windows SDK, resource compiler and Visual Studio C++ build tools. On Linux, install pkg-config, ALSA, Opus, X11/XCB, Wayland and xkbcommon development packages, Vulkan drivers and Noto Sans and Noto Serif. The app builds its own SQLite.
 
-Playback uses libmpv 2 with the software rendering API. On Linux the loader looks for `libmpv.so.2`. On Windows use `libmpv-2.dll` or `mpv-2.dll` beside the executable. Install FFmpeg and ffprobe for file technical details, track discovery, conversions and subtitle detection. They may be placed beside the executable, under its `ffmpeg` directory, or on PATH. Optional Tesseract with trained language data enables recognition of image subtitles. System credential storage is needed for saved provider accounts.
+Playback uses libmpv 2 with the software rendering API. On Linux the loader looks for `libmpv.so.2`. On Windows use `libmpv-2.dll` or `mpv-2.dll` beside the executable. Install FFmpeg and ffprobe for file technical details, track discovery, conversions and subtitle detection. They may be placed beside the executable, under its `ffmpeg` directory, or on PATH. For offline language detection on untagged audio, place whisper.cpp 1.7.6's `whisper-cli` beside the application and the desktop project's pinned multilingual `ggml-tiny-q5_1.bin` under `Models`. Optional Tesseract with trained language data enables recognition of image subtitles. System credential storage is needed for saved provider accounts.
 
 ```sh
 cargo build --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml
@@ -22,10 +28,14 @@ pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui
 
 The launcher uses `.tools/gpui-dev-data` by default, waits for a rendered frame and only closes a preview started from the same executable. Use `-Stop` to close it. On Windows use `-Gpui -Scratch` to make an independent copy of the usual library with the existing .NET copy tool. On Linux that switch creates an empty temporary profile. Use `-Data` to reopen a test copy. Media paths may still reference original files. Use generated clips to test anything that writes beside a video. Development launches disable follow timers, automatic updates and LAN exposure.
 
-The local Windows packaging helper accepts a directory containing x64 media binaries and their license notices. Use it only with trusted builds for local testing. It does not download dependencies or publish a release.
+The portable packaging helpers accept x64 media binaries and license notices for local testing. Use trusted builds. Windows needs the three media files listed above. To bundle speech detection, include `whisper-cli` (with the Windows extension where applicable), `ggml-tiny-q5_1.bin` and `LICENSE-whisper-cpp.txt` in the same media folder. Linux uses the system libmpv, FFmpeg and ffprobe. The initial local Linux build requires glibc 2.43. Build from source on older distributions.
 
 ```powershell
 ./scripts/package-gpui-windows.ps1 -MediaDirectory <media-folder> -Exe <path-to-blackpearl.exe>
+```
+
+```sh
+bash scripts/package-gpui-linux.sh src/BlackPearl.Gpui/target/debug/blackpearl <media-folder>
 ```
 
 ## Verification
@@ -47,7 +57,7 @@ dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --render-scree
 
 ## Limits of this preview
 
-- The Windows executable needs interactive verification. The Linux font and icon fallbacks, button shading, motion, menus and player chrome can differ from WPF. Compare light and dark themes, keyboard focus, pressed and hover states, long text and artwork at each scale.
+- The Windows executable needs interactive verification. When available, both platforms use the WPF font families. Fallback fonts and icons, button shading, motion, menus and player chrome can differ from WPF. Compare light and dark themes, keyboard focus, pressed and hover states, long text and artwork at each scale.
 - The library supports the desktop database format. Historical repairs, provider matching, metadata expiry and real library round trips still need comparison. A keyless preview cannot reproduce the shipped app's TMDB and OpenSubtitles results. Avoid refreshing a copied collection without the intended credentials.
-- The port includes local playback, queues, watch rooms, voice, phone control and plugin workflows. The shared library browser, stream caching, identification of untagged audio, subtitle language models and voice processing still differ from the Windows app. Real WPF peers, network traversal, phone devices, audio hardware, cloud provider logins and downloads still need end-to-end testing.
-- Phone access and follow checks currently depend on an open app. Windows background registration, desktop notifications, crash uploads, automatic installer updates and macOS support remain outside the preview.
+- The port includes local playback, queues, watch rooms, voice, phone control and plugin workflows. Shared browsing, stream caching, subtitle language identification and voice processing still differ from the Windows app. Speech recognition uses the same Tiny model through whisper.cpp. Subtitle language voting uses whatlang in place of CLD3. Real WPF peers, network traversal, phone devices, audio hardware, cloud provider logins and downloads still need end-to-end testing.
+- Background phone hosting, hourly checks, desktop shortcuts and notification actions need verification on a live Windows and Linux desktop. Crash uploads, automatic installer updates and macOS support remain outside the preview.

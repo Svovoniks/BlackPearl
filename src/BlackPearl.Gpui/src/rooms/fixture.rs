@@ -241,21 +241,13 @@ async fn two_clients_stream_seek_and_change_roles() {
         let bytes: Vec<_> = (0..230_157).map(|i| (i % 251) as u8).collect();
         std::fs::write(file.path(), &bytes).unwrap();
         let path = file.path().to_string_lossy().into_owned();
-        use super::super::catalog::{Browse, Card, Offer, Page};
-        let offered = Offer {
+        use super::super::catalog::{Browse, Offers, Page};
+        let offered = Offers::new(vec![crate::library::MediaItem {
             path: path.clone(),
-            card: Card {
-                id: "video-id".into(),
-                title: "Test video".into(),
-                level: "movie".into(),
-                kind: "Movie".into(),
-                caption: String::new(),
-                overview: String::new(),
-                season: None,
-                episode: None,
-                year: None,
-            },
-        };
+            id: "video-id".into(),
+            title: "Test video".into(),
+            ..Default::default()
+        }]);
         bob.send(Command::Catalog(
             ALICE.into(),
             Wire::new("catalog-browse")
@@ -269,11 +261,26 @@ async fn two_clients_stream_seek_and_change_roles() {
                 break;
             }
         }
-        alice.send(Command::Share(Some(vec![offered]))).await;
+        alice.send(Command::Share(Some(offered))).await;
         loop {
             if let Update::Sharing(id, true) = bob.next().await {
                 assert_eq!(id, ALICE);
                 break;
+            }
+        }
+        // A shared flag alone never grants access to playback or artwork.
+        for command in [
+            Wire::new("catalog-watch").to("video-id"),
+            Wire::new("catalog-artwork").with(&json!({"id":"video-id","level":"movie"})),
+        ] {
+            bob.send(Command::Catalog(ALICE.into(), command.number(9)))
+                .await;
+            loop {
+                if let Update::Catalog(_, response) = bob.next().await {
+                    assert_eq!(response.kind, "catalog-error");
+                    assert_eq!(response.number, 9);
+                    break;
+                }
             }
         }
         bob.send(Command::Catalog(
@@ -291,6 +298,27 @@ async fn two_clients_stream_seek_and_change_roles() {
                 assert_eq!(page.total, 1);
                 assert_eq!(page.entries[0].title, "Test video");
                 assert_eq!(page.entries[0].id, "video-id");
+                break;
+            }
+        }
+        alice.send(Command::EndLibrarySession).await;
+        loop {
+            if let Update::CatalogEnded(id) = bob.next().await {
+                assert_eq!(id, ALICE);
+                break;
+            }
+        }
+        bob.send(Command::Catalog(
+            ALICE.into(),
+            Wire::new("catalog-browse")
+                .number(5)
+                .with(&Browse::default()),
+        ))
+        .await;
+        loop {
+            if let Update::Catalog(_, response) = bob.next().await {
+                assert_eq!(response.kind, "catalog-page");
+                assert_eq!(response.number, 5);
                 break;
             }
         }

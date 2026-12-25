@@ -45,6 +45,9 @@ pub fn downloads(entity: &Entity<Acquisition>, cx: &App) -> impl IntoElement + u
         .flex_none()
         .text_color(t.ink)
         .text_size(px(13.5));
+    if let Some(issue) = &s.background_issue {
+        result = result.child(div().mt(px(8.)).text_color(t.danger).child(issue.clone()));
+    }
     let pending = s
         .shows
         .iter()

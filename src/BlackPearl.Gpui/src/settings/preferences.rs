@@ -172,7 +172,11 @@ impl Settings {
             .child(self.toggle("phoneRemoteCanStart","Phones can start videos and change queues on their own",enabled,cx).mt(px(10.)))
             .child(self.toggle("phoneRemoteWhileClosed","Phones can browse and watch while BlackPearl is closed",enabled,cx).mt(px(10.)))
             .child(self.toggle("phoneRemoteAtSignIn",if cfg!(windows){"Also when I sign in to Windows, before BlackPearl is opened"}else{"Also when I sign in, before BlackPearl is opened"},enabled&&self.checked("phoneRemoteWhileClosed"),cx).mt(px(8.)).ml(px(28.)))
-            .child(self.hint("Background hosting preferences are saved. Phones can connect only while this build is running.").ml(px(28.)).mt(px(6.)))
+            .child(self.hint(if self.root.as_deref().is_some_and(crate::phone::background::allowed) {
+                "BlackPearl's icon stays in the notification area meanwhile. Right-click it to turn this off."
+            } else {
+                "Background hosting and sign-in are disabled for this launch."
+            }).ml(px(28.)).mt(px(6.)))
             .child(row().mt(px(16.)).gap(px(10.)).child(self.hint(if enabled{self.phone_status.clone()}else{"Off. Phones can't connect.".to_string()}).flex_1())
                 .child(self.button("pair",if self.pairing.is_some(){"Cancel pairing"}else{"Pair a phone"},enabled,cx,|s,_,cx|{
                     if s.pairing.is_some(){s.close_pairing(cx);}
@@ -563,15 +567,20 @@ impl Settings {
         } else {
             "Not checked yet.".to_string()
         };
+        let (checking, has_shows) = self
+            .acquisition
+            .as_ref()
+            .map(|a| a.read(cx).check_state())
+            .unwrap_or_default();
         let main=self.card().child(title("Auto-download new episodes").mb(px(12.)))
-            .child(self.switch("follow","Check the shows I follow for new episodes every hour while BlackPearl is open",f.enabled,true,cx,|s,on,cx|s.change_downloads(cx,|f|f.enabled=on)))
+            .child(self.switch("follow","Check the shows I follow for new episodes every hour, even when BlackPearl is closed",f.enabled,true,cx,|s,on,cx|s.change_downloads(cx,|f|f.enabled=on)))
             .child(self.hint("Follow a show with Auto-download new episodes on its page. BlackPearl looks for new episodes once they air, using the show's acquisition plugin, and downloads only the releases it showed you.").mt(px(6.)))
             .child(label_text("Before downloading").mt(px(16.)).mb(px(6.))).child(choices)
             .child(self.hint(if f.countdown{"The notification counts down. Skip stops the download. Review pauses it so you can choose here."}else{"Notifications wait for you. Nothing downloads until you choose Download."}))
             .child(self.switch("desktop","Put an icon on the desktop when new episodes are ready",f.desktop_icon,f.enabled,cx,|s,on,cx|s.change_downloads(cx,|f|f.desktop_icon=on)).mt(px(14.)))
-            .child(self.hint("This preference is saved. Desktop notifications and icons are unavailable in this build.").mt(px(6.)))
+            .when(!self.root.as_deref().is_some_and(crate::acquisition::background::supported),|d|d.child(self.hint("Background checks and desktop alerts are off for this development or custom profile.").mt(px(6.))))
             .child(row().mt(px(14.)).gap(px(8.)).child(self.hint(status).flex_1())
-                .child(self.button("check-follow","Check now",f.enabled&&self.acquisition.is_some(),cx,|s,_,cx|{
+                .child(self.button("check-follow",if checking {"Checking…"}else{"Check now"},f.enabled&&!checking&&has_shows,cx,|s,_,cx|{
                     if let Some(acquisition)=&s.acquisition{acquisition.update(cx,|a,cx|a.check_now(cx));}
                     Ok(())
                 })));
