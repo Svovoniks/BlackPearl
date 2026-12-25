@@ -190,7 +190,7 @@ impl Settings {
             .justify_center()
             .text_size(px(if big { 19. } else { 13. }))
             .line_height(px(if big { 26. } else { 20. }))
-            .when(big, |d| d.font_family(DISPLAY_FONT))
+            .when(big, |d| d.font_family(DISPLAY_FONT).pb(px(4.)))
             .when(active, |d| {
                 d.child(thread.light(id.clone(), big, t.accent, &self.lights))
             })
@@ -208,6 +208,24 @@ impl Settings {
         &self,
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
+        on: bool,
+        enabled: bool,
+        cx: &Context<Self>,
+        change: impl Fn(&mut Self, bool, &mut Context<Self>) -> Result<()> + 'static,
+    ) -> Stateful<Div> {
+        self.switch_content(
+            id,
+            div().min_w_0().child(text.into()),
+            on,
+            enabled,
+            cx,
+            change,
+        )
+    }
+    pub(super) fn switch_content(
+        &self,
+        id: impl Into<ElementId>,
+        content: Div,
         on: bool,
         enabled: bool,
         cx: &Context<Self>,
@@ -231,7 +249,7 @@ impl Settings {
                     .flex_none()
                     .rounded_full()
                     .px(px(3.))
-                    .bg(if on { t.accent } else { t.canvas })
+                    .bg(if on { t.accent } else { t.well })
                     .when(on, |d| d.justify_end())
                     .child(
                         div()
@@ -241,7 +259,7 @@ impl Settings {
                             .shadow_sm(),
                     ),
             )
-            .child(div().min_w_0().child(text.into()))
+            .child(content)
     }
     pub(super) fn toggle(
         &self,
@@ -283,11 +301,26 @@ impl Settings {
         entries: impl Fn(&Self) -> Vec<String> + 'static,
         choose: impl Fn(&mut Self, usize, &mut Context<Self>) -> Result<()> + 'static,
     ) -> Div {
+        self.picker_button(id, width, Some(label.into()), enabled, cx, entries, choose)
+    }
+    // An add-language prompt is a compact action, not a selected value.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn picker_button(
+        &self,
+        id: impl Into<ElementId>,
+        width: f32,
+        selection: Option<SharedString>,
+        enabled: bool,
+        cx: &Context<Self>,
+        entries: impl Fn(&Self) -> Vec<String> + 'static,
+        choose: impl Fn(&mut Self, usize, &mut Context<Self>) -> Result<()> + 'static,
+    ) -> Div {
         let t = self.theme;
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let prev = bounds.clone();
         let choose = Rc::new(choose);
-        let label = label.into();
+        let add_language = selection.is_none();
+        let label = selection.unwrap_or_else(|| "Add language".into());
         let initial = label.clone();
         let button = self
             .action(id, enabled, cx, move |s, w, cx| {
@@ -335,6 +368,12 @@ impl Settings {
             .rounded(px(13.))
             .bg(t.canvas)
             .when(enabled, |d| d.hover(|d| d.bg(t.hover)))
+            .when(add_language, |d| {
+                d.h(px(32.))
+                    .text_color(t.muted)
+                    .bg(t.well)
+                    .child(icon(0xe710, 11., t.muted))
+            })
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(icon(0xe70d, 11., t.muted));
         div()

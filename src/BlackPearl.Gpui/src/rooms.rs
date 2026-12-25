@@ -649,6 +649,9 @@ impl Rooms {
             }
         }));
     }
+    pub(crate) fn prompt_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(Prompt::Join, window, cx);
+    }
     fn ask(&mut self, dialog: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt = Some(dialog);
         self.error = None;

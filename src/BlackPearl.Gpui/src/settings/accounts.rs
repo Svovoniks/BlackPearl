@@ -348,66 +348,143 @@ impl Settings {
                 .opacity(0.5)
         }
     }
-    pub(super) fn subtitle_card(&self, cx: &Context<Self>) -> Div {
+    fn subtitle_input(
+        &self,
+        key: &'static str,
+        enabled: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        use gpui::Focusable;
+        let t = self.theme;
+        let handle = self.fields[key].read(cx).focus_handle(cx);
+        let focused = handle.is_focused(window);
+        row()
+            .w_full()
+            .h(px(51.))
+            .px(px(12.))
+            .rounded(px(12.))
+            .bg(t.well)
+            .border_1()
+            .border_color(if focused {
+                t.accent
+            } else {
+                transparent_black()
+            })
+            .when(enabled, |d| {
+                d.cursor_text()
+                    .hover(move |s| s.border_color(if focused { t.accent } else { t.line }))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        handle.focus(window, cx)
+                    })
+                    .child(self.fields[key].clone())
+            })
+            .when(!enabled, |d| d.opacity(0.5))
+    }
+    fn subtitle_hint(&self) -> Div {
+        use gpui::{HighlightStyle, InteractiveText, StyledText, UnderlineStyle};
+        let text = "Search online, in the player's Subtitles menu or beside Subtitles on a video's page, finds subtitles on OpenSubtitles.com in your subtitle languages. The one you pick is saved beside the video, so it plays next time too. Without an account OpenSubtitles allows a few downloads a day; a free account allows more. Create an account";
+        let links = [
+            ("OpenSubtitles.com", "https://www.opensubtitles.com/"),
+            (
+                "Create an account",
+                "https://www.opensubtitles.com/en/users/sign_up",
+            ),
+        ];
+        let ranges = links.map(|(label, _)| {
+            let i = text.find(label).expect("subtitle help link");
+            i..i + label.len()
+        });
+        let style = HighlightStyle {
+            color: Some(self.theme.accent),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: None,
+                wavy: false,
+            }),
+            ..Default::default()
+        };
+        let styled = StyledText::new(text)
+            .with_highlights(ranges.iter().cloned().map(|range| (range, style)));
+        div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(self.theme.muted)
+            .mb(px(16.))
+            .child(
+                InteractiveText::new("subtitle-hint", styled)
+                    .on_click(ranges.into(), move |i, _, cx| cx.open_url(links[i].1)),
+            )
+    }
+    pub(super) fn subtitle_card(&self, window: &Window, cx: &Context<Self>) -> Div {
         let a = &self.accounts;
         let enabled = a.loaded_sub && !a.saving_sub;
-        let mut panel=self.card().child(title("Online subtitles"))
-            .child(self.hint("Search online finds subtitles in your subtitle languages. The one you pick is saved beside the video, so it plays next time too. Without an account OpenSubtitles allows a few downloads a day. A free account allows more."))
-            .child(row().gap(px(14.)).flex_wrap().mb(px(14.)).child(self.link("OpenSubtitles.com","https://www.opensubtitles.com/",cx))
-                .child(self.link("Create an account","https://www.opensubtitles.com/en/users/sign_up",cx)));
+        let mut panel = self
+            .card()
+            .child(title("Online subtitles"))
+            .child(self.subtitle_hint());
         for (key, label) in [("user", "Username"), ("password", "Password")] {
             panel = panel.child(
                 row()
-                    .mb(px(8.))
                     .child(label_text(label).w(px(100.)).flex_none())
-                    .child(self.account_input(key, enabled).max_w(px(360.))),
+                    .child(
+                        self.subtitle_input(key, enabled, window, cx)
+                            .max_w(px(362.))
+                            .mb(px(8.)),
+                    ),
             );
         }
         panel = panel
             .child(
                 row()
+                    .ml(px(100.))
                     .gap(px(8.))
-                    .child(self.button(
-                        "save-account",
-                        if self.field("user", cx).trim().is_empty() {
-                            "Save"
-                        } else {
-                            "Sign in"
-                        },
-                        enabled,
-                        cx,
-                        |s, _, cx| s.save_subtitles(false, cx),
-                    ))
+                    .child(
+                        self.button(
+                            "save-account",
+                            if self.field("user", cx).trim().is_empty() {
+                                "Save"
+                            } else {
+                                "Sign in"
+                            },
+                            enabled,
+                            cx,
+                            |s, _, cx| s.save_subtitles(false, cx),
+                        )
+                        .min_h(px(40.)),
+                    )
                     .when(!a.subtitle.user.is_empty(), |d| {
                         d.child(self.button("signout", "Sign out", enabled, cx, |s, _, cx| {
                             s.save_subtitles(true, cx)
                         }))
                     }),
             )
-            .child(self.hint(a.subtitle_state.clone()).mt(px(8.)))
             .child(
-                self.action("show-api-key", true, cx, |s, _, _| {
-                    s.accounts.key_visible = !s.accounts.key_visible;
-                    Ok(())
+                self.hint(a.subtitle_state.clone())
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .ml(px(100.))
+                    .mt(px(8.)),
+            )
+            .child(
+                self.disclosure("show-api-key", "Your own API key", a.key_visible, cx, |s| {
+                    s.accounts.key_visible = !s.accounts.key_visible
                 })
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .my(px(12.))
-                .text_color(self.theme.muted)
-                .child(icon(
-                    if a.key_visible { 0xe70e } else { 0xe70d },
-                    11.,
-                    self.theme.muted,
-                ))
-                .child("Your own API key"),
+                .mt(px(12.)),
             );
         if a.key_visible {
             panel=panel.child(self.hint("Optional. Leave blank to use BlackPearl's key. Create a key below, then choose Save above."))
                 .child(row().child(self.link("opensubtitles.com/consumers","https://www.opensubtitles.com/en/consumers",cx)))
-                .child(self.account_input("key",enabled).my(px(8.)));
+                .child(self.subtitle_input("key",enabled,window,cx).max_w(px(460.)).my(px(8.)));
         }
-        panel.child(self.hint("The account and key are stored in the system keychain."))
+        panel.child(
+            self.hint(if cfg!(windows) {
+                "The account and key are stored in Windows Credential Manager."
+            } else {
+                "The account and key are stored in the system keychain."
+            })
+            .mt(px(8.)),
+        )
     }
 }
 

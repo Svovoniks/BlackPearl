@@ -325,6 +325,10 @@ impl Theme {
         self.shade(30., 10., 0.3)
     }
 
+    pub fn poster(self) -> Vec<gpui::BoxShadow> {
+        self.shade(16., 7., 0.4)
+    }
+
     pub fn pebble(
         self,
         lit: bool,

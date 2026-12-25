@@ -410,15 +410,17 @@ impl Settings {
             .child(self.hint("BlackPearl scans these folders and their subfolders. Your files stay where they are.").text_size(px(14.)).flex_1().min_w(px(160.)))
             .when(!enabled,|d|d.child(self.button("cancel-scan","Cancel scan",true,cx,|_,_,cx|{cx.emit(SettingsEvent::CancelScan);Ok(())})))
             .child(self.action("scan-library",enabled&&!folders.rows.is_empty(),cx,|_,_,cx|{cx.emit(SettingsEvent::Rescan);Ok(())})
-                .flex().items_center().gap(px(8.)).h(px(34.)).px(px(12.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).child(icon(0xe72c,14.,t.ink)).child("Scan library"))
+                .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.muted).child(icon(0xe72c,12.,t.muted)).child("Scan library"))
             .child(self.action("add-folder",enabled,cx,|s,w,cx|{s.pick_folders(None,w,cx);Ok(())})
-                .flex().items_center().gap(px(8.)).h(px(34.)).px(px(12.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.accent)
-                .font_weight(FontWeight::SEMIBOLD).child(icon(0xe710,14.,t.accent)).child("Add folder"));
+                .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.accent)
+                .font_weight(FontWeight::SEMIBOLD).child(icon(0xe710,12.,t.accent)).child("Add folder"));
         let mut list = col().p(px(8.)).min_h(px(136.)).flex_grow(1.);
         if folders.rows.is_empty() {
             list = list.justify_center().child(
                 self.hint("No folders yet. Add a folder to discover your videos.")
                     .text_center()
+                    .text_size(px(14.))
+                    .line_height(px(21.))
                     .mx(px(20.)),
             );
         }
@@ -483,10 +485,35 @@ impl Settings {
                 _ => {}
             }
         }
-        let left=col().w(relative(5./13.)).min_w(px(200.)).max_w_full().child(list).when(external,|d|d.child(other))
-            .child(col().border_t_1().border_color(t.line).px(px(14.)).py(px(12.))
-                .child(self.toggle("mixedMusic","Mixed folders also list music",enabled,cx))
-                .child(self.hint("Audio files in Mixed folders appear in Music. Off keeps soundtracks and other audio saved beside videos out of your library.").ml(px(56.)).text_size(px(12.)).line_height(px(17.))));
+        let mixed_music = col().flex_1().line_height(px(19.))
+            .child("Mixed folders also list music")
+            .child(self.hint("Audio files in Mixed folders appear in Music. Off keeps soundtracks and other audio saved beside videos out of your library.")
+                .mt(px(2.)).text_size(px(12.)).line_height(px(21.)));
+        let left = col()
+            .w(relative(5. / 13.))
+            .min_w(px(200.))
+            .max_w_full()
+            .child(list)
+            .when(external, |d| d.child(other))
+            .child(
+                col()
+                    .border_t_1()
+                    .border_color(t.line)
+                    .px(px(14.))
+                    .py(px(12.))
+                    .child(
+                        self.switch_content(
+                            "mixedMusic",
+                            mixed_music,
+                            self.checked("mixedMusic"),
+                            enabled,
+                            cx,
+                            |s, v, cx| s.save("mixedMusic", v, cx),
+                        )
+                        .py(px(4.))
+                        .pr(px(4.)),
+                    ),
+            );
         let mut right = col()
             .flex_1()
             .min_w(px(215.))

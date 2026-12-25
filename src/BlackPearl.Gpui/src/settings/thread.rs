@@ -5,7 +5,7 @@ use gpui::{Hsla, RenderImage, canvas, fill, linear_color_stop, linear_gradient};
 use std::{cell::OnceCell, sync::Arc};
 use std::{cell::RefCell, f32::consts::PI, rc::Rc, time::Instant};
 
-pub(super) type Lights = OnceCell<Arc<RenderImage>>;
+pub(crate) type Lights = OnceCell<Arc<RenderImage>>;
 
 // ThreadBar in App.xaml uses a vertical gradient clipped by a radial opacity
 // mask. GPUI supports two-stop linear gradients, so cache the masked glow at
@@ -54,7 +54,7 @@ fn light_mask(accent: Hsla) -> Arc<RenderImage> {
 }
 
 #[derive(Default)]
-pub(super) struct ThreadBar(Rc<RefCell<Option<Glide>>>);
+pub(crate) struct ThreadBar(Rc<RefCell<Option<Glide>>>);
 
 #[derive(Clone, Copy, PartialEq)]
 struct Light {

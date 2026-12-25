@@ -1,89 +1,5 @@
 use super::*;
 
-/// Values relative to the selected word, using the actual layout of each
-/// category (including wrapped labels). See ThreadBar.Placed / Glided.
-pub(super) struct Glide {
-    pub start: Instant,
-    from: f32,
-    to: f32,
-    dx: f32,
-    dy: f32,
-}
-impl Glide {
-    fn new(bounds: &[gpui::Bounds<Pixels>], from: usize, to: usize) -> Option<Self> {
-        if from == to {
-            return None;
-        }
-        let (a, b) = (bounds.get(from)?, bounds.get(to)?);
-        Some(Self {
-            start: Instant::now(),
-            from: f32::from(a.size.width) + 14.,
-            to: f32::from(b.size.width) + 14.,
-            dx: f32::from(a.center().x - b.center().x),
-            dy: f32::from(a.center().y - b.center().y),
-        })
-    }
-}
-impl Browse {
-    fn thread_light(&self) -> Div {
-        let t = self.theme;
-        let violet = Hsla::from(gpui::rgb(0x9a7ae6));
-        let mut light = center()
-            .absolute()
-            .left(px(-7.))
-            .right(px(-7.))
-            .bottom(px(6.))
-            .h(px(10.));
-        let mut opacity = 0.55;
-        if let Some(g) = &self.glide {
-            let phase =
-                (g.start.elapsed().as_secs_f32() / 0.28).clamp(0., 1.) * std::f32::consts::PI;
-            let travelled = (1. - phase.cos()) / 2.;
-            let speed = phase.sin();
-            let width = g.from + (g.to - g.from) * travelled;
-            let width = width - (width - 12.) * speed;
-            let offset = g.dx * (1. - travelled);
-            let trim = (g.to - width) / 2. - 7.;
-            opacity *= 1. - speed;
-            light = light
-                .left(px(trim + offset))
-                .right(px(trim - offset))
-                .bottom(px(6. - g.dy * (1. - travelled)));
-        }
-        light
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(5.))
-                    .w_full()
-                    .h(px(23.))
-                    .rounded_full()
-                    .opacity(opacity)
-                    .bg(fade(t.accent.opacity(0.65), 0.)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .w_full()
-                    .h(px(7.))
-                    .rounded_full()
-                    .bg(t.accent.opacity(0.12)),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .h(px(2.))
-                    .child(div().w(relative(0.14)).h_full().bg(fade(t.accent, 270.)))
-                    .child(div().flex_1().h_full().bg(linear_gradient(
-                        90.,
-                        linear_color_stop(t.accent, 0.),
-                        linear_color_stop(violet, 1.),
-                    )))
-                    .child(div().w(relative(0.14)).h_full().bg(fade(violet, 90.))),
-            )
-    }
-}
-
 impl Browse {
     pub fn title(&self) -> Option<String> {
         let loc = &self.route.location;
@@ -185,16 +101,14 @@ impl Browse {
         } else {
             self.route.location.category
         };
-        let bounds = self.tab_bounds.clone();
-        let start = categories
-            .iter()
-            .position(|&cat| cat == active)
-            .unwrap_or(0);
+        let thread = if search {
+            &self.search_thread
+        } else {
+            &self.category_thread
+        };
         row()
             .flex_wrap()
-            .gap_x(px(26.))
-            .on_children_prepainted(move |children, _, _| *bounds.borrow_mut() = children)
-            .children(categories.into_iter().enumerate().map(|(index, cat)| {
+            .children(categories.into_iter().map(|cat| {
                 let selected = active == cat;
                 let label = if cat == Category::All && search {
                     "All videos"
@@ -206,29 +120,34 @@ impl Browse {
                     Category::Unmatched => self.db.unmatched,
                     _ => 0,
                 };
+                let id: gpui::ElementId = SharedString::from(format!("category-{label}")).into();
                 col()
-                    .id(SharedString::from(format!("category-{label}")))
-                    .relative()
-                    .h(px(46.))
-                    .items_center()
+                    .id(id.clone())
+                    .flex_none()
+                    .pr(px(26.))
+                    .mb(px(12.))
                     .tab_stop(true)
                     .cursor_pointer()
                     .text_color(if selected { t.ink } else { t.muted })
                     .hover(move |s| s.text_color(t.ink))
                     .focus_visible(move |s| s.text_color(t.accent))
-                    .when(selected, |s| s.child(self.thread_light()))
+                    .active(|s| s.opacity(0.7))
                     .child(
                         row()
+                            .relative()
                             .h(px(34.))
                             .gap(px(6.))
                             .font_family(DISPLAY_FONT)
                             .text_size(px(19.))
+                            .line_height(px(26.))
+                            .when(selected, |s| {
+                                s.child(thread.light(id, true, t.accent, &self.lights))
+                            })
                             .child(label)
                             .when(n > 0, |s| s.child(n.to_string())),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus.focus(window, cx);
-                        this.glide = Glide::new(&this.tab_bounds.borrow(), start, index);
                         if search {
                             let params = &mut this.route.location.search;
                             params.category = cat;
@@ -247,7 +166,7 @@ impl Browse {
     pub(super) fn counter(&self) -> Div {
         serif(count(self.cards.len(), "item"), 15., self.theme.muted)
             .flex_none()
-            .min_w(px(72.))
+            .ml(px(12.))
             .text_align(TextAlign::Right)
             .mr(px(8.))
     }
@@ -260,7 +179,8 @@ impl Browse {
             .mb(px(14.))
             .flex_wrap()
             .justify_between()
-            .gap_y(px(6.));
+            .gap_x(px(16.))
+            .gap_y(px(10.));
         if loc.series.is_some() {
             header = header.child(self.crumbs(cx));
         } else if loc.page == BrowsePage::Library {
@@ -275,17 +195,20 @@ impl Browse {
                 loc.page == BrowsePage::Library && loc.series.is_none(),
                 |s| s.mb(px(12.)),
             )
-            .child(self.counter())
+            .child(self.counter().min_w(px(100.)))
             .child(
                 quiet("rescan", t)
+                    .px(px(12.))
                     .child("Rescan")
                     .on_click(self.emit(BrowseEvent::Rescan, cx)),
             )
             .when(loc.page != BrowsePage::Music, |a| {
                 a.child(
                     quiet("add-title", t)
-                        .ml(px(10.))
+                        .ml(px(4.))
                         .px(px(14.))
+                        .gap(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.accent)
                         .child(icon(0xe710, 12., t.accent))
                         .child("Add title")
@@ -446,20 +369,60 @@ impl Browse {
             .max_w(px(420.))
             .text_align(TextAlign::Center);
         let body = if self.db.items.is_empty() {
-            base.child(center().size(px(76.)).rounded_full().bg(t.accent_soft).mb(px(22.)).child(icon(0xe8b7,30.,t.accent)))
-                .child(semibold("Your library starts here",24.,t.ink))
-                .child(text("Add a video folder to discover movies and shows. Your files stay where they are.",14.,t.muted).mt(px(10.)).mb(px(24.)))
-                .child(center().gap(px(8.)).flex_wrap()
-                    .child(primary("empty-folder",t).child(icon(0xe710,12.,t.accent)).child("Add folder").on_click(self.emit(BrowseEvent::OpenFolders,cx)))
-                    .child(control("empty-room",t).child(icon(0xe716,14.,t.ink)).child("Join a friend").on_click(self.emit(BrowseEvent::JoinRoom,cx)))
-                    .child(control("empty-title",t).child(icon(0xe710,12.,t.ink)).child("Add a title").on_click(self.emit(BrowseEvent::AddTitle(String::new()),cx))))
+            base.child(
+                center()
+                    .size(px(76.))
+                    .rounded_full()
+                    .bg(t.accent_soft)
+                    .mb(px(22.))
+                    .child(icon(0xe8b7, 30., t.accent)),
+            )
+            .child(semibold("Your library starts here", 24., t.ink).line_height(px(32.)))
+            .child(
+                text(
+                    "Add a video folder to discover movies and shows. Your files stay where they are.",
+                    14.,
+                    t.muted,
+                )
+                .line_height(px(21.))
+                .mt(px(10.))
+                .mb(px(24.)),
+            )
+            .child(
+                center()
+                    .gap(px(8.))
+                    .mb(px(8.))
+                    .flex_wrap()
+                    .child(
+                        primary("empty-folder", t)
+                            .gap(px(9.))
+                            .child(icon(0xe710, 12., t.accent))
+                            .child("Add folder")
+                            .on_click(self.emit(BrowseEvent::OpenFolders, cx)),
+                    )
+                    .child(
+                        control("empty-room", t)
+                            .gap(px(9.))
+                            .child(icon(0xe716, 14., t.ink))
+                            .child("Join a friend")
+                            .on_click(self.emit(BrowseEvent::JoinRoom, cx)),
+                    )
+                    .child(
+                        control("empty-title", t)
+                            .gap(px(9.))
+                            .child(icon(0xe710, 12., t.ink))
+                            .child("Add a title")
+                            .on_click(self.emit(BrowseEvent::AddTitle(String::new()), cx)),
+                    ),
+            )
         } else {
             let search = self.route.location.page == BrowsePage::Search;
             let query = self.route.location.search.query.trim();
-            base.child(icon(0xe721, 32., t.muted).mb(px(18.)))
+            base.child(icon(0xe721, 40., t.muted).mb(px(20.)))
                 .child(serif("No titles found", 26., t.ink).font_weight(FontWeight::SEMIBOLD))
                 .child(
                     text("Try another search or clear your filters.", 14., t.muted)
+                        .line_height(px(21.))
                         .mt(px(10.))
                         .mb(px(22.)),
                 )
@@ -494,7 +457,7 @@ impl Browse {
                         }),
                 )
         };
-        col().flex_1().min_h_0().child(
+        col().flex_1().min_h_0().ml(px(-6.)).child(
             center()
                 .size_full()
                 .id("empty-scroll")
@@ -703,7 +666,7 @@ impl Browse {
             .h(px(h))
             .rounded(px(12.))
             .bg(t.elevated)
-            .shadow_md()
+            .shadow(t.poster())
             .overflow_hidden();
         let title = title.to_owned();
         let fallback = move || {
@@ -772,7 +735,7 @@ impl Browse {
             .gap(px(8.))
             .rounded(px(16.))
             .bg(t.elevated)
-            .shadow_md()
+            .shadow(t.poster())
             .child(semibold(format!("{} selected", self.selection.len()), 14., t.ink).mr(px(8.)))
             .child(
                 row().flex_1().flex_wrap().gap(px(6.)).children(

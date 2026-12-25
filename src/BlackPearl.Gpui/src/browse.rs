@@ -11,6 +11,7 @@ mod search;
 use crate::{
     input::{InputEvent, TextInput},
     library::MediaItem,
+    settings::thread::{Lights, ThreadBar},
     theme::{DISPLAY_FONT, Theme, icon},
 };
 use catalog::*;
@@ -22,7 +23,7 @@ use gpui::{
     uniform_list,
 };
 use home::Home;
-use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc};
 type ControlBounds = Rc<RefCell<Vec<gpui::Bounds<Pixels>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,9 +107,10 @@ pub struct Browse {
     focus: FocusHandle,
     home: Home,
     width: f32,
-    tab_bounds: ControlBounds,
+    category_thread: ThreadBar,
+    search_thread: ThreadBar,
+    lights: Lights,
     pill_bounds: ControlBounds,
-    glide: Option<grid::Glide>,
     menu: Option<(Menu, Point<Pixels>)>,
     menu_index: usize,
     menu_scroll: ScrollHandle,
@@ -229,9 +231,10 @@ impl Browse {
             focus: cx.focus_handle(),
             home: Home::default(),
             width: 900.,
-            tab_bounds: Default::default(),
+            category_thread: Default::default(),
+            search_thread: Default::default(),
+            lights: Default::default(),
             pill_bounds: Default::default(),
-            glide: None,
             menu: None,
             menu_index: 0,
             menu_scroll: ScrollHandle::new(),
@@ -262,6 +265,7 @@ impl Browse {
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        self.lights = Default::default();
         self.input.update(cx, |i, cx| i.set_theme(theme, cx));
         cx.notify();
     }
@@ -316,7 +320,6 @@ impl Browse {
         self.push(loc, cx);
     }
     fn push(&mut self, location: Location, cx: &mut Context<Self>) {
-        self.glide = None;
         let page = if let Some(i) = location
             .detail
             .as_ref()
@@ -487,16 +490,6 @@ impl Browse {
 
 impl Render for Browse {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(glide) = &self.glide {
-            if glide.start.elapsed().as_millis() < 280 {
-                let weak = cx.weak_entity();
-                window.on_next_frame(move |_, cx| {
-                    let _ = weak.update(cx, |_, cx| cx.notify());
-                });
-            } else {
-                self.glide = None;
-            }
-        }
         let page = if let Some(i) = self
             .route
             .location

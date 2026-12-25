@@ -284,6 +284,11 @@ impl Shell {
         }
     }
 
+    fn join_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Page::Rooms, window, cx);
+        self.rooms.update(cx, |r, cx| r.prompt_join(window, cx));
+    }
+
     fn folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Page::Settings, window, cx);
         self.settings.update(cx, |s, cx| s.open_folders(cx));

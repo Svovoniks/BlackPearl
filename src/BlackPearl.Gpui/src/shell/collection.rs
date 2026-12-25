@@ -40,7 +40,7 @@ impl Shell {
                                 items.iter().filter(|m| m.available).count(),
                                 folders.len()
                             );
-                            if !welcome && initial {
+                            if initial {
                                 s.status = s.library_status.clone();
                             }
                             s.items = items;
@@ -250,7 +250,7 @@ impl Shell {
                     cx.reveal_path(Path::new(&item.path))
                 }
             }
-            JoinRoom => self.navigate(Page::Rooms, window, cx),
+            JoinRoom => self.join_from_welcome(window, cx),
             AddTitle(query) => self.add_title(query.clone(), window, cx),
             BackdropChanged => {}
             SaveItems(changes) => self.store_edits(changes.clone(), window, cx),

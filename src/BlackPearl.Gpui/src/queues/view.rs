@@ -187,13 +187,18 @@ impl Queues {
             .justify_between()
             .mb(px(20.))
             .gap(px(12.))
-            .child(div().text_color(t.muted).child(match &self.host {
-                Some(h) => format!(
-                    "You're in {}'s room, so changes here go to their queues.",
-                    h.name
-                ),
-                None => "Line up movies and episodes to play back to back.".into(),
-            }))
+            .child(
+                div()
+                    .line_height(px(21.))
+                    .text_color(t.muted)
+                    .child(match &self.host {
+                        Some(h) => format!(
+                            "You're in {}'s room, so changes here go to their queues.",
+                            h.name
+                        ),
+                        None => "Line up movies and episodes to play back to back.".into(),
+                    }),
+            )
             .child(
                 self.control("queue-create", true, cx, |s, _, w, cx| {
                     s.prompt(Prompt::Create, w, cx)
@@ -267,7 +272,7 @@ impl Queues {
             .w_full()
             .h(px(150.))
             .rounded(px(12.))
-            .shadow_sm()
+            .shadow(t.poster())
             .overflow_hidden()
             .bg(t.surface);
         let covers = queue.map(|q| self.media().covers(q, 3)).unwrap_or_default();

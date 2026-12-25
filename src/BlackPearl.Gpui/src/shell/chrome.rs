@@ -85,6 +85,16 @@ fn keyboard_focus(color: Hsla) -> impl FnOnce(StyleRefinement) -> StyleRefinemen
     }
 }
 
+// The WPF page name and rail brand share a baseline 36 DIPs from the
+// window top. GPUI centers the font metrics in each line box. Use those
+// metrics so both sizes land on that baseline, including fallback fonts.
+fn display_baseline(cx: &App, size: f32, height: f32) -> Pixels {
+    let mut font = gpui::font(DISPLAY_FONT);
+    font.weight = FontWeight::SEMIBOLD;
+    let text = cx.text_system();
+    text.baseline_offset(text.resolve_font(&font), px(size), px(height))
+}
+
 impl Shell {
     fn fold(&mut self, cx: &mut Context<Self>) {
         let collapsed = self.rail.folding.to == 0.;
@@ -293,7 +303,11 @@ impl Shell {
                         el.child(
                             div()
                                 .ml(px(9.))
-                                .mb(px(2.))
+                                .relative()
+                                .top(
+                                    px(36. - 12. - (40. - 28.) / 2.)
+                                        - display_baseline(cx, 21., 28.),
+                                )
                                 .font_family(DISPLAY_FONT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(21.))
@@ -462,24 +476,24 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
+                    .gap(px(9.))
                     .px(px(20.))
                     .py(px(8.))
                     .min_h(px(40.))
                     .map(t.pebble(primary, true))
-                    .child(icon(glyph, 14., color))
+                    .child(icon(glyph, if glyph == 0xe710 { 12. } else { 14. }, color))
                     .child(id)
                     .on_click(cx.listener(move |s, _, w, cx| match id {
                         "Add folder" => s.folders(w, cx),
-                        "Join a friend" => s.navigate(Page::Rooms, w, cx),
+                        "Join a friend" => s.join_from_welcome(w, cx),
                         _ => s.add_title(String::new(), w, cx),
                     })),
             );
         }
         div().size_full().flex().flex_col().items_center().justify_center()
             .child(img(self.logo.clone()).size(px(72.)).mb(px(24.)))
-            .child(div().font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
-            .child(div().max_w(px(560.)).mt(px(10.)).mb(px(28.)).text_size(px(15.)).text_color(t.muted).text_center()
+            .child(div().relative().top(px(32.) - display_baseline(cx, 36., 46.)).font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
+            .child(div().max_w(px(560.)).mt(px(10.)).mb(px(28.)).text_size(px(15.)).line_height(px(21.)).text_color(t.muted).text_center()
                 .child("Add your videos or join a friend. Only whoever plays a video needs its file."))
             .child(actions)
     }
@@ -546,7 +560,8 @@ impl Shell {
             .child(self.caption(window, cx))
             .child(
                 div()
-                    .mt(px(6.))
+                    // ApplyPlayerLayout replaces the XAML inset on navigation.
+                    .mt(px(14.))
                     .mx(px(28.))
                     .flex_1()
                     .min_h_0()
@@ -558,7 +573,7 @@ impl Shell {
                     div()
                         .absolute()
                         .left(px(28.))
-                        .top(px(8.))
+                        .top(px(36.) - display_baseline(cx, 32., 40.))
                         .right(px(160.))
                         .truncate()
                         .font_family(DISPLAY_FONT)

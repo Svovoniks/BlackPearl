@@ -98,11 +98,16 @@ impl Settings {
         let t = self.theme;
         let mut chips = row().flex_wrap().gap(px(8.)).flex_1().min_w(px(168.));
         if list.is_empty() {
-            chips = chips.child(self.hint(if matches!(target, Priority::Exception(_)) {
-                "Nothing chosen yet"
-            } else {
-                "Video defaults"
-            }));
+            chips = chips.child(
+                self.hint(if matches!(target, Priority::Exception(_)) {
+                    "Nothing chosen yet"
+                } else {
+                    "Video defaults"
+                })
+                .text_size(px(14.))
+                .mx(px(2.))
+                .mt(px(2.)),
+            );
         }
         for (index, code) in list.iter().enumerate() {
             let mut chip = row()
@@ -154,10 +159,10 @@ impl Settings {
             }
             chips = chips.child(chip);
         }
-        chips = chips.child(self.picker(
+        chips = chips.child(self.picker_button(
             format!("add-{target:?}"),
             160.,
-            "+  Add language",
+            None,
             true,
             cx,
             move |s| {
@@ -178,18 +183,19 @@ impl Settings {
         };
         row()
             .flex_wrap()
-            .mb(px(8.))
+            .pb(px(8.))
+            .when(target == Priority::Audio, |d| d.mb(px(8.)))
             .child(label_text(label).w(px(width)))
             .child(chips)
     }
     fn languages(&self, cx: &Context<Self>) -> Div {
         let t = self.theme;
         let mut panel=self.card().child(title("Languages"))
-            .child(self.hint("BlackPearl picks the first language each video has, in this order.").mb(px(14.)))
+            .child(self.hint("BlackPearl picks the first language each video has, in this order.").mb(px(16.)))
             .child(self.priority_row(Priority::Audio,cx)).child(self.priority_row(Priority::Subtitles,cx))
-            .child(col().mt(px(8.)).border_t_1().border_color(t.line).pt(px(16.))
+            .child(col().mt(px(12.)).border_t_1().border_color(t.line).pt(px(16.))
                 .child(label_text("Subtitle exceptions"))
-                .child(self.hint("Override the subtitle list for specific audio languages — for example, when the audio is English, show no subtitles.").mt(px(4.)).mb(px(12.))));
+                .child(self.hint("Override the subtitle list for specific audio languages — for example, when the audio is English, show no subtitles.").mt(px(2.)).mb(px(12.))));
         for (i, rule) in self.rules.iter().enumerate() {
             let audio = &rule.audio_language;
             panel = panel.child(
@@ -236,13 +242,43 @@ impl Settings {
                     .child(self.priority_row(Priority::Exception(i), cx)),
             );
         }
-        panel.child(row().child(self.button("exception","+  Add exception",true,cx,|s,_,_|{s.rules.push(Rule::default());Ok(())})))
-            .child(self.action("how",true,cx,|s,_,_|{s.explain = !s.explain; Ok(())}).flex().items_center().gap(px(8.)).mt(px(14.)).text_color(t.muted)
-                .child(icon(if self.explain{0xe70e}else{0xe70d},11.,t.muted)).child("How language preferences work"))
-            .when(self.explain,|d|d.child(self.hint("Each list is tried in order until the video has a matching track. An empty list uses the video's own defaults. Exceptions follow the selected audio language, and adding Off last turns subtitles off when nothing matches. Saved preferences apply to the next video.").mt(px(8.))))
+        panel.child(row().child(self.action("exception",true,cx,|s,_,_|{s.rules.push(Rule::default());Ok(())})
+            .flex().items_center().h(px(40.)).gap(px(8.)).ml(px(-12.)).px(px(11.)).rounded(px(12.))
+            .text_color(t.muted).hover(|d| d.bg(t.hover)).child(icon(0xe710,12.,t.muted)).child("Add exception")))
+            .child(self.disclosure("how", "How language preferences work", self.explain, cx, |s| s.explain = !s.explain).mt(px(8.)))
+            .when(self.explain,|d|d.child(self.hint("Each list is tried in order until the video has a matching track; an empty list uses the video's own defaults. Exceptions follow the selected audio language, and adding Off last turns subtitles off when nothing matches. Audio and subtitles you pick by hand carry on to the show's next episode until you close the app, even where these lists say otherwise; other shows and films start with these lists. Saved preferences apply to the next video; in a room, everyone follows the tracks of whoever plays the video.").mt(px(4.))))
     }
-    pub(super) fn playback(&self, cx: &Context<Self>) -> Div {
-        col().child(self.languages(cx)).child(self.subtitle_card(cx))
+    pub(super) fn disclosure(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        open: bool,
+        cx: &Context<Self>,
+        toggle: impl Fn(&mut Self) + 'static,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        self.action(id, true, cx, move |s, _, _| {
+            toggle(s);
+            Ok(())
+        })
+        .flex()
+        .items_center()
+        .px(px(6.))
+        .py(px(8.))
+        .ml(px(-6.))
+        .rounded(px(8.))
+        .line_height(px(19.))
+        .text_color(t.muted)
+        .hover(move |d| d.bg(t.elevated))
+        .child(
+            div()
+                .w(px(22.))
+                .child(icon(if open { 0xe70d } else { 0xe76c }, 10., t.muted)),
+        )
+        .child(label)
+    }
+    pub(super) fn playback(&self, window: &Window, cx: &Context<Self>) -> Div {
+        col().child(self.languages(cx)).child(self.subtitle_card(window, cx))
             .child(self.card().child(title("Streaming buffer")).child(self.hint("Playback starts as soon as a few seconds are ready. BlackPearl keeps downloading the rest of the video ahead of where you are, also while it is paused, so an uneven connection has time to catch up. During a connection interruption, playback continues for as long as buffered video lasts.")))
             .child(self.card().child(row().gap(px(14.)).flex_wrap().child(col().flex_1().min_w(px(195.))
                 .child(title("Open videos with BlackPearl"))

@@ -46,6 +46,19 @@ focus_app() {
     xdotool windowfocus "$wid"
     sleep 0.6
 }
+# GUI executables can have no stderr on Windows. Check that the launcher
+# includes a startup error from the app and consumes the diagnostic file.
+data="$GPUI_CHECK_DIR/startup"
+mkdir "$data"
+if launch -Arguments --nonexistent-option >"$data/diagnostic.log" 2>&1; then
+    echo "The preview accepted an invalid argument." >&2
+    exit 1
+fi
+grep -q 'Usage: blackpearl' "$data/diagnostic.log" || { cat "$data/diagnostic.log"; exit 1; }
+if compgen -G "$GPUI_CHECK_DIR/.blackpearl-*.failed" >/dev/null; then
+    echo "The launcher left a startup error file behind." >&2
+    exit 1
+fi
 for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     export GPUI_X11_SCALE_FACTOR
     data="$GPUI_CHECK_DIR/$GPUI_X11_SCALE_FACTOR"
@@ -53,22 +66,24 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     launch
     focus_app
     capture welcome
-    move 596 532; capture hover
+    move 596 536; capture hover
     xdotool mousedown 1; capture pressed
     xdotool mouseup 1; sleep 0.35; capture folders
     click 74 92; capture home
     click 74 134; xdotool type Moon; capture search
     click 74 176; capture library
+    click 741 566; capture invitation
+    xdotool key Escape; sleep 0.35
     click 74 232; capture queues
     click 74 271; capture rooms
     click 32 32; capture folded
     move 64 316; xdotool mousedown 1; move 64 134; sleep 0.25
     xdotool mouseup 1; capture dragged
     click 32 32; click 74 788; capture settings
-    click 480 64; capture downloads
-    click 282 216; click 282 416; click 430 336; capture countdown
-    click 590 64; capture profile
-    click 274 64
+    click 480 72; capture downloads
+    click 282 224; click 282 424; click 430 344; capture countdown
+    click 590 72; capture profile
+    click 274 72
     xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
     capture short
     launch -Stop
@@ -81,7 +96,8 @@ prefs = json.loads(rows.execute("select value from settings where key='follow-se
 assert prefs['enabled'] and prefs['countdown'] and prefs['desktopIcon'], prefs
 assert not rows.execute("select value from settings where key='gpui-follow-desktop'").fetchall()
 screens = list(root.glob('*.png'))
-assert len(screens)==16
+assert len(screens)==17
+assert len({(root/(name+'.png')).read_bytes() for name in ('library','invitation','rooms')})==3
 assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
 assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'Some pages did not change'
 PY
@@ -98,9 +114,9 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     focus_app
     click 74 271; capture grid
     click 315 219; capture movie
-    click 738 260; capture picker
+    click 738 268; capture picker
     click 811 287; capture refusal
-    click 738 260; click 805 325
+    click 738 268; click 805 333
     xdotool type alpha; capture create
     xdotool key Return; sleep 0.35
     xdotool key Escape; sleep 0.35
@@ -112,7 +128,7 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     xdotool key ctrl+f; sleep 0.35
     xdotool type moon; sleep 0.35; capture search
     xdotool key Escape; sleep 0.35
-    click 265 66; capture home
+    click 265 74; capture home
     xdotool windowsize "$wid" "$(scale 980)" "$(scale 600)"
     capture short
     launch -Stop
@@ -195,12 +211,12 @@ launch
 focus_app
 sleep 1
 capture home
-move 338 280; capture resume
-click 514 280; capture details
+move 338 288; capture resume
+click 514 288; capture details
 click 74 232; capture gallery
-click 325 173; capture queue
+click 325 181; capture queue
 # Double-click the second occurrence of the first video, after the gap.
-move 470 554; xdotool click --repeat 2 --delay 100 1
+move 470 562; xdotool click --repeat 2 --delay 100 1
 sleep 1
 move 768 740; xdotool key space; capture queue-player
 # Replacing the binary makes /proc/<pid>/exe end in " (deleted)". The

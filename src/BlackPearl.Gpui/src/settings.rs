@@ -26,7 +26,7 @@ mod playback;
 mod plugins;
 mod preferences;
 mod system;
-mod thread;
+pub(crate) mod thread;
 mod voice;
 pub use accounts::{SubtitleAccount, subtitle_account, tmdb_key};
 use controls::*;
@@ -188,6 +188,9 @@ impl Settings {
                 let mut input = TextInput::new("", theme, cx);
                 if matches!(key, "tmdb" | "key" | "password") {
                     input.set_masked(true, cx);
+                }
+                if matches!(key, "user" | "password" | "key") {
+                    input.set_borderless(true, cx);
                 }
                 input.set_value(value, cx);
                 input
@@ -544,7 +547,7 @@ impl Render for Settings {
             Section::Downloads => self.downloads(cx),
             Section::Profile => self.profile(cx),
             Section::Metadata => self.metadata_page(cx),
-            Section::Playback => self.playback(cx),
+            Section::Playback => self.playback(window, cx),
             Section::Voice => self.voice_page(cx),
             Section::Appearance => self.appearance(cx),
             Section::Updates => self.updates_page(cx),
