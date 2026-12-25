@@ -38,6 +38,74 @@ impl Fixture {
     }
 }
 
+#[cfg(feature = "desktop-interop")]
+#[test]
+#[ignore = "run scripts/check-gpui-interop.py with .NET 10"]
+fn desktop_interop_pair_browse_and_control() -> Result<()> {
+    use crate::interop;
+    assert_eq!(std::env::var("BLACKPEARL_PHONE_LAN").as_deref(), Ok("off"));
+    let root = tempfile::tempdir()?;
+    let db = Library::open(root.path())?;
+    let path = root.path().join("phone.mkv");
+    std::fs::write(&path, interop::movie())?;
+    db.save(&MediaItem {
+        id: "test".into(),
+        kind: "Movie".into(),
+        title: "Harbour".into(),
+        path: path.to_string_lossy().into_owned(),
+        available: true,
+        ..Default::default()
+    })?;
+    db.set_setting("server", &interop::server())?;
+    db.set_setting("phoneRemote", "on")?;
+    let mut phone = Phone::new(db, root.path().to_owned());
+    let state = |playing| {
+        json!({"type":"state","media":true,"title":"Harbour",
+        "playing":playing,"canControl":true,"durationMs":60000,"volume":40})
+    };
+    phone.publish(state(false));
+    let start = Instant::now();
+    let link = loop {
+        if let Ok(link) = phone.pair() {
+            break link;
+        }
+        ensure!(
+            phone.active() && start.elapsed() < Duration::from_secs(10),
+            "{}",
+            phone.status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut peer = interop::Desktop::start("phone", root.path(), &link);
+    let mut actions = Vec::new();
+    while !peer.done() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(70),
+            "Phone test timed out. {}",
+            phone.status()
+        );
+        while let Some(event) = phone.poll() {
+            if let PhoneEvent::Command { action, value } = event {
+                if action == "toggle" {
+                    phone.publish(state(true));
+                }
+                actions.push((action, value));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!phone.pairing());
+    assert_eq!(
+        actions,
+        [
+            ("seek-by".to_owned(), Some(-10000)),
+            ("toggle".to_owned(), None)
+        ]
+    );
+    phone.stop();
+    Ok(())
+}
+
 #[test]
 fn off_creates_no_identity_or_worker() -> Result<()> {
     let dir = tempfile::tempdir()?;

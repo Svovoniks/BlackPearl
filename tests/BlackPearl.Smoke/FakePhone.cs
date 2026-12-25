@@ -157,7 +157,7 @@ sealed class FakePhone : IAsyncDisposable
     // Media links (PHONE-REMOTE.md, "Media links"): extra connections, each with a media channel, signaled on the link.
     string[] servers = [];
     readonly ConcurrentDictionary<int, MediaLink> links = new();
-    public sealed class MediaLink(FakePhone phone, int number)
+    public sealed class MediaLink(FakePhone phone)
     {
         public RtcPeerConnection Peer = null!;
         public IRtcDataChannel Media = null!;
@@ -190,7 +190,7 @@ sealed class FakePhone : IAsyncDisposable
     }
     public MediaLink OpenMediaLink(int number)
     {
-        var link = links[number] = new MediaLink(this, number);
+        var link = links[number] = new MediaLink(this);
         link.Peer = IcePeer.Create(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
         link.Peer.OnLocalDescriptionSafe += (_, d) => Send(new { type = "media-link", link = number, sdp = d.Sdp });
         link.Peer.OnCandidateSafe += (_, c) => Send(new { type = "media-link", link = number, candidate = c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, mid = c.Mid });

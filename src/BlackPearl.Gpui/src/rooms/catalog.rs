@@ -1,7 +1,7 @@
 //! A room offers an immutable snapshot, addressed only by opaque media IDs.
 //! Media paths stay on the owner. Only the public projection below goes on wire.
 use super::{
-    protocol::Wire,
+    protocol::{LibraryActivity, Wire, now_ms},
     session::{Command, Session, Update},
 };
 use crate::{
@@ -811,19 +811,27 @@ impl Catalog {
             }
         }));
     }
+    pub fn activity(&self) -> Option<LibraryActivity> {
+        let (id, name, renewed) = self.lease.as_ref()?;
+        Some(LibraryActivity {
+            peer: id.clone(),
+            name: name.clone(),
+            location: self.location.clone(),
+            query: self.query.clone(),
+            updated_at: now_ms() - renewed.elapsed().as_millis() as i64,
+        })
+    }
     pub fn share(&self) -> Wire {
         let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()) | 2 | 4);
-        if let Some((id, name, _)) = &self.lease {
-            // Scroll position, hover and selection belong to the owner alone.
-            // As in RoomClient.PublishLibrary, omit that view from room broadcasts.
-            msg.with(&json!({"peer":id,"name":name,"location":self.location,"query":self.query,"view":null,"updatedAt":0}))
+        if let Some(activity) = self.activity() {
+            msg.with(&activity)
         } else {
             msg
         }
     }
 }
 impl Session {
-    pub(super) async fn publish_catalog(&self) {
+    pub(super) async fn publish_catalog(&mut self) {
         let msg = self.catalog.share();
         for (_, p) in self
             .peers
@@ -833,6 +841,9 @@ impl Session {
             let _ = p.send(&msg).await;
         }
         self.tell_owner();
+        if self.me.host {
+            self.broadcast_state().await;
+        }
     }
     fn tell_owner(&self) {
         let visitor = self.catalog.lease.as_ref().and_then(|(id, name, _)| {

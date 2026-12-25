@@ -1042,6 +1042,24 @@ impl Session {
                     "host-state" if !self.me.host && self.roster.host() == Some(&id) => {
                         let state: HostState = msg.read()?;
                         if state.current(&self.roster, &id, self.received) {
+                            // Earlier streamers advertised their library only in the snapshot.
+                            if state.features & 4 == 0 {
+                                if state.snapshot.guest_pointers {
+                                    self.catalog.pointers.insert(id.clone());
+                                } else {
+                                    self.catalog.pointers.remove(&id);
+                                }
+                                if self.received == 0
+                                    || self.state.library_browsing
+                                        != state.snapshot.library_browsing
+                                {
+                                    self.update(Update::Sharing(
+                                        id.clone(),
+                                        state.snapshot.library_browsing,
+                                    ))
+                                    .await?;
+                                }
+                            }
                             if self.received == 0 {
                                 self.clock = Clock::new(state.host_now_ms);
                             }
@@ -1106,21 +1124,38 @@ impl Session {
                 self.update(Update::Quality(u32::MAX, note, false)).await?;
             }
         }
-        self.sequence += 1;
-        let wire = Wire::new("host-state").with(&HostState {
-            sequence: self.sequence,
-            host_now_ms: self.clock.now(),
-            snapshot: self.host.state.clone(),
-            epoch: self.roster.epoch,
-            features: 1 | 2 | 4, // receive-rate, catalog-draw and per-member sharing
-        });
         for peer in self.peers.values().filter(|peer| peer.negotiated) {
             if let Some(pipe) = &peer.media {
                 pipe.share(self.local.clone());
             }
+        }
+        self.broadcast_state().await;
+        self.apply(self.host.state.clone()).await
+    }
+
+    pub(super) async fn broadcast_state(&mut self) {
+        // A departing browser can trigger publication while a new roster
+        // is being installed. Wait for discover() before sending that epoch.
+        if self.host.state.epoch != self.roster.epoch
+            || self.host.state.host() != Some(&self.me.peer)
+        {
+            return;
+        }
+        let mut snapshot = self.host.state.clone();
+        snapshot.library_browsing = self.catalog.offers.is_some();
+        snapshot.library_activity = self.catalog.activity();
+        snapshot.guest_pointers = true;
+        self.sequence += 1;
+        let wire = Wire::new("host-state").with(&HostState {
+            sequence: self.sequence,
+            host_now_ms: self.clock.now(),
+            snapshot,
+            epoch: self.roster.epoch,
+            features: 1 | 2 | 4, // receive-rate, catalog-draw and per-member sharing
+        });
+        for peer in self.peers.values().filter(|peer| peer.negotiated) {
             let _ = peer.send(&wire).await;
         }
-        self.apply(self.host.state.clone()).await
     }
     async fn apply(&mut self, state: Snapshot) -> Result<()> {
         let before = self.state.media.as_ref().map(|m| &m.id);

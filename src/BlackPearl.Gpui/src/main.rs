@@ -5,6 +5,8 @@ mod browse;
 mod diagnostics;
 mod handoff;
 mod input;
+#[cfg(all(test, feature = "desktop-interop"))]
+mod interop;
 mod library;
 mod lookup;
 mod media_tools;

@@ -170,6 +170,115 @@ impl Client {
     }
 }
 
+#[cfg(feature = "desktop-interop")]
+#[tokio::test]
+#[ignore = "run scripts/check-gpui-interop.py with .NET 10"]
+async fn desktop_interop_stream_and_switch_roles() {
+    use crate::interop;
+    timeout(Duration::from_secs(70), async {
+        let scratch = tempfile::tempdir().unwrap();
+        let address = interop::server();
+        let (tx, updates) = async_channel::bounded(128);
+        let request = start(
+            Entry {
+                cache_dir: scratch.path().to_owned(),
+                address: address.clone(),
+                room: None,
+                key: None,
+                room_name: Some("Interop".to_owned()),
+                name: "Rust".to_owned(),
+                quality: "original",
+                controls: true,
+                last: None,
+            },
+            tx,
+        );
+        let client = Client { request, updates };
+        let Update::Joined(me) = client.next().await else {
+            panic!("Missing welcome")
+        };
+        assert!(me.host && me.owner);
+        client.until(|s| s.host() == Some(&me.peer)).await;
+        let path = scratch.path().join("rust.mkv");
+        std::fs::write(&path, interop::movie()).unwrap();
+        client
+            .send(Command::Start(
+                path.to_string_lossy().into_owned(),
+                "From Rust".into(),
+                0,
+            ))
+            .await;
+        assert_eq!(std::path::PathBuf::from(client.opened().await), path);
+        client
+            .send(Command::Share(Some(Offers::new(vec![
+                crate::library::MediaItem {
+                    id: "harbour".into(),
+                    title: "Harbour".into(),
+                    kind: "Movie".into(),
+                    path: path.to_string_lossy().into_owned(),
+                    available: true,
+                    ..Default::default()
+                },
+            ]))))
+            .await;
+        let mut desktop = interop::Desktop::start("room", scratch.path(), &me.room);
+        let room = client
+            .until(|s| s.people.len() == 2 && s.media.is_some())
+            .await;
+        let subtitle = scratch.path().join("transcript.srt");
+        std::fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:01,000\nПорт\n").unwrap();
+        client
+            .send(Command::Subtitle(room.media.unwrap().id, subtitle))
+            .await;
+        client
+            .send(Command::Send(Wire::new("queue").with(&["Harbour", "Tide"])))
+            .await;
+        let online = presence(vec![(address.clone(), me.room.clone())]).await;
+        assert_eq!(online[&format!("{address}#{}", me.room)].people.len(), 2);
+        client
+            .until(|s| {
+                s.playback
+                    .as_ref()
+                    .is_some_and(|p| p.position_ms == 4200 && !p.playing)
+            })
+            .await;
+        let (source, media) = loop {
+            if let Update::Open(source, media, ..) = client.next().await {
+                break (source, media);
+            }
+        };
+        assert_eq!(media.title, "From desktop");
+        assert!(source.starts_with("http://127.0.0.1:"));
+        let response = http()
+            .unwrap()
+            .get(source)
+            .header("Range", "bytes=333-215555")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        let bytes = response.bytes().await.unwrap();
+        let expected: Vec<_> = (333..=215555).map(|i| (i % 239) as u8).collect();
+        assert_eq!(bytes.len(), expected.len());
+        assert!(
+            bytes.as_ref() == expected.as_slice(),
+            "Rust received different media bytes"
+        );
+        client
+            .send(Command::Send(Wire::new("playback").with(&Playback {
+                media_id: media.id,
+                position_ms: 5600,
+                playing: false,
+                seek: true,
+                ..Default::default()
+            })))
+            .await;
+        desktop.finish().await;
+    })
+    .await
+    .expect("Desktop room test timed out");
+}
+
 #[tokio::test]
 async fn two_clients_stream_seek_and_change_roles() {
     timeout(Duration::from_secs(35), async {
@@ -279,6 +388,8 @@ async fn two_clients_stream_seek_and_change_roles() {
                 break;
             }
         }
+        let shared = bob.until(|s| s.library_browsing).await;
+        assert!(shared.guest_pointers && shared.library_activity.is_none());
         // A shared flag alone never grants access to playback or artwork.
         for command in [
             Wire::new("catalog-watch").to("video-id"),
@@ -301,6 +412,10 @@ async fn two_clients_stream_seek_and_change_roles() {
                 .with(&Browse::default()),
         ))
         .await;
+        let browsing = bob.until(|s| s.library_activity.is_some()).await;
+        let activity = browsing.library_activity.unwrap();
+        assert_eq!(activity.peer, BOB);
+        assert!(activity.updated_at > 0);
         loop {
             if let Update::Catalog(_, response) = bob.next().await {
                 assert_eq!(response.kind, "catalog-page");
@@ -433,6 +548,8 @@ async fn two_clients_stream_seek_and_change_roles() {
                 break;
             }
         }
+        bob.until(|s| s.library_browsing && s.library_activity.is_none())
+            .await;
         bob.send(Command::Catalog(
             ALICE.into(),
             Wire::new("catalog-browse")
@@ -466,6 +583,8 @@ async fn two_clients_stream_seek_and_change_roles() {
                 break;
             }
         }
+        bob.until(|s| !s.library_browsing && s.library_activity.is_none())
+            .await;
         assert!(source.starts_with("http://127.0.0.1:"));
         let client = http().unwrap();
         let resp = client

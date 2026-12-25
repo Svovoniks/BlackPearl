@@ -1,6 +1,59 @@
 use super::*;
 use std::fs;
 
+#[cfg(feature = "desktop-interop")]
+#[tokio::test]
+#[ignore = "run scripts/check-gpui-interop.py with .NET 10"]
+async fn desktop_interop_library_round_trip() -> Result<()> {
+    use crate::interop::Desktop;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    Desktop::start("seed", root, "").finish().await;
+    let original = root.join("original");
+    let imported = root.join("imported");
+    let before = fs::read(original.join("library.db"))?;
+    assert_eq!(import_profile(&original, &imported, &[])?, 4);
+    let library = Library::open(&imported)?;
+    assert_eq!(Path::new(&library.folders()?[0].path), root.join("videos"));
+    let mut rows: HashMap<_, _> = library
+        .all()?
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    assert_eq!(rows.len(), 4);
+    let mut film = rows.remove("film").unwrap();
+    assert_eq!(film.shown_title(), "Гавань");
+    assert_eq!(film.position_ms, 90876);
+    assert_eq!(film.runtime_minutes, Some(95));
+    assert_eq!(
+        film.poster.as_deref().map(Path::new),
+        Some(imported.join("posters/cover.png").as_path())
+    );
+    assert_eq!(rows["song"].artist.as_deref(), Some("Quartet"));
+    assert_eq!(rows["ep1"].position_ms, 54321);
+    assert!(rows["ep1"].watched);
+    assert_eq!(rows["ep1"].show_key(), rows["ep2"].show_key());
+    assert_eq!(rows["ep2"].season_title.as_deref(), Some("First"));
+    assert_eq!(rows["ep2"].provider_id("tvmaze").as_deref(), Some("123"));
+    film.overview = Some("New overview".into());
+    library.save(&film)?;
+    let mut episode = rows.remove("ep2").unwrap();
+    episode.episode_title = Some("Finale".into());
+    library.save(&episode)?;
+    library.mark_watched("ep2", true)?;
+    library.save_progress("film", 102030, 5700000, false)?;
+    let mut queues = library.queues()?;
+    assert_eq!(queues[0].media_ids, ["ep2", "film", "ep2"]);
+    queues[0].media_ids.push("ep1".into());
+    library.set_queues(&queues)?;
+    Desktop::start("verify", root, "").finish().await;
+    assert!(
+        fs::read(original.join("library.db"))? == before,
+        "Changed the original library"
+    );
+    Ok(())
+}
+
 struct Fixture {
     _scratch: tempfile::TempDir,
     folder: PathBuf,

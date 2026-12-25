@@ -306,6 +306,18 @@ impl Playback {
     }
 }
 
+// The owner's detailed view and cursor are private to the browsing session.
+// Only the public activity goes to other members, on either wire message.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LibraryActivity {
+    pub peer: String,
+    pub name: String,
+    pub location: String,
+    pub query: String,
+    pub updated_at: i64,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
@@ -315,6 +327,11 @@ pub(super) struct Snapshot {
     pub playback: Option<Playback>,
     #[serde(default)]
     pub shared_controls: bool,
+    #[serde(default)]
+    pub library_browsing: bool,
+    pub library_activity: Option<LibraryActivity>,
+    #[serde(default)]
+    pub guest_pointers: bool,
     pub admitted_guests: Option<Vec<Member>>,
     pub removed: Option<Vec<Member>>,
     #[serde(default)]

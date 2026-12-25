@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/BlackPearl.Core/BlackPearl.Core.csproj" />
+    <!-- Use the same phone peer as the WPF checks without the Windows player. -->
+    <Compile Include="../BlackPearl.Smoke/FakePhone.cs" Link="FakePhone.cs" />
+    <Compile Include="../../src/BlackPearl.Core/IcePeer.cs" Link="IcePeer.cs" />
+  </ItemGroup>
+</Project>
