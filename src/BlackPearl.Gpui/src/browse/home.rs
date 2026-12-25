@@ -1,6 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::cmp::Reverse;
+use std::{cmp::Reverse, sync::Arc};
 
 pub(super) const MYSTERY: [&[&str]; 3] = [
     &["anything", "a movie", "a show", "an anime"],
@@ -56,6 +56,63 @@ pub(super) struct Home {
     pub fixed: bool,
     pick: Option<String>,
     can_draw: bool,
+    mystery_art: RefCell<Option<MysteryArt>>,
+}
+
+// Keep the glow separate so it stretches with the panel while the deck stays
+// the same size. GPUI caches these SVGs and rasterizes them off the UI thread.
+struct MysteryArt {
+    theme: Theme,
+    glow: Arc<gpui::Image>,
+    backs: Arc<gpui::Image>,
+}
+
+impl MysteryArt {
+    fn new(theme: Theme) -> Self {
+        let accent = u32::from(theme.accent.to_rgb()) >> 8;
+        let soft = u32::from(theme.accent_soft.to_rgb()) >> 8;
+        let svg = |doc: String| {
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Svg,
+                doc.into_bytes(),
+            ))
+        };
+        let glow = svg(format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="100">
+            <defs><radialGradient id="light" gradientTransform="translate(.82 .5) scale(.4 .8)" cx="0" cy="0" r="1">
+                <stop offset="0" stop-color="#{accent:06x}" stop-opacity=".22"/>
+                <stop offset="1" stop-color="#{accent:06x}" stop-opacity="0"/>
+            </radialGradient></defs>
+            <rect width="320" height="100" fill="url(#light)"/>
+        </svg>"##
+        ));
+        // MainWindow.xaml: rotate each 128 × 190 card around its bottom
+        // midpoint. The extra area around the deck is for SoftShadow.Card.
+        let backs = svg(format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="420" height="274" viewBox="-60 -30 420 274">
+            <defs>
+                <filter id="shadow" x="-25%" y="-20%" width="150%" height="140%">
+                    <feGaussianBlur stdDeviation="8"/>
+                </filter>
+                <linearGradient id="stripes" gradientUnits="userSpaceOnUse" x1="1" y1="1" x2="14" y2="14" spreadMethod="repeat">
+                    <stop offset="0" stop-opacity="0"/>
+                    <stop offset=".5" stop-opacity="0"/>
+                    <stop offset=".5" stop-color="#{accent:06x}" stop-opacity=".122"/>
+                    <stop offset="1" stop-color="#{accent:06x}" stop-opacity=".122"/>
+                </linearGradient>
+                <g id="back">
+                    <rect y="6" width="128" height="190" rx="11" opacity=".35" filter="url(#shadow)"/>
+                    <rect x=".5" y=".5" width="127" height="189" rx="11" fill="#{soft:06x}" stroke="#{accent:06x}" stroke-opacity=".35"/>
+                    <rect x="1" y="1" width="126" height="188" rx="10" fill="url(#stripes)"/>
+                    <text x="64" y="113" text-anchor="middle" font-family="Segoe UI, Noto Sans, sans-serif" font-size="46" font-weight="bold" fill="#{accent:06x}" opacity=".55">?</text>
+                </g>
+            </defs>
+            <use xlink:href="#back" transform="translate(8 8) rotate(-11 64 190)"/>
+            <use xlink:href="#back" transform="translate(164 8) rotate(11 64 190)"/>
+        </svg>"##
+        ));
+        Self { theme, glow, backs }
+    }
 }
 
 impl Home {
@@ -266,8 +323,11 @@ impl Browse {
         let t = self.theme;
         let mut page = col().w_full().pr(px(8.)).pb(px(16.));
         if self.db.items.is_empty() {
-            page = page
-                .child(text("Add a folder to find something to watch.", 14., t.muted).mb(px(14.)));
+            page = page.child(
+                text("Add a folder to find something to watch.", 14., t.muted)
+                    .line_height(px(21.))
+                    .mb(px(14.)),
+            );
         }
         if let Some(&i) = self.home.continuing.first() {
             page = page.child(self.hero(i, window, cx));
@@ -277,7 +337,7 @@ impl Browse {
             } else {
                 "Your unfinished movies and shows will appear here once you start watching."
             };
-            page = page.child(text(intro, 14., t.muted).mb(px(22.)));
+            page = page.child(text(intro, 14., t.muted).line_height(px(21.)).mb(px(22.)));
         }
         if self.home.continuing.len() > 1 {
             page = page.child(self.strip(cx));
@@ -326,16 +386,21 @@ impl Browse {
             row()
                 .mb(px(16.))
                 .flex_wrap()
-                .child(semibold("Recommended for you", 22., t.ink))
+                .items_end()
+                .child(semibold("Recommended for you", 22., t.ink).line_height(px(29.)))
                 .child(space())
-                .child(text("From your library, not started yet", 12., t.muted)),
+                .child(text("From your library, not started yet", 12., t.muted).mb(px(3.))),
         );
         if self.home.rows.iter().all(Vec::is_empty) {
-            page = page.child(text(
-                "Everything here has been started. Try a mystery pick or browse your library.",
-                14.,
-                t.muted,
-            ));
+            page = page.child(
+                text(
+                    "Everything here has been started. Try a mystery pick or browse your library.",
+                    14.,
+                    t.muted,
+                )
+                .line_height(px(21.))
+                .mb(px(16.)),
+            );
         }
         for (n, indices) in self.home.rows.iter().enumerate() {
             let Some(&spot) = indices.first() else {
@@ -706,10 +771,12 @@ impl Browse {
         let t = self.theme;
         let pick = self.home.pick.as_deref().and_then(|id| self.db.title(id));
         let populated = !self.home.seen.is_empty() || !self.home.unseen.is_empty();
-        let mut prompt = col()
-            .flex_1()
-            .min_w_0()
-            .child(serif("Can't decide?", 30., t.ink).font_weight(FontWeight::SEMIBOLD));
+        let mut prompt = col().flex_1().min_w_0().child(
+            serif("Can't decide?", 30., t.ink)
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(38.))
+                .mb(px(14.)),
+        );
         if populated {
             let size = if self.width < 700. { 21. } else { 25. };
             let blank = |i: usize| {
@@ -736,7 +803,6 @@ impl Browse {
             prompt = prompt
                 .child(
                     row()
-                        .mt(px(14.))
                         .gap(px(8.))
                         .flex_wrap()
                         .child(
@@ -760,21 +826,24 @@ impl Browse {
             .flex_wrap()
             .gap(px(8.))
             .mt(px(18.))
+            .mb(px(8.))
             .child(
                 primary("mystery-play", t)
                     .px(px(20.))
-                    .child(icon(0xf5b0, 14., t.accent))
+                    .gap(px(9.))
+                    .child(icon(0xf5b0, 12., t.accent))
                     .child("Play")
                     .when_some(pick, |s, pick| {
                         s.on_click(self.emit(self.play_pick(pick), cx))
                     })
                     .when(pick.is_none(), |s| {
-                        s.opacity(0.45).cursor(gpui::CursorStyle::Arrow)
+                        s.opacity(0.4).cursor(gpui::CursorStyle::Arrow)
                     }),
             )
             .child(
                 control("redraw", t)
-                    .child(icon(0xe72c, 14., t.ink))
+                    .gap(px(9.))
+                    .child(icon(0xe72c, 13., t.ink))
                     .child("Draw another")
                     .when(self.home.can_draw, |s| {
                         s.on_click(cx.listener(|this, _, _, cx| {
@@ -783,14 +852,16 @@ impl Browse {
                         }))
                     })
                     .when(!self.home.can_draw, |s| {
-                        s.opacity(0.45).cursor(gpui::CursorStyle::Arrow)
+                        s.opacity(0.4).cursor(gpui::CursorStyle::Arrow)
                     }),
             )
             .when(self.home.fixed, |s| {
                 s.child(
                     quiet("random-again", t)
                         .text_color(t.accent)
-                        .child(icon(0xe72c, 13., t.accent))
+                        .px(px(12.))
+                        .gap(px(9.))
+                        .child(icon(0xe8b1, 13., t.accent))
                         .child("Random again")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.home.fixed = false;
@@ -807,33 +878,19 @@ impl Browse {
             .flex_none()
             .mt(px(6.))
             .items_start();
-        // Draw the two backs in the same 300 × 214 deck as the poster. The
-        // pivot is the middle of each card's bottom edge, not its centre.
-        for sign in [-1., 1.] {
-            let angle = sign * 11.;
-            let shift = sign * 78.;
-            let transform = format!("translate({shift} 8) rotate({angle} 150 190)");
-            let layer = |body: &str, color: Hsla| {
-                let svg = format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="376" height="222" viewBox="-38 -4 376 222"><g transform="{transform}">{body}</g></svg>"#
-                );
-                gpui::svg()
-                    .data(svg.as_bytes())
-                    .absolute()
-                    .left(px(-38.))
-                    .top(px(-4.))
-                    .w(px(376.))
-                    .h(px(222.))
-                    .text_color(color)
-            };
-            let fill = r#"<rect x="86" y="0" width="128" height="190" rx="11"/>"#;
-            let edges = r#"<rect x="86.5" y="0.5" width="127" height="189" rx="11" fill="none" stroke="black"/><rect x="93" y="7" width="114" height="176" rx="7" fill="none" stroke="black"/>"#;
-            let mark = r#"<path d="M131 80 C131 56 170 55 170 79 C170 96 150 95 150 111" fill="none" stroke="black" stroke-width="6" stroke-linecap="round"/><circle cx="150" cy="127" r="4.5"/>"#;
-            cards = cards
-                .child(layer(fill, t.accent_soft))
-                .child(layer(edges, t.accent.opacity(0.38)))
-                .child(layer(mark, t.accent.opacity(0.74)));
+        let mut art = self.home.mystery_art.borrow_mut();
+        if art.as_ref().is_some_and(|a| a.theme != t) {
+            *art = None;
         }
+        let art = art.get_or_insert_with(|| MysteryArt::new(t));
+        cards = cards.child(
+            img(art.backs.clone())
+                .absolute()
+                .left(px(-60.))
+                .top(px(-30.))
+                .w(px(420.))
+                .h(px(274.)),
+        );
         let mut title = String::new();
         let mut caption = String::new();
         if let Some(c) = pick {
@@ -893,6 +950,16 @@ impl Browse {
             .flex_none()
             .rounded(px(20.))
             .bg(t.surface)
+            .shadow(t.slab())
+            .overflow_hidden()
+            .child(
+                img(art.glow.clone())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+                    .rounded(px(20.)),
+            )
             .pl(px(30.))
             .pt(px(26.))
             .pr(px(40.))
@@ -993,4 +1060,28 @@ impl Browse {
         )
         .on_click(cx.listener(open))
     }
+}
+
+#[test]
+fn mystery_deck_renders_stripes_question_marks_and_glow() {
+    let art = MysteryArt::new(Theme::new("sage", false));
+    let renderer = gpui::SvgRenderer::new(Arc::new(()));
+    let deck = renderer.render_single_frame(&art.backs.bytes, 1.).unwrap();
+    let glow = renderer.render_single_frame(&art.glow.bytes, 1.).unwrap();
+    let channel =
+        |image: &gpui::RenderImage, logical_width: usize, x: usize, y: usize, index: usize| {
+            let width = image.size(0).width.0 as usize;
+            let scale = width / logical_width;
+            image.as_bytes(0).unwrap()[4 * (y * width + x) * scale + index]
+        };
+    // On sage the green channel rises from 51 on the back, to 70 on
+    // stripes, to >130 on the bold mark. Sample well inside each card.
+    for center in [114, 306] {
+        let green = |x, y| channel(&deck, 420, x, y, 1);
+        assert!((center - 32..center + 32).any(|x| green(x, 90) == 51));
+        assert!((center - 32..center + 32).any(|x| (68..=72).contains(&green(x, 90))));
+        assert!((center - 16..center + 16).any(|x| (114..160).any(|y| green(x, y) > 130)));
+    }
+    assert!(channel(&glow, 320, 262, 50, 3) >= 54);
+    assert_eq!(channel(&glow, 320, 100, 50, 3), 0);
 }

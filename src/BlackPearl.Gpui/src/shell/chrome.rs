@@ -88,11 +88,20 @@ fn keyboard_focus(color: Hsla) -> impl FnOnce(StyleRefinement) -> StyleRefinemen
 // The WPF page name and rail brand share a baseline 36 DIPs from the
 // window top. GPUI centers the font metrics in each line box. Use those
 // metrics so both sizes land on that baseline, including fallback fonts.
-fn display_baseline(cx: &App, size: f32, height: f32) -> Pixels {
-    let mut font = gpui::font(DISPLAY_FONT);
-    font.weight = FontWeight::SEMIBOLD;
-    let text = cx.text_system();
-    text.baseline_offset(text.resolve_font(&font), px(size), px(height))
+fn display_baseline(window: &Window, size: f32, height: f32) -> Pixels {
+    // Use the line metrics that GPUI paints. The raw font descent can be
+    // negative, whereas the shaped line reports a positive distance.
+    let style = TextStyle {
+        font_family: DISPLAY_FONT.into(),
+        font_weight: FontWeight::SEMIBOLD,
+        ..Default::default()
+    };
+    let sample = "BlackPearl";
+    let line =
+        window
+            .text_system()
+            .layout_line(sample, px(size), &[style.to_run(sample.len())], None);
+    (px(height) + line.ascent - line.descent) / 2.
 }
 
 impl Shell {
@@ -306,7 +315,7 @@ impl Shell {
                                 .relative()
                                 .top(
                                     px(36. - 12. - (40. - 28.) / 2.)
-                                        - display_baseline(cx, 21., 28.),
+                                        - display_baseline(window, 21., 28.),
                                 )
                                 .font_family(DISPLAY_FONT)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -452,7 +461,7 @@ impl Shell {
         bar
     }
 
-    fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn welcome(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let mut actions = div()
             .flex()
@@ -492,15 +501,15 @@ impl Shell {
         }
         div().size_full().flex().flex_col().items_center().justify_center()
             .child(img(self.logo.clone()).size(px(72.)).mb(px(24.)))
-            .child(div().relative().top(px(32.) - display_baseline(cx, 36., 46.)).font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
+            .child(div().relative().top(px(32.) - display_baseline(window, 36., 46.)).font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
             .child(div().max_w(px(560.)).mt(px(10.)).mb(px(28.)).text_size(px(15.)).line_height(px(21.)).text_color(t.muted).text_center()
                 .child("Add your videos or join a friend. Only whoever plays a video needs its file."))
             .child(actions)
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
-            Page::Welcome => self.welcome(cx).into_any_element(),
+            Page::Welcome => self.welcome(window, cx).into_any_element(),
             Page::Browse(_) => self.browse.clone().into_any_element(),
             Page::Rooms => self.rooms.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
@@ -542,7 +551,7 @@ impl Shell {
     fn layout(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         if self.page == Page::Player {
-            return div().size_full().child(self.content(cx));
+            return div().size_full().child(self.content(window, cx));
         }
         let fold = self.rail.folding.value(window);
         let width = 212. - 148. * fold;
@@ -566,14 +575,14 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(self.content(cx)),
+                    .child(self.content(window, cx)),
             )
             .when(self.page != Page::Welcome, |d| {
                 d.child(
                     div()
                         .absolute()
                         .left(px(28.))
-                        .top(px(36.) - display_baseline(cx, 32., 40.))
+                        .top(px(36.) - display_baseline(window, 32., 40.))
                         .right(px(160.))
                         .truncate()
                         .font_family(DISPLAY_FONT)

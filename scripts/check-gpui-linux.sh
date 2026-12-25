@@ -88,7 +88,7 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     capture short
     launch -Stop
     python3 - "$data" <<'PY'
-import hashlib, json, pathlib, sqlite3, sys
+import hashlib, json, pathlib, sqlite3, struct, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 rows = sqlite3.connect(root / 'library.db')
 assert rows.execute("select value from settings where key='railCollapsed'").fetchone()==('false',)
@@ -97,6 +97,23 @@ assert prefs['enabled'] and prefs['countdown'] and prefs['desktopIcon'], prefs
 assert not rows.execute("select value from settings where key='gpui-follow-desktop'").fetchall()
 screens = list(root.glob('*.png'))
 assert len(screens)==17
+# WPF paints the brand and page heading on the same 36 DIP baseline.
+# Sample the letters without descenders. Fallback fonts and hinting can
+# move the final row of ink one physical pixel either way.
+scale = float(root.name)
+screen = root / 'library.png'
+width = struct.unpack('>I', screen.read_bytes()[16:20])[0]
+rgb = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(screen),
+                               '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+def ink_bottom(left, right):
+    for y in reversed(range(round(49 * scale))):
+        for x in range(round(left * scale), round(right * scale)):
+            offset = 3 * (width * y + x)
+            if min(rgb[offset:offset + 3]) > 155:
+                return y + 1
+    raise AssertionError(f'Missing header text in {screen}')
+bottoms = (ink_bottom(90, 166), ink_bottom(237, 311))
+assert all(abs(y - round(36 * scale)) <= 1 for y in bottoms), (screen, bottoms)
 assert len({(root/(name+'.png')).read_bytes() for name in ('library','invitation','rooms')})==3
 assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
 assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'Some pages did not change'
