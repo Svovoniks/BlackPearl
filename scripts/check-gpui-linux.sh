@@ -24,7 +24,15 @@ fi
 : "${GPUI_CHECK_DIR:?Missing test directory}"
 xcompmgr -n >"$GPUI_CHECK_DIR/compositor.log" 2>&1 &
 compositor=$!
-launch() { pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui -Exe "$GPUI_CHECK_DIR/blackpearl" -Data "$data" "$@"; }
+launch() {
+    pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui -Exe "$GPUI_CHECK_DIR/blackpearl" -Data "$data" "$@" || return $?
+    # The launcher runs in a separate process. It can observe a process
+    # exit without seeing its exit code. Only clean shutdown clears this file.
+    if [[ ${1:-} == -Stop ]] && compgen -G "$GPUI_CHECK_DIR/.blackpearl-*.ready" >/dev/null; then
+        echo "The preview exited before playback shutdown finished." >&2
+        return 1
+    fi
+}
 finish() {
     launch -Stop
     kill "$compositor" 2>/dev/null || true

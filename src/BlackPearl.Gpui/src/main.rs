@@ -174,12 +174,17 @@ impl Options {
 
 fn main() -> Result<()> {
     let result = run();
-    if let Err(error) = &result
-        && env::var_os("BLACKPEARL_DEV_LAUNCH").as_deref() == Some(std::ffi::OsStr::new("1"))
+    player::finish_shutdown();
+    if env::var_os("BLACKPEARL_DEV_LAUNCH").as_deref() == Some(std::ffi::OsStr::new("1"))
         && let Ok(exe) = env::current_exe()
     {
-        let file = exe.with_file_name(format!(".blackpearl-{}.failed", std::process::id()));
-        let _ = std::fs::write(file, format!("{error:#}"));
+        // Keep the launch marker through native decoder/driver teardown.
+        let ready = exe.with_file_name(format!(".blackpearl-{}.ready", std::process::id()));
+        let _ = std::fs::remove_file(ready);
+        if let Err(error) = &result {
+            let file = exe.with_file_name(format!(".blackpearl-{}.failed", std::process::id()));
+            let _ = std::fs::write(file, format!("{error:#}"));
+        }
     }
     result
 }

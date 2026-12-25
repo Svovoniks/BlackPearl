@@ -15,6 +15,7 @@ use gpui::{
     WindowOptions, prelude::*, px, size,
 };
 use languages::Preferences;
+pub(crate) use native::finish_shutdown;
 use native::{Command, Playback, Session};
 use std::{
     path::PathBuf,

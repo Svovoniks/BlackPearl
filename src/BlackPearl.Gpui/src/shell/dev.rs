@@ -12,11 +12,6 @@ pub(super) fn listen(window: &mut Window, cx: &mut Context<Shell>) {
     let Some(folder) = exe.parent() else { return };
     let ready = folder.join(format!(".blackpearl-{}.ready", std::process::id()));
     let stop = ready.with_extension("stop");
-    let cleanup = ready.clone();
-    cx.on_release(move |_, _| {
-        let _ = std::fs::remove_file(cleanup);
-    })
-    .detach();
     window.on_next_frame(move |_, _| {
         if let Err(e) = std::fs::write(ready, b"ready") {
             eprintln!("Cannot signal the launcher: {e}");

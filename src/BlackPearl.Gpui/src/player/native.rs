@@ -217,8 +217,21 @@ impl Output {
 pub struct Session {
     tx: Sender<Command>,
     output: Arc<Output>,
-    worker: thread::JoinHandle<()>,
+    worker: Option<thread::JoinHandle<()>>,
 }
+
+// Changing files must not wait for a demuxer or audio driver. Keep the
+// outstanding joins until the windows have closed. Otherwise process exit
+// can unload a video driver while mpv_terminate_destroy is still inside it.
+static RETIRING: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub(crate) fn finish_shutdown() {
+    let retiring = std::mem::take(&mut *RETIRING.lock().unwrap());
+    for worker in retiring {
+        let _ = worker.join();
+    }
+}
+
 impl Session {
     pub fn start(options: Options) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -239,7 +252,11 @@ impl Session {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { tx, output, worker })
+        Ok(Self {
+            tx,
+            output,
+            worker: Some(worker),
+        })
     }
     pub fn resize(&self, w: u32, h: u32) {
         self.output.resize(w, h);
@@ -251,13 +268,19 @@ impl Session {
         std::mem::take(&mut *self.output.inbox.lock().unwrap())
     }
     pub fn finished(&self) -> bool {
-        self.worker.is_finished()
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        // Never wait for potentially slow demuxer or audio device shutdown on the UI.
         self.send(Command::Stop);
+        let mut retiring = RETIRING.lock().unwrap();
+        retiring.retain(|worker| !worker.is_finished());
+        if let Some(worker) = self.worker.take() {
+            retiring.push(worker);
+        }
     }
 }
 
@@ -810,8 +833,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|x| !x.ended && !x.paused && x.position < 1000)
         });
-        s.send(Command::Stop);
-        wait(&s, "shutdown", |_| s.finished());
+        let output = Arc::downgrade(&s.output);
+        drop(s);
+        finish_shutdown();
+        assert!(
+            output.upgrade().is_none(),
+            "media thread still owns the output"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
