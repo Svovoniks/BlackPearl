@@ -827,7 +827,6 @@ public sealed partial class PhoneRemoteHost : IDisposable
         {
             if (state == rtcState.RTC_CONNECTED && connection.TryGetSelectedCandidatePair(out var pair))
             {
-                session.LocalPeer = HomeAddress(pair.RemoteCandidate, viaLan && options.Lan?.LoopbackOnly == true);
                 session.Routed = true;
                 session.Relayed = pair.LocalCandidate?.Contains("typ relay") == true || pair.RemoteCandidate?.Contains("typ relay") == true;
             }
@@ -991,7 +990,8 @@ public sealed partial class PhoneRemoteHost : IDisposable
     private void Receive(string sessionKey, PhoneRemoteSession session, JsonElement message)
     {
         var kind = Text(message, "type");
-        // A data channel can open just before the native connected callback reports its route.
+        // Resolve local interfaces only for TV operations. A scan during RTC_CONNECTED delays route
+        // diagnostics and can leave an ordinary phone greeted before its connected stage is recorded.
         if ((session.Television || kind?.StartsWith("tv-", StringComparison.Ordinal) == true)
             && session.LocalPeer == null && session.Peer.TryGetSelectedCandidatePair(out var route))
         {

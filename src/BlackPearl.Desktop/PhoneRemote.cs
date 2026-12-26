@@ -359,14 +359,16 @@ public partial class MainWindow
         var phones = remote?.Phones ?? new LibraryPhoneStore(library).Load();
         var connected = remote?.Connected.Select(s => (s.PhoneId, s.Relayed)).ToArray() ?? [];
         if (force) RefreshPhoneFirewall(soon: true);
+        var addresses = remote?.Lan is { State: "listening", LoopbackOnly: false }
+            ? PhoneRemoteProtocol.CachedLanAddresses() : Array.Empty<string>();
         var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, claimed = OpenFileHandoff.Claimed, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
-            tvUpdates = phones.Where(p => p.Television).Select(p => remote?.TvUpdateStatus(p.Id)), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
+            addresses, tvUpdates = phones.Where(p => p.Television).Select(p => remote?.TvUpdateStatus(p.Id)), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
         if (!force && key == phoneRemoteKey) return;
         phoneRemoteKey = key;
-        PhoneRemoteContent.Content = PhoneRemotePanel(remote, phones, connected);
+        PhoneRemoteContent.Content = PhoneRemotePanel(remote, phones, connected, addresses);
     }
 
-    private FrameworkElement PhoneRemotePanel(PhoneRemoteHost? remote, IReadOnlyList<PairedPhone> phones, (string PhoneId, bool Relayed)[] connected)
+    private FrameworkElement PhoneRemotePanel(PhoneRemoteHost? remote, IReadOnlyList<PairedPhone> phones, (string PhoneId, bool Relayed)[] connected, string[] addresses)
     {
         var page = new StackPanel();
         TextBlock Line(string text, bool muted = true, double size = 13)
@@ -420,12 +422,13 @@ public partial class MainWindow
         AutomationProperties.SetLiveSetting(statusLine, AutomationLiveSetting.Polite);
         status.Children.Add(statusLine);
         main.Children.Add(status);
-        if (enabled && remote?.Lan is { } lan) main.Children.Add(PhoneHomeNetwork(lan, phoneFirewall, lan is { State: "listening", LoopbackOnly: false } ? PhoneRemoteProtocol.CachedLanAddresses().FirstOrDefault() : null));
+        if (enabled && remote?.Lan is { } lan) main.Children.Add(PhoneHomeNetwork(lan, phoneFirewall, addresses.FirstOrDefault()));
 
-        if (remote?.Lan is { State: "listening", Port: { } port } listener)
+        var address = addresses.FirstOrDefault(a => System.Net.IPAddress.TryParse(a, out var ip)
+            && ip.GetAddressBytes() is [10, _, _, _] or [192, 168, _, _] or [172, >= 16 and <= 31, _, _]);
+        if (remote?.Lan is { State: "listening", LoopbackOnly: false, Port: { } port } && address != null)
         {
             var tv = Card("Samsung TV");
-            var address = listener.LoopbackOnly ? "127.0.0.1" : PhoneRemoteProtocol.CachedLanAddresses().FirstOrDefault();
             tv.Children.Add(Line($"Open BlackPearl on the TV and enter {address}:{port}. Scan the TV code in Mobile → Play on → Pair a TV, or enter the code below."));
             var code = new TextBox { MaxLength = 48, Margin = new Thickness(0, 8, 0, 8) };
             AutomationProperties.SetName(code, "TV pairing code");
@@ -441,6 +444,12 @@ public partial class MainWindow
             tv.Children.Add(enroll);
             tv.Children.Add(result);
             main.Children.Add(Line("TV pairing and control are available below on this network."));
+        }
+        else if (enabled)
+        {
+            Card("Samsung TV").Children.Add(Line(remote?.Lan?.LoopbackOnly == true
+                ? "This build listens only on this PC. Enable home-network access to pair a TV."
+                : "Connect the PC to a private home network and wait for the phone remote to start listening to pair a TV."));
         }
         var list = Card("Paired phones and TVs");
         if (phones.Count == 0) list.Children.Add(Line("No phones yet. Choose Pair a phone and scan the code with BlackPearl Mobile."));

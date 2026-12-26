@@ -42,6 +42,7 @@ static class PhoneLanFixture
         check(await controller.Opened(), "the phone connects for TV control");
         controller.Send(hello);
         await controller.Welcome.WaitAsync(TimeSpan.FromSeconds(5));
+        check(host.Connected.Single().LocalPeer == null, "an ordinary phone does not scan interfaces for TV access at startup");
         var code = PhoneRemoteProtocol.NewHex(16);
         var enroll = new { type = "tv-enroll", request = 1, code };
         controller.Send(enroll);
