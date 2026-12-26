@@ -171,6 +171,28 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    /// A season edit targets one tracked show, including one with only a
+    /// title card or locked files. Do not expire or scan unrelated titles.
+    pub fn tracked(db: &mut Connection, key: &str, options: &Options) -> Result<Self> {
+        let tx = db.transaction()?;
+        let mut entries = store::read_show(&tx, key)?;
+        entries.retain(|i| !i.is_music() && !i.is_extra && i.extra_of.is_none() && !i.is_bonus);
+        ensure!(
+            !entries.is_empty(),
+            "This show is no longer in the library."
+        );
+        entries.sort_by_key(|i| (i.is_virtual, !i.available, i.season, i.episode));
+        let revision = Revision::read(&tx, key, &entries)?;
+        ensure!(revision.wanted.is_some(), "This show is no longer tracked.");
+        tx.commit()?;
+        Ok(Self {
+            key: key.to_owned(),
+            entries,
+            revision,
+            options: options.clone(),
+        })
+    }
+
     pub fn all(
         library: &Library,
         options: &Options,

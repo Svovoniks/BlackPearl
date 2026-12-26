@@ -13,7 +13,7 @@ enum Key {
 }
 
 // LibraryIdentity.EpisodeNumbers limits even malformed ranges to 100 slots.
-fn numbers(item: &MediaItem) -> Option<(i32, i32, i32)> {
+pub(super) fn numbers(item: &MediaItem) -> Option<(i32, i32, i32)> {
     if item.numbering_conflict.is_some() {
         return None;
     }

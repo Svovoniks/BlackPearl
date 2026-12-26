@@ -9,28 +9,7 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_w_0().min_h_0()
 }
 
-struct Hint(String, Theme);
-impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(self.1.elevated)
-            .text_color(self.1.ink)
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .shadow_md()
-            .max_w(px(340.))
-            .text_size(px(12.))
-            .child(self.0.clone())
-    }
-}
-pub(super) fn hint(
-    text: impl Into<String>,
-    t: Theme,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text = text.into();
-    move |_, cx| cx.new(|_| Hint(text.clone(), t)).into()
-}
+pub(super) use crate::theme::hint;
 
 const ROW_HEIGHT: f32 = 77.;
 const GALLERY_ROW_HEIGHT: f32 = 233.;

@@ -22,7 +22,8 @@ impl Shell {
                     if self.items.is_empty()
                         && let Some(items) = self.rooms.read(cx).follow_fixture()
                     {
-                        self.browse.update(cx, |b, cx| b.set_items(items, cx));
+                        self.browse
+                            .update(cx, |b, cx| b.set_items(items, Default::default(), cx));
                     }
                     self.navigate(Page::Browse(BrowsePage::Library), window, cx);
                 }

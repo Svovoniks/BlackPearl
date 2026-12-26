@@ -4,13 +4,14 @@ pub(crate) mod catalog;
 pub(crate) mod http;
 pub(crate) mod matching;
 pub(crate) mod providers;
+mod seasons;
 mod snapshot;
 mod subs;
 mod view;
 
 use crate::{
     input::{InputEvent, TextInput},
-    library::{Library, MediaItem},
+    library::{Library, MediaItem, Wanted},
     settings,
     theme::Theme,
 };
@@ -38,6 +39,7 @@ enum Page {
     Find,
     Fix,
     Configure,
+    EditSeasons,
     Subtitles,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -67,6 +69,8 @@ pub struct Lookup {
     filters: usize,
     choices: Vec<Choice>,
     add: Option<Add>,
+    editing: Option<Wanted>,
+    season_stop: Stop,
     subtitle: Option<subs::Search>,
     languages: Vec<(String, Vec<String>)>,
     language: usize,
@@ -83,6 +87,7 @@ impl EventEmitter<LookupEvent> for Lookup {}
 impl Drop for Lookup {
     fn drop(&mut self) {
         self.stop.cancel();
+        self.season_stop.cancel();
         if let Some(s) = &self.refresh_stop {
             s.cancel();
         }
@@ -152,6 +157,8 @@ impl Lookup {
             filters: 0,
             choices: Vec::new(),
             add: None,
+            editing: None,
+            season_stop: Stop::default(),
             subtitle: None,
             languages: Vec::new(),
             language: 0,
@@ -181,6 +188,7 @@ impl Lookup {
         self.item = None;
         self.focus_results = false;
         self.add = None;
+        self.editing = None;
         self.filters = 0;
         self.subtitle = None;
         self.language = 0;
@@ -577,6 +585,7 @@ impl Lookup {
         }
         match self.page {
             Page::Find => self.search(false, cx),
+            Page::EditSeasons => self.save_seasons(cx),
             Page::Subtitles => {
                 let Some(row) = self.selected.and_then(|n| self.rows.get(n)).cloned() else {
                     return;

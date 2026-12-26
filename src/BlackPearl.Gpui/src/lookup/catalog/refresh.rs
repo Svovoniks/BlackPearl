@@ -1,5 +1,69 @@
 use super::*;
+use crate::library::Wanted;
 use std::collections::HashSet;
+
+// A season edit needs only the tracked show's episode list. Searching by
+// title or running the automatic matcher could switch providers or renumber
+// the user's files. An incomplete response must not erase watch marks.
+pub(in crate::lookup) fn refresh_wanted(
+    p: &Providers,
+    library: &Library,
+    show: &Wanted,
+) -> Result<Wanted> {
+    let provider = match show.provider.as_str() {
+        "tmdb" => {
+            ensure!(p.net.has_tmdb(), "Add a TMDB key in Settings › Metadata.");
+            "tmdb"
+        }
+        "tvmaze" => "tvmaze",
+        _ => anyhow::bail!("This source has no episode list."),
+    };
+    ensure!(
+        p.options.order().contains(&provider),
+        "Enable the show's provider in Settings › Metadata."
+    );
+    let mut db = library.connect()?;
+    let group = Snapshot::tracked(&mut db, &show.id, &p.options)?;
+    let mut details = p.details(&Title {
+        provider,
+        id: show.provider_id,
+        tv: true,
+        ..Default::default()
+    })?;
+    numbering::listing(p, &mut details, &group.entries)?;
+    // A newly tracked season has no placeholders yet. Its cached summary
+    // still tells us whether to expect dated episodes in the response.
+    let missing_dates = show.known_seasons.iter().any(|s| {
+        s.episodes > 0
+            && show.seasons.contains(&s.number)
+            && details
+                .seasons
+                .get(&s.number)
+                .is_none_or(|v| v.counts().0 == 0)
+    });
+    ensure!(
+        !missing_dates
+            && show.seasons.iter().all(|n| details.seasons.contains_key(n))
+            && group.entries.iter().filter(|i| i.is_virtual).all(|i| {
+                coverage(i).all(|(s, e)| {
+                    details
+                        .seasons
+                        .get(&s)
+                        .and_then(|season| season.episodes.get(&e))
+                        .and_then(|ep| day(ep.air_date.as_deref()))
+                        .is_some()
+                })
+            }),
+        "The provider returned an incomplete episode list."
+    );
+    group
+        .write(&mut db, &p.net.stop, false, |tx| {
+            reconcile(tx, p, &group, &details, &group.entries)?;
+            store::clean_hierarchy(tx)?;
+            Wanted::load(tx, &show.id)
+        })?
+        .ok_or_else(|| anyhow::anyhow!("The show changed. Refresh its metadata to retry."))
+}
 
 pub(in crate::lookup) fn fix(
     providers: &Providers,

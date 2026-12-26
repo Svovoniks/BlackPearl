@@ -9,8 +9,10 @@ mod home;
 mod inspector;
 mod metadata;
 mod search;
+mod tracking;
 mod watch;
 pub(crate) use metadata::MetadataEdit;
+pub(crate) use tracking::{Removal, TrackingAction};
 
 use crate::{
     input::{InputEvent, TextInput},
@@ -81,7 +83,8 @@ pub enum BrowseEvent {
     Version(String, String),
     SaveItems(Vec<MediaItem>),
     BackdropChanged,
-    Remove(Vec<String>),
+    Remove(Removal),
+    Tracking(TrackingAction),
 }
 
 impl EventEmitter<BrowseEvent> for Browse {}
@@ -119,6 +122,8 @@ pub struct Browse {
     theme: Theme,
     library: crate::library::Library,
     db: Catalog,
+    tracking: tracking::Tracking,
+    tracking_summary: Option<tracking::Summary>,
     display_specials: bool,
     queues: Entity<crate::queues::Queues>,
     acquisition: Option<Entity<crate::acquisition::Acquisition>>,
@@ -278,6 +283,8 @@ impl Browse {
             theme,
             library,
             db: Catalog::default(),
+            tracking: Default::default(),
+            tracking_summary: None,
             display_specials: false,
             queues,
             acquisition: None,
@@ -338,9 +345,17 @@ impl Browse {
         }
     }
 
-    pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
+    pub fn set_items(
+        &mut self,
+        items: Vec<MediaItem>,
+        tracking: tracking::Tracking,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = Catalog::new(items);
+        self.restore_tracking_routes(&catalog);
+        self.tracking = tracking;
         self.inspector.invalidate();
-        self.db = Catalog::new(items);
+        self.db = catalog;
         self.home_dirty = false;
         self.home.rebuild(&self.db, cx);
         self.refresh(cx);
@@ -411,6 +426,9 @@ impl Browse {
                     row.main = main;
                 }
             }
+        }
+        if self.tracking_summary.is_some() {
+            self.update_tracking_summary();
         }
         cx.notify();
     }
@@ -518,6 +536,7 @@ impl Browse {
         self.menu = None;
         self.cursor = None;
         self.file_details = false;
+        self.update_tracking_summary();
         self.load_inspector(cx);
         self.load_backdrop(cx);
         self.clear_selection(cx);

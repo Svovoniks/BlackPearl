@@ -69,16 +69,26 @@ impl Lookup {
                 self.language = n;
                 self.search(false, cx);
             }
+            Action::Season(_) | Action::Follow => {
+                let (tracked, follow) = if let Some(edit) = &mut self.editing {
+                    (&mut edit.seasons, &mut edit.add_new_seasons)
+                } else if let Some(add) = &mut self.add {
+                    (&mut add.tracked, &mut add.follow)
+                } else {
+                    return;
+                };
+                if let Action::Season(n) = action {
+                    if !tracked.remove(&n) {
+                        tracked.insert(n);
+                    }
+                } else {
+                    *follow = !*follow;
+                }
+            }
             action => {
                 if let Some(add) = self.add.as_mut() {
                     match action {
                         Action::Category(kind) => add.category = kind,
-                        Action::Season(n) => {
-                            if !add.tracked.remove(&n) {
-                                add.tracked.insert(n);
-                            }
-                        }
-                        Action::Follow => add.follow = !add.follow,
                         Action::Seen => add.seen = !add.seen,
                         Action::Watched(n) => add.watched = n,
                         _ => {}
@@ -202,6 +212,11 @@ impl Lookup {
             .border_color(gpui::transparent_black())
             .text_size(px(13.))
             .map(p.pebble(primary, enabled))
+            // Keep neighboring chips in place when the selection changes.
+            .when(matches!(action, Action::Season(_)), |b| {
+                b.font_weight(FontWeight::SEMIBOLD)
+                    .when(!primary, |b| b.text_color(p.muted))
+            })
             .when(enabled, |b| {
                 b.cursor_pointer()
                     .focusable()
@@ -715,6 +730,109 @@ impl Lookup {
 }
 
 impl Lookup {
+    fn season_picker(
+        &self,
+        seasons: impl Iterator<Item = (i32, (usize, usize))>,
+        tracked: &std::collections::BTreeSet<i32>,
+        follow: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut seasons = seasons.collect::<Vec<_>>();
+        seasons.sort_by_key(|&(n, _)| (n == 0, n));
+        let buttons = seasons.into_iter().map(|(n, (total, aired))| {
+            let season = if n == 0 {
+                "Specials".into()
+            } else {
+                format!("Season {n}")
+            };
+            let note = if total == 0 {
+                " · not announced"
+            } else if aired == 0 {
+                " · upcoming"
+            } else {
+                ""
+            };
+            self.button(
+                format!("season-{n}"),
+                format!("{season} · {total} ep{note}"),
+                Action::Season(n),
+                tracked.contains(&n),
+                true,
+                cx,
+            )
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(buttons),
+            )
+            .child(self.check(
+                "Add new seasons and episodes as they're announced",
+                follow,
+                Action::Follow,
+                cx,
+            ))
+    }
+
+    fn tracked_seasons(&self, cx: &Context<Self>) -> Div {
+        let Some(show) = &self.editing else {
+            return self.footer(self.status.clone(), "Save", false, cx);
+        };
+        let enabled = !show.seasons.is_empty();
+        let summary = if enabled {
+            let (aired, upcoming) = show
+                .known_seasons
+                .iter()
+                .filter(|s| show.seasons.contains(&s.number))
+                .fold((0, 0), |(a, u), s| {
+                    (a + s.aired, u + s.episodes.saturating_sub(s.aired))
+                });
+            format!(
+                "{aired} aired and {upcoming} upcoming episodes in the tracked seasons. Files already here stay, even in seasons you stop tracking."
+            )
+        } else {
+            "Choose at least one season to track.".into()
+        };
+        let controls = div()
+            .id("tracked-season-controls")
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(div().flex_none().child(format!(
+                "Choose the seasons of {} whose episodes count as missing.",
+                show.title
+            )))
+            .child(
+                self.season_picker(
+                    show.known_seasons
+                        .iter()
+                        .map(|s| (s.number, (s.episodes, s.aired))),
+                    &show.seasons,
+                    show.add_new_seasons,
+                    cx,
+                ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap(px(8.))
+            .child(controls)
+            .child(self.muted(summary).min_h(px(36.)).flex_none())
+            .child(self.footer(String::new(), "Save", enabled, cx))
+    }
+
     fn configure(&self, add: &Add, cx: &Context<Self>) -> Div {
         let t = &add.details;
         let mut facts = Vec::new();
@@ -793,35 +911,6 @@ impl Lookup {
         } else if t.seasons.is_empty() {
             summary = "This source has no episode list for the show. Choose another result.".into();
         } else {
-            let seasons = div().flex_none().flex().flex_wrap().gap(px(6.)).children(
-                t.seasons
-                    .iter()
-                    .filter(|(n, _)| **n > 0)
-                    .chain(t.seasons.iter().filter(|(n, _)| **n == 0))
-                    .map(|(&n, s)| {
-                        let (total, aired) = s.counts();
-                        let season = if n == 0 {
-                            "Specials".into()
-                        } else {
-                            format!("Season {n}")
-                        };
-                        let note = if total == 0 {
-                            " · not announced"
-                        } else if aired == 0 {
-                            " · upcoming"
-                        } else {
-                            ""
-                        };
-                        self.button(
-                            format!("season-{n}"),
-                            format!("{season} · {total} ep{note}"),
-                            Action::Season(n),
-                            add.tracked.contains(&n),
-                            true,
-                            cx,
-                        )
-                    }),
-            );
             let mut watched = vec![("Nothing yet".to_owned(), Action::Watched(0))];
             watched.extend(
                 t.seasons
@@ -835,11 +924,10 @@ impl Lookup {
                 .unwrap_or_default();
             controls = controls
                 .child(self.muted("Seasons to track").flex_none())
-                .child(seasons)
-                .child(self.check(
-                    "Add new seasons and episodes as they're announced",
+                .child(self.season_picker(
+                    t.seasons.iter().map(|(&n, s)| (n, s.counts())),
+                    &add.tracked,
                     add.follow,
-                    Action::Follow,
                     cx,
                 ))
                 .child(
@@ -904,6 +992,7 @@ impl Render for Lookup {
                 if self.status.is_empty() { 220. } else { 275. },
             ),
             Page::Fix => ("Choose the correct title".into(), 720., 466.),
+            Page::EditSeasons => ("Tracked seasons".into(), 600., 0.),
             Page::Configure => (
                 self.add
                     .as_ref()
@@ -938,6 +1027,7 @@ impl Render for Lookup {
                 .child(div().flex_1())
                 .child(self.footer(String::new(), "Search", true, cx)),
             Page::Configure => self.configure(self.add.as_ref().unwrap(), cx),
+            Page::EditSeasons => self.tracked_seasons(cx),
             Page::Add if self.pending == Pending::Details => div()
                 .flex()
                 .flex_1()
@@ -950,7 +1040,7 @@ impl Render for Lookup {
         };
         if self.focus_results
             || self.pending == Pending::Details
-            || matches!(self.page, Page::Fix | Page::Configure)
+            || matches!(self.page, Page::Fix | Page::Configure | Page::EditSeasons)
                 && !self.focus.contains_focused(window, cx)
         {
             self.focus_results = false;
@@ -993,7 +1083,7 @@ impl Render for Lookup {
             .gap(px(14.))
             .w(px(width))
             .max_w_full()
-            .h(px(height))
+            .when(self.page != Page::EditSeasons, |card| card.h(px(height)))
             .max_h_full()
             .bg(p.surface)
             .border_1()

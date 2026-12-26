@@ -1,5 +1,7 @@
 // The palette and drawing order follow ThemePalette.cs and MainWindow.ApplyStoneTheme.
-use gpui::{Div, FontWeight, Hsla, Pixels, TextStyle, Window, div, prelude::*, px, rgb, svg};
+use gpui::{
+    AnyView, App, Div, FontWeight, Hsla, Pixels, TextStyle, Window, div, prelude::*, px, rgb, svg,
+};
 
 // Follow App.xaml in every environment with the reference families installed.
 // We do not redistribute Windows fonts. Noto and the SVGs below cover systems
@@ -454,4 +456,27 @@ impl Theme {
                 })
         }
     }
+}
+
+struct Hint(String, Theme);
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(self.1.elevated)
+            .text_color(self.1.ink)
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .shadow_md()
+            .max_w(px(340.))
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+pub(crate) fn hint(
+    text: impl Into<String>,
+    t: Theme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Hint(text.clone(), t)).into()
 }

@@ -73,7 +73,7 @@ impl Plan {
     }
 }
 
-fn within(path: &Path, root: &Path) -> bool {
+pub(crate) fn within(path: &Path, root: &Path) -> bool {
     if !cfg!(windows) && import::foreign(&root.to_string_lossy()) {
         let windows =
             |p: &Path| PathBuf::from(p.to_string_lossy().replace('\\', "/").to_lowercase());

@@ -528,6 +528,9 @@ impl Shell {
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke;
+        if self.confirmation.is_some() {
+            return;
+        }
         if key.key == "escape" && self.page != Page::Player {
             self.back(true, window, cx);
         } else if self.dialog || self.queues.read(cx).is_offering() {
@@ -811,6 +814,10 @@ impl Render for Shell {
             .tab_group()
             .tab_stop(false)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.confirmation.is_some() {
+                    s.confirmation_key(e, w, cx);
+                    return;
+                }
                 if e.keystroke.key == "v"
                     && !e.keystroke.modifiers.modified()
                     && s.rooms.read(cx).in_voice()
@@ -891,6 +898,7 @@ impl Render for Shell {
                         .child(self.lookup.clone()),
                 )
             });
+        let root = root.children(self.confirmation_view(cx));
         root.when(
             !window.is_maximized() && !window.is_fullscreen(),
             resize_handles,

@@ -374,7 +374,7 @@ impl Browse {
                         Choice::Action(BrowseEvent::Acquire(m.id.clone(), None)),
                     ));
                 }
-                let remove = self.removable(std::iter::once(i));
+                let remove = self.removal(std::iter::once(i), false);
                 if !remove.is_empty() {
                     choices.push((
                         if group {

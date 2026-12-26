@@ -32,11 +32,12 @@ mod repair;
 pub(crate) use repair::wikipedia_lead_year;
 mod retention;
 mod scan;
-pub(crate) use scan::{FolderWatch, ScanMode};
+pub(crate) use scan::{FolderWatch, ScanMode, within};
 pub(crate) mod store;
 mod tracks;
 pub(crate) use tracks::{language, subtitle_files, subtitle_language};
 mod wanted;
+pub(crate) use wanted::{FolderLink, Wanted, WantedSeason};
 
 fn null_default<'de, D, T>(de: D) -> Result<T, D::Error>
 where
@@ -171,7 +172,7 @@ pub struct MediaItem {
     pub extra: BTreeMap<String, Value>,
     #[serde(skip)]
     pub preferred_version: Option<String>,
-    /// This placeholder belongs to a title added before its files arrived.
+    /// Belongs to a tracked title, including files that have already arrived.
     #[serde(skip)]
     pub wanted: bool,
     #[serde(skip)]

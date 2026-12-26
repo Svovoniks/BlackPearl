@@ -6,6 +6,7 @@ mod dev;
 mod playback;
 mod services;
 mod sharing;
+mod tracking;
 use crate::acquisition::{Acquisition, AcquisitionEvent};
 use crate::phone::{Phone, PhoneEvent};
 
@@ -78,6 +79,7 @@ pub struct Shell {
     phone: Phone,
     phone_play: Option<PhoneEvent>,
     dialog: bool,
+    confirmation: Option<tracking::Confirmation>,
     playback: playback::Playback,
     sharing: sharing::Sharing,
     scan: Option<Arc<AtomicBool>>,
@@ -241,6 +243,7 @@ impl Shell {
             phone_play: options.play,
             player,
             dialog: false,
+            confirmation: None,
             items: vec![],
             music: false,
             library_status: String::new(),

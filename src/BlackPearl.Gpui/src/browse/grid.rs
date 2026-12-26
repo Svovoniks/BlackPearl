@@ -363,6 +363,12 @@ impl Browse {
                 );
             }
         }
+        if loc.season.is_none()
+            && let Some(title) = loc.series.as_deref().and_then(|id| self.db.title(id))
+            && let Some(panel) = self.tracking_panel(&self.db.items[title.main], cx)
+        {
+            head = head.child(panel);
+        }
         head
     }
     pub(super) fn crumbs(&self, cx: &mut Context<Self>) -> Div {
@@ -786,7 +792,7 @@ impl Browse {
     pub(super) fn selection_actions(&self) -> [(&'static str, BrowseEvent, bool); 5] {
         let ids = self.selected_ids();
         let playable = !ids.is_empty();
-        let removal = self.removable(self.selection.iter().copied());
+        let removal = self.removal(self.selection.iter().copied(), true);
         let removable = !removal.is_empty();
         let watchable = self
             .selection

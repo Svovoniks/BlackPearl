@@ -354,7 +354,7 @@ impl Browse {
                 s.child(
                     control("remove", t)
                         .child("Remove from library")
-                        .on_click(self.emit(BrowseEvent::Remove(vec![m.id.clone()]), cx)),
+                        .on_click(self.emit(BrowseEvent::Remove(Removal::file(m.id.clone())), cx)),
                 )
             });
         let commands = commands.when(self.can_acquire(m, cx), |s| {
@@ -365,7 +365,11 @@ impl Browse {
             )
         });
         content = content.child(commands);
-        if !playable {
+        if m.series.is_none()
+            && let Some(panel) = self.tracking_panel(m, cx)
+        {
+            content = content.child(panel.mt(px(12.)));
+        } else if !playable {
             let notice = match file_status(m) {
                 "Upcoming" => "Upcoming",
                 "Missing" => "Missing",

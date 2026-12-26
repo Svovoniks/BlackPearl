@@ -1144,7 +1144,7 @@ impl Catalog {
     // LibraryCatalog.TitleStatus: a mixed group needs a dated, aired gap.
     // An entirely virtual season can be upcoming. A title without playable
     // files also needs a wanted entry to keep old placeholders out.
-    fn in_category(&self, members: &[usize], category: Category, level: Level) -> bool {
+    pub(super) fn in_category(&self, members: &[usize], category: Category, level: Level) -> bool {
         let mut all = members.iter().map(|&i| &self.items[i]);
         if category == Category::Unavailable {
             return all.any(|m| category.includes(m));

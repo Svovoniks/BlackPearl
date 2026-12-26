@@ -34,7 +34,7 @@ impl Shell {
         let revision = self.load_revision;
         let db = self.library.clone();
         let load = cx.background_executor().spawn(async move {
-            let items = db.all()?;
+            let (items, tracking) = db.all_with_tracking()?;
             let missing = if backfill {
                 items
                     .iter()
@@ -50,6 +50,7 @@ impl Shell {
                     .is_ok_and(|value| value.as_deref() != Some("false"));
             anyhow::Ok((
                 items,
+                tracking,
                 db.folders()?,
                 setting(&db, "rooms"),
                 missing,
@@ -61,16 +62,17 @@ impl Shell {
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
                     match snapshot {
-                        Ok((mut items, folders, rooms, missing, startup_refresh)) => {
+                        Ok((mut items, tracking, folders, rooms, missing, startup_refresh)) => {
                             s.pending_progress.finish(&mut items);
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
                             let welcome = folders.is_empty()
                                 && items.is_empty()
                                 && matches!(rooms.trim(), "" | "[]" | "null");
+                            let available = items.iter().filter(|m| m.available).count();
                             s.library_status = format!(
-                                "{} videos available · {} {}",
-                                items.iter().filter(|m| m.available).count(),
+                                "{available} {} available · {} {}",
+                                if available == 1 { "video" } else { "videos" },
                                 folders.len(),
                                 if folders.len() == 1 {
                                     "folder"
@@ -99,7 +101,7 @@ impl Shell {
                             }
                             s.items = items;
                             s.browse
-                                .update(cx, |b, cx| b.set_items(s.items.clone(), cx));
+                                .update(cx, |b, cx| b.set_items(s.items.clone(), tracking, cx));
                             s.queues
                                 .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
                             s.refresh_playing_item(cx);
@@ -176,11 +178,27 @@ impl Shell {
     }
 
     pub(super) fn start_scan(&mut self, mode: ScanMode, window: &Window, cx: &mut Context<Self>) {
+        self.scan_folders(mode, None, window, cx);
+    }
+
+    pub(super) fn scan_folders(
+        &mut self,
+        mode: ScanMode,
+        folder: Option<tracking::Link>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.scan.is_some() {
-            self.scan_pending = true;
+            if folder.is_some() {
+                self.status = "Wait for the scan to finish, then link the folder.".into();
+                cx.notify();
+            } else {
+                self.scan_pending = true;
+            }
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
+        let linking = folder.is_some();
         self.scan = Some(token.clone());
         self.settings.update(cx, |s, cx| s.set_scanning(true, cx));
         self.status = "Scanning folders…".into();
@@ -188,6 +206,9 @@ impl Shell {
         let (tx, rx) = async_channel::bounded(1);
         let db = self.library.clone();
         let scan = cx.background_executor().spawn(async move {
+            if let Some(link) = &folder {
+                link.register(&db)?;
+            }
             let mut last = Instant::now();
             db.scan_with_progress(mode, move |count, path| {
                 if last.elapsed() >= Duration::from_millis(150) {
@@ -197,6 +218,7 @@ impl Shell {
                 }
                 !token.load(Ordering::Acquire)
             })
+            .map(|report| (report, folder))
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(status) = rx.recv().await {
@@ -217,9 +239,21 @@ impl Shell {
                     .take()
                     .is_some_and(|flag| flag.load(Ordering::Acquire));
                 s.settings.update(cx, |v, cx| v.set_scanning(false, cx));
+                if linking {
+                    s.folder_watch.settings_changed();
+                }
                 s.status = match result {
                     _ if cancelled => "Scan cancelled".into(),
-                    Ok(report) => {
+                    Ok((report, folder)) => {
+                        if let Some(link) = folder {
+                            s.link_folder(link, false, window, cx);
+                        } else if report.scanned > 0
+                            && (mode == ScanMode::Manual
+                                || report.added + report.updated + report.missing + report.removed
+                                    > 0)
+                        {
+                            s.lookup.update(cx, |l, cx| l.refresh(4, cx));
+                        }
                         let mut summary = format!(
                             "Scanned {} · {} added · {} updated · {} missing · {} removed",
                             report.scanned,
@@ -230,13 +264,6 @@ impl Shell {
                         );
                         if let Some(warning) = report.warnings.first() {
                             summary.push_str(&format!(" · {warning}"));
-                        }
-                        if report.scanned > 0
-                            && (mode == ScanMode::Manual
-                                || report.added + report.updated + report.missing + report.removed
-                                    > 0)
-                        {
-                            s.lookup.update(cx, |l, cx| l.refresh(4, cx));
                         }
                         summary
                     }
@@ -307,31 +334,6 @@ impl Shell {
                 }
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    fn remove(&mut self, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scan.is_some() {
-            self.status = "Wait for the scan to finish before removing titles.".into();
-            return;
-        }
-        let prompt=window.prompt(PromptLevel::Warning,"Remove from library?",
-            Some("Unavailable videos and missing placeholders will be removed. Files on disk stay. Reconnecting the drive and rescanning brings unavailable videos back."),
-            &["Remove","Cancel"],cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(0) = prompt.await {
-                let _ = this.update_in(cx, |s, window, cx| {
-                    if s.scan.is_some() {
-                        return;
-                    }
-                    match s.library.remove(&ids) {
-                        Ok(()) => s.reload(false, None, window, cx),
-                        Err(e) => s.status = e.to_string(),
-                    }
-                    cx.notify();
-                });
-            }
         })
         .detach();
     }
@@ -408,7 +410,8 @@ impl Shell {
                 Ok(()) => self.reload(false, None, window, cx),
                 Err(e) => self.status = e.to_string(),
             },
-            Remove(ids) => self.remove(ids.clone(), window, cx),
+            Remove(targets) => self.confirm_removal(targets.clone(), window, cx),
+            Tracking(action) => self.tracking_action(action.clone(), window, cx),
             Acquire(id, season) => {
                 if let Some(item) = self.item(id).cloned() {
                     self.acquisition

@@ -74,16 +74,6 @@ impl Browse {
         }
         targets.into_iter().collect()
     }
-
-    pub(super) fn removable(&self, cards: impl Iterator<Item = usize>) -> Vec<String> {
-        cards
-            .flat_map(|i| self.cards[i].members.iter().copied())
-            .filter_map(|i| {
-                let item = &self.db.items[i];
-                (!item.available || item.is_virtual).then(|| item.id.clone())
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]

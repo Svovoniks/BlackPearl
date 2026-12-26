@@ -410,15 +410,31 @@ impl Library {
     }
 
     pub fn all(&self) -> Result<Vec<MediaItem>> {
+        Ok(self.catalog(false)?.0)
+    }
+
+    pub fn all_with_tracking(&self) -> Result<(Vec<MediaItem>, HashMap<String, Wanted>)> {
+        self.catalog(true)
+    }
+
+    fn catalog(&self, with_tracking: bool) -> Result<(Vec<MediaItem>, HashMap<String, Wanted>)> {
         // A single consistent snapshot, including a concurrently edited show and playback state.
         let mut db = self.connect()?;
         self.expire_metadata(&mut db)?;
         let tx = db.transaction()?;
         let mut items = read_catalog(&tx)?;
         let mut settings = playback(&tx)?;
-        if items.iter().any(|m| m.is_virtual) {
-            let wanted = wanted_ids(&tx)?;
-            for m in items.iter_mut().filter(|m| m.is_virtual) {
+        let mut tracking = HashMap::new();
+        let wanted = if with_tracking {
+            for title in wanted::tracked(&tx)? {
+                tracking.insert(title.id.clone(), title);
+            }
+            tracking.keys().cloned().collect()
+        } else {
+            wanted_ids(&tx)?
+        };
+        if !wanted.is_empty() {
+            for m in &mut items {
                 m.wanted = wanted.contains(&m.show_key());
             }
         }
@@ -446,7 +462,7 @@ impl Library {
                 item.episode,
             )
         });
-        Ok(items)
+        Ok((items, tracking))
     }
 
     #[cfg(test)]
@@ -598,9 +614,13 @@ impl MediaItem {
     }
 }
 
-fn hierarchy(db: &Connection, sql: &str) -> Result<HashMap<String, Value>> {
+fn hierarchy(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<HashMap<String, Value>> {
     let mut stmt = db.prepare(sql)?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(args)?;
     let mut result = HashMap::new();
     while let Some(row) = rows.next()? {
         result.insert(
@@ -612,10 +632,34 @@ fn hierarchy(db: &Connection, sql: &str) -> Result<HashMap<String, Value>> {
 }
 
 pub(crate) fn read_catalog(db: &Connection) -> Result<Vec<MediaItem>> {
-    let shows = hierarchy(db, "SELECT id,json FROM shows")?;
-    let seasons = hierarchy(db, "SELECT id,json FROM seasons")?;
-    let mut stmt = db.prepare("SELECT id,json FROM media")?;
-    let mut rows = stmt.query([])?;
+    read_items(
+        db,
+        "SELECT id,json FROM media",
+        [],
+        hierarchy(db, "SELECT id,json FROM shows", [])?,
+        hierarchy(db, "SELECT id,json FROM seasons", [])?,
+    )
+}
+
+pub(crate) fn read_show(db: &Connection, id: &str) -> Result<Vec<MediaItem>> {
+    read_items(
+        db,
+        "SELECT id,json FROM media WHERE json_extract(json,'$.showId')=?1",
+        [id],
+        hierarchy(db, "SELECT id,json FROM shows WHERE id=?1", [id])?,
+        hierarchy(db, "SELECT id,json FROM seasons WHERE show_id=?1", [id])?,
+    )
+}
+
+fn read_items(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    shows: HashMap<String, Value>,
+    seasons: HashMap<String, Value>,
+) -> Result<Vec<MediaItem>> {
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query(args)?;
     let mut items: Vec<MediaItem> = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get::<_, String>(0)?;
@@ -856,37 +900,18 @@ pub(crate) fn clean_hierarchy(db: &Connection) -> Result<()> {
 }
 
 impl Library {
-    /// Remove unavailable records or stop tracking a wanted title. A selected
-    /// card can include available releases too, which must stay in the catalog.
-    pub fn remove(&self, ids: &[String]) -> Result<()> {
+    /// Only an explicit whole-title selection can stop tracking. Offline
+    /// releases may share a card with placeholders or playable copies.
+    pub fn remove_selection(&self, ids: &[String], tracking_keys: &[String]) -> Result<()> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut wanted = std::collections::HashSet::new();
         for id in ids {
-            if let Some(item) = raw_item(&tx, id)? {
-                if item.is_virtual {
-                    wanted.insert(item.show_key());
-                }
-                if !item.available || item.is_virtual {
-                    remove(&tx, id, true)?;
-                }
-            }
-            if setting(&tx, &format!("wanted:{id}"))?.is_some() {
-                wanted.insert(id.clone());
+            if raw_item(&tx, id)?.is_some_and(|item| !item.available && !item.is_virtual) {
+                remove(&tx, id, true)?;
             }
         }
-        if !wanted.is_empty() {
-            for item in read_catalog(&tx)? {
-                if item.is_virtual && wanted.contains(&item.show_key()) {
-                    remove(&tx, &item.id, true)?;
-                }
-            }
-            for id in wanted {
-                tx.execute(
-                    "DELETE FROM settings WHERE key=?1",
-                    [format!("wanted:{id}")],
-                )?;
-            }
+        for key in tracking_keys.iter().collect::<HashSet<_>>() {
+            wanted::stop_tracking(&tx, key)?;
         }
         clean_hierarchy(&tx)?;
         Ok(tx.commit()?)

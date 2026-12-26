@@ -1,6 +1,7 @@
 //! Exercise the real SQLite store with offline provider replies. No fixture
 //! falls back to the network when a URL is missing.
 use super::*;
+use crate::library::Wanted;
 mod recovery;
 
 struct Fixture {
@@ -391,6 +392,129 @@ fn automatic_retry_is_scoped_to_the_current_record() -> Result<()> {
     let retried = refresh(&f.p, &f.library, 4, |_| {})?;
     assert!(retried.contains("1 file updated"));
     assert_eq!(f.library.all()?[0].metadata_id, Some(9));
+    Ok(())
+}
+
+#[test]
+fn newly_tracked_season_only_adds_missing_episodes_to_its_show() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut add = f.add()?;
+    add.follow = false;
+    let id = add.details.wanted_id();
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    let mut file = f.file(1);
+    file.show_id = Some(id.clone());
+    file.episode_title = Some("My title".into());
+    f.library.save(&file)?;
+    // An unrelated, unidentified show with the same name must not be linked.
+    let sibling = f.file(8);
+    f.library.save(&sibling)?;
+    assert!(f.library.track_wanted_season(&id, 2)?);
+    let before = f.library.all()?;
+    let wanted = Wanted::load(&f.library.connect()?, &id)?;
+    let refreshed = refresh_wanted(&f.p, &f.library, &wanted)?;
+    assert_eq!(refreshed.seasons, [1, 2].into());
+    assert!(!refreshed.add_new_seasons);
+    let after = f.library.all()?;
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|i| after.contains(i)));
+    let future = after.iter().find(|i| i.season == Some(2)).unwrap();
+    assert_eq!(future.show_key(), id);
+    assert!(future.is_virtual && !future.watched);
+    assert_eq!(future.episode_title.as_deref(), Some("Future"));
+    assert!(!f.library.update_wanted_seasons(&id, &[2], true)?);
+    assert!(
+        f.library
+            .all()?
+            .iter()
+            .all(|i| !i.is_virtual || i.season == Some(2))
+    );
+    Ok(())
+}
+
+#[test]
+fn replacing_the_last_tracked_season_replaces_the_temporary_show_card() -> Result<()> {
+    let f = Fixture::new()?;
+    let add = f.add()?;
+    let id = add.details.wanted_id();
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    assert!(f.library.update_wanted_seasons(&id, &[2], false)?);
+    let interim = f.library.all()?;
+    assert_eq!(interim.len(), 1);
+    assert!(interim[0].is_virtual && interim[0].episode.is_none());
+    let wanted = Wanted::load(&f.library.connect()?, &id)?;
+    let mut partial = Providers::new(&f.library, Stop::default(), String::new(), true)?;
+    partial.net.offline(
+        false,
+        [
+            ("/shows/9", json!({"id":9,"name":"Example"})),
+            ("/shows/9/seasons", json!([{"number":1},{"number":2}])),
+            ("/shows/9/episodes", json!([])),
+        ],
+    );
+    assert!(refresh_wanted(&partial, &f.library, &wanted).is_err());
+    assert_eq!(f.library.all()?, interim);
+    assert_eq!(Wanted::load(&f.library.connect()?, &id)?, wanted);
+    refresh_wanted(&f.p, &f.library, &wanted)?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].season, items[0].episode), (Some(2), Some(1)));
+    Ok(())
+}
+
+#[test]
+fn season_edit_without_a_tmdb_key_keeps_tracking_and_never_falls_back() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let mut add = f.add()?;
+    add.details.provider = "tmdb";
+    add.details.ids = HashMap::from([("tmdb".into(), "9".into())]);
+    let id = add.details.wanted_id();
+    let key = format!("wanted:{id}");
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["tmdb","tvmaze"]}"#)?;
+    f.p.options = Options::load(&f.library)?;
+    add.options = f.p.options.clone();
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    assert!(f.library.update_wanted_seasons(&id, &[1, 2], false)?);
+    let before = f.library.all()?;
+    let saved = f.library.setting(&key)?.unwrap();
+    let wanted = Wanted::read(&id, &saved)?;
+    assert_eq!(wanted.seasons, [1, 2].into());
+    assert!(!wanted.add_new_seasons);
+    let error = refresh_wanted(&f.p, &f.library, &wanted).unwrap_err();
+    assert!(error.to_string().contains("TMDB key"));
+    assert_eq!(f.library.all()?, before);
+    assert_eq!(f.library.setting(&key)?, Some(saved));
+    Ok(())
+}
+
+#[test]
+fn season_edit_with_partial_listing_does_not_erase_watched_episodes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let add = f.add()?;
+    let id = add.details.wanted_id();
+    let key = format!("wanted:{id}");
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    assert!(f.library.track_wanted_season(&id, 2)?);
+    let before = f.library.all()?;
+    assert!(before.iter().all(|i| i.watched));
+    let saved = f.library.setting(&key)?.unwrap();
+    let wanted = Wanted::read(&id, &saved)?;
+    f.p.net.offline(
+        false,
+        [
+            ("/shows/9", json!({"id":9,"name":"Example"})),
+            ("/shows/9/seasons", json!([{"number":1},{"number":2}])),
+            (
+                "/shows/9/episodes",
+                json!([{"season":2,"number":1,"airdate":"2099-01-01"}]),
+            ),
+        ],
+    );
+    let error = refresh_wanted(&f.p, &f.library, &wanted).unwrap_err();
+    assert!(error.to_string().contains("incomplete"));
+    assert_eq!(f.library.all()?, before);
+    assert_eq!(f.library.setting(&key)?, Some(saved));
     Ok(())
 }
 

@@ -489,12 +489,12 @@ fn progress_queues_renames_rewatch_and_offline_files() -> Result<()> {
     db.mark_watched(&id, false)?;
     let cleared = db.all()?.remove(0);
     assert!(!cleared.watched && cleared.position_ms == 0);
-    db.remove(std::slice::from_ref(&id))?;
+    db.remove_selection(std::slice::from_ref(&id), &[])?;
     assert_eq!(db.all()?.len(), 1);
     fs::remove_file(new)?;
     assert_eq!(db.scan()?.missing, 1);
     assert!(!db.all()?[0].available);
-    db.remove(std::slice::from_ref(&id))?;
+    db.remove_selection(std::slice::from_ref(&id), &[])?;
     assert!(db.all()?.is_empty());
     assert!(db.setting(&format!("played:{id}"))?.is_none());
     Ok(())
@@ -943,6 +943,389 @@ fn wanted_movie_needs_confirmation_until_identified() -> Result<()> {
 }
 
 #[test]
+fn remove_unavailable_skips_selected_wanted_episode_and_siblings() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let tracked = r#"{"id":"tracked","title":"Harbor","kind":"Show","type":"tv","provider":"tmdb","providerId":42,"seasons":[1,2]}"#;
+    db.set_setting("wanted:tracked", tracked)?;
+    for (id, season, is_virtual, available) in [
+        ("selected", 1, true, false),
+        ("sibling", 1, true, false),
+        ("later", 2, true, false),
+        ("offline", 2, false, false),
+        ("arrived", 1, false, true),
+    ] {
+        db.save(&MediaItem {
+            id: id.into(),
+            path: id.into(),
+            kind: "Show".into(),
+            series: Some("Harbor".into()),
+            show_id: Some("tracked".into()),
+            season: Some(season),
+            is_virtual,
+            available,
+            ..Default::default()
+        })?;
+        db.mark_watched(id, true)?;
+    }
+    db.remove_selection(
+        &["selected".into(), "offline".into(), "arrived".into()],
+        &[],
+    )?;
+    let items = db.all()?;
+    assert_eq!(items.len(), 4);
+    assert!(
+        items
+            .iter()
+            .all(|m| m.id != "offline" && m.watched && m.wanted)
+    );
+    assert!(db.setting("watched:offline")?.is_none());
+    assert_eq!(db.setting("wanted:tracked")?.as_deref(), Some(tracked));
+
+    // Explicitly stopping a whole title removes only its virtual items.
+    db.save(&MediaItem {
+        id: "other".into(),
+        path: "other-film".into(),
+        is_virtual: true,
+        available: false,
+        ..Default::default()
+    })?;
+    db.set_setting("wanted:other", r#"{"id":"other","title":"Another","kind":"Movie","type":"movie","provider":"tmdb","providerId":43}"#)?;
+    db.mark_watched("other", true)?;
+    db.set_setting("position:sibling", "12000")?;
+    db.set_setting("played:sibling", "1234")?;
+    db.set_setting("added:sibling", "3456")?;
+    db.set_setting("played:arrived", "5678")?;
+    db.remove_selection(&["other".into()], &["tracked".into()])?;
+    let (items, tracking) = db.all_with_tracking()?;
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .any(|m| m.id == "arrived" && m.watched && m.last_played == 5678 && !m.wanted)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|m| m.id == "other" && m.watched && m.wanted)
+    );
+    assert_eq!(tracking.len(), 1);
+    assert!(tracking["other"].movie());
+    for key in [
+        "wanted:tracked",
+        "watched:selected",
+        "watched:sibling",
+        "played:sibling",
+        "position:sibling",
+        "watched:later",
+    ] {
+        assert!(db.setting(key)?.is_none(), "{key}");
+    }
+    assert_eq!(db.setting("added:sibling")?.as_deref(), Some("3456"));
+    db.remove_selection(&[], &["other".into()])?;
+    assert_eq!(db.all()?.len(), 1);
+    assert!(db.setting("watched:other")?.is_none());
+    assert!(db.setting("wanted:other")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn wanted_bulk_removal_rolls_back_files_and_history_on_failure() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    for id in ["pending", "offline"] {
+        db.save(&MediaItem {
+            id: id.into(),
+            path: id.into(),
+            available: false,
+            is_virtual: id == "pending",
+            ..Default::default()
+        })?;
+        db.mark_watched(id, true)?;
+    }
+    db.set_setting("wanted:pending", r#"{"id":"pending","title":"Harbor","kind":"Movie","type":"movie","provider":"tmdb","providerId":42}"#)?;
+    let before = db.all_with_tracking()?;
+    db.connect()?.execute_batch("CREATE TRIGGER keep_title BEFORE DELETE ON settings WHEN OLD.key='wanted:pending' BEGIN SELECT RAISE(ABORT,'test failure'); END;")?;
+    assert!(
+        db.remove_selection(&["offline".into()], &["pending".into()])
+            .is_err()
+    );
+    assert_eq!(db.all_with_tracking()?, before);
+    Ok(())
+}
+
+fn track_show(db: &Library) -> Result<()> {
+    db.set_setting("wanted:tracked", r#"{"id":"tracked","title":"Harbor","kind":"Show","type":"tv","year":2024,"provider":"tmdb","providerId":42,"seasons":[1,2],"knownSeasons":[{"number":1,"episodes":1,"aired":1,"future":true},{"number":2,"episodes":1,"aired":0}],"addNewSeasons":false,"rejected":null,"providerIds":null,"future":"keep"}"#)?;
+    for season in 1..=2 {
+        db.save(&MediaItem {
+            id: format!("missing-{season}"),
+            path: format!("virtual-{season}"),
+            kind: "Show".into(),
+            title: "Harbor".into(),
+            series: Some("Harbor".into()),
+            show_id: Some("tracked".into()),
+            season: Some(season),
+            episode: Some(1),
+            is_virtual: true,
+            available: false,
+            ..Default::default()
+        })?;
+        db.mark_watched(&format!("missing-{season}"), true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wanted_show_candidate_can_be_rejected_then_linked_by_folder() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    track_show(db)?;
+    f.file("Harbor/Season 1/S01E01.mkv", "data")?;
+    db.scan()?;
+    let (items, tracking) = db.all_with_tracking()?;
+    let candidate = tracking["tracked"].candidate.as_ref().unwrap();
+    assert_eq!(candidate.reason, "The files have no year to confirm it");
+    assert_eq!(Path::new(&candidate.path), f.path("Harbor"));
+    assert!(db.reject_candidate("tracked", "stale").is_err());
+    assert!(db.link_candidate("tracked", "stale").is_err());
+    assert_eq!(db.all()?, items);
+    db.reject_candidate("tracked", &candidate.key)?;
+    db.scan()?;
+    assert!(db.all_with_tracking()?.1["tracked"].candidate.is_none());
+    assert!(db.link_candidate("tracked", &candidate.key).is_err());
+    let saved: Value = serde_json::from_str(&db.setting("wanted:tracked")?.unwrap())?;
+    assert_eq!(saved["rejected"][0], candidate.key);
+    assert_eq!(saved["future"], "keep");
+    assert_eq!(
+        db.link_folder("tracked", &f.path("Harbor"), false)?,
+        FolderLink::Linked(1)
+    );
+    db.scan()?;
+    let (items, tracking) = db.all_with_tracking()?;
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.wanted && i.watched));
+    assert!(
+        items
+            .iter()
+            .any(|i| !i.is_virtual && i.matched && i.season == Some(1))
+    );
+    assert!(items.iter().any(|i| i.id == "missing-2"));
+    assert!(tracking["tracked"].candidate.is_none());
+    Ok(())
+}
+
+#[test]
+fn wanted_candidate_link_rechecks_identity_and_transfers_movie_watch_mark() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    db.save(&MediaItem {
+        id: "pending".into(),
+        path: "placeholder".into(),
+        title: "Harbor".into(),
+        is_virtual: true,
+        available: false,
+        ..Default::default()
+    })?;
+    db.set_setting("wanted:pending", r#"{"id":"pending","title":"Harbor","year":2024,"kind":"Movie","type":"movie","provider":"tmdb","providerId":42}"#)?;
+    db.mark_watched("pending", true)?;
+    f.file("Harbor.mkv", "")?;
+    db.scan()?;
+    let (items, tracking) = db.all_with_tracking()?;
+    let candidate = &tracking["pending"].candidate.as_ref().unwrap().key;
+    let mut physical = items.into_iter().find(|m| !m.is_virtual).unwrap();
+    physical.provider_ids.insert("tmdb".into(), "77".into());
+    db.save(&physical)?;
+    assert!(db.link_candidate("pending", candidate).is_err());
+    assert!(db.setting("wanted:pending")?.is_some());
+    physical.provider_ids.clear();
+    physical.metadata_locked = true;
+    db.save(&physical)?;
+    assert!(db.link_candidate("pending", candidate).is_err());
+    assert!(db.setting("wanted:pending")?.is_some());
+    physical.metadata_locked = false;
+    db.save(&physical)?;
+    assert_eq!(db.link_candidate("pending", candidate)?, 1);
+    let (items, tracking) = db.all_with_tracking()?;
+    assert!(tracking.is_empty());
+    assert_eq!(items.len(), 1);
+    assert!(items[0].watched && items[0].matched && !items[0].wanted);
+    assert_eq!(items[0].metadata_id, Some(42));
+    assert!(db.setting("watched:pending")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn wanted_show_folder_link_confirms_mismatch_and_respects_locks() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    track_show(db)?;
+    for id in ["eligible", "locked", "outside", "extra", "matching"] {
+        let path = if id == "outside" {
+            "Other copy"
+        } else {
+            "Other"
+        };
+        db.save(&MediaItem {
+            id: id.into(),
+            path: f
+                .path(&format!("{path}/{id}.mkv"))
+                .to_string_lossy()
+                .into_owned(),
+            kind: "Show".into(),
+            title: "Original".into(),
+            series: Some(
+                if id == "matching" {
+                    "Harbor"
+                } else {
+                    "Original"
+                }
+                .into(),
+            ),
+            show_id: Some(if id == "matching" { "another" } else { "other" }.into()),
+            season: Some(1),
+            episode: Some(1),
+            metadata_provider: Some("tmdb".into()),
+            metadata_id: Some(if id == "matching" { 42 } else { 77 }),
+            metadata_locked: id == "locked",
+            is_extra: id == "extra",
+            ..Default::default()
+        })?;
+    }
+    let before = db.all_with_tracking()?;
+    assert_eq!(
+        db.link_folder("tracked", &f.path("Empty"), false)?,
+        FolderLink::Empty
+    );
+    assert_eq!(
+        db.link_folder("tracked", &f.path("Other"), false)?,
+        FolderLink::Confirm("Original".into())
+    );
+    assert_eq!(db.all_with_tracking()?, before);
+    assert_eq!(
+        db.link_folder("tracked", &f.path("Other"), true)?,
+        FolderLink::Linked(2)
+    );
+    let items = db.all()?;
+    assert_eq!(items.len(), 6);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.id == "eligible" && i.wanted && i.matched && i.watched)
+    );
+    assert_eq!(items.iter().filter(|m| m.show_key() == "other").count(), 3);
+    assert!(
+        items
+            .iter()
+            .filter(|m| m.wanted)
+            .all(|m| m.provider_id("tmdb").as_deref() == Some("42"))
+    );
+    assert!(
+        items
+            .iter()
+            .filter(|m| !m.wanted)
+            .all(|m| m.provider_id("tmdb").as_deref() == Some("77"))
+    );
+    Ok(())
+}
+
+#[test]
+fn wanted_show_is_still_tracked_after_last_file_arrives_until_explicit_removal() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    track_show(db)?;
+    f.file("Harbor (2024)/Season 1/S01E01.mkv", "first")?;
+    f.file("Harbor (2024)/Season 2/S02E01.mkv", "second")?;
+    db.scan()?;
+    let items = db.all()?;
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.wanted && !i.is_virtual && i.watched));
+    // A manual folder picker scans first, which may have joined the show.
+    assert_eq!(
+        db.link_folder("tracked", &f.path("Harbor (2024)"), false)?,
+        FolderLink::Linked(2)
+    );
+    let (items, tracking) = db.all_with_tracking()?;
+    assert!(items.iter().all(|i| i.wanted && i.matched));
+    assert!(tracking.contains_key("tracked"));
+    db.remove_selection(&[], &["tracked".into()])?;
+    db.scan()?;
+    let (items, tracking) = db.all_with_tracking()?;
+    assert!(tracking.is_empty());
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|i| !i.wanted && !i.is_virtual && i.watched)
+    );
+    Ok(())
+}
+
+#[test]
+fn wanted_movie_folder_links_only_the_largest_eligible_file() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    db.set_setting("wanted:pending", r#"{"id":"pending","title":"Harbor","kind":"Movie","type":"movie","provider":"tmdb","providerId":42}"#)?;
+    for (id, size) in [("pending", 0), ("short", 1), ("main", 2), ("trailer", 3)] {
+        db.save(&MediaItem {
+            id: id.into(),
+            path: f
+                .path(&format!("Film/{id}.mkv"))
+                .to_string_lossy()
+                .into_owned(),
+            title: "Harbor".into(),
+            file_size: Some(size),
+            is_extra: id == "trailer",
+            is_virtual: id == "pending",
+            available: id != "pending",
+            ..Default::default()
+        })?;
+    }
+    db.mark_watched("pending", true)?;
+    assert_eq!(
+        db.link_folder("pending", &f.path("Film"), false)?,
+        FolderLink::Linked(1)
+    );
+    let (items, tracking) = db.all_with_tracking()?;
+    assert!(tracking.is_empty());
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(
+            item.id == "main",
+            item.watched && item.matched && item.metadata_id == Some(42)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wanted_seasons_keep_a_card_offline_and_preserve_other_fields() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    track_show(db)?;
+    assert!(db.update_wanted_seasons("tracked", &[], true).is_err());
+    assert!(!db.update_wanted_seasons("tracked", &[1, 1], true)?);
+    let (items, tracking) = db.all_with_tracking()?;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].wanted && items[0].watched && items[0].season == Some(1));
+    assert!(db.setting("watched:missing-2")?.is_none());
+    assert!(tracking["tracked"].add_new_seasons);
+    assert!(db.update_wanted_seasons("tracked", &[2], false)?);
+    let items = db.all()?;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].wanted && items[0].is_virtual && items[0].episode.is_none());
+    assert_eq!(items[0].id, "tracked");
+    assert!(db.track_wanted_season("tracked", 1)?);
+    assert!(db.track_wanted_season("tracked", 0)?);
+    assert!(!db.track_wanted_season("tracked", 1)?);
+    let saved: Value = serde_json::from_str(&db.setting("wanted:tracked")?.unwrap())?;
+    assert_eq!(saved["seasons"], serde_json::json!([0, 1, 2]));
+    assert_eq!(saved["addNewSeasons"], false);
+    assert_eq!(saved["knownSeasons"][0]["future"], true);
+    assert_eq!(saved["future"], "keep");
+    Ok(())
+}
+
+#[test]
 fn wanted_episode_ranges_replace_only_covered_placeholders() -> Result<()> {
     let f = Fixture::new()?;
     let db = &f.library;
@@ -975,7 +1358,7 @@ fn wanted_episode_ranges_replace_only_covered_placeholders() -> Result<()> {
     assert!(items.iter().any(|i| i.is_virtual && i.episode == Some(3)));
     assert!(items.iter().any(|i| i.watched && !i.is_virtual));
     assert_eq!(db.reconcile_wanted()?, 0);
-    db.remove(&["tracked".into()])?;
+    db.remove_selection(&[], &["tracked".into()])?;
     assert_eq!(db.all()?.len(), 1);
     assert!(db.setting("wanted:tracked")?.is_none());
     Ok(())
