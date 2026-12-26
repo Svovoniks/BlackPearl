@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import struct
+import tarfile
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -70,6 +71,8 @@ def stage_voice(cache, media, windows):
     with zipfile.ZipFile(cache / "apm.zip") as package:
         file = "webrtc-apm.dll" if windows else "libwebrtc-apm.so"
         write(media / file, package.read(f"runtimes/{system}/native/{file}"))
+        write(media / "LICENSE-soundflow.txt", package.read("LICENSE.md"))
+        write(media / "NOTICE-soundflow.txt", package.read("SOUNDFLOW-THIRD-PARTY-NOTICES.txt"))
 
     url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
     fetch(cache / "onnxruntime.nupkg", url, ONNX)
@@ -80,6 +83,27 @@ def stage_voice(cache, media, windows):
         write(media / "LICENSE-onnxruntime.txt", package.read("LICENSE"))
         write(media / "NOTICE-onnxruntime.txt", package.read("ThirdPartyNotices.txt"))
     print(f"Verified and prepared voice components for {system}")
+
+
+def stage_helpers(cache, media, windows):
+    """Share the exact same pinned source inputs across native builds."""
+    model = PROJECT.findtext(".//LanguageModelName")
+    url = PROJECT.findtext(".//LanguageModelUrl").replace("$(LanguageModelName)", model)
+    write(media / model, fetch(cache / model, url, PROJECT.findtext(".//LanguageModelSha256")))
+    fetch(cache / "rnnoise-0.2.tar.gz", PROJECT.findtext(".//RnnoiseUrl"), PROJECT.findtext(".//RnnoiseSha256"))
+    source = cache / "whisper.cpp-1.7.6.tar.gz"
+    fetch(source, "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.7.6",
+          "166140e9a6d8a36f787a2bd77f8f44dd64874f12dd8359ff7c1f4f9acb86202e")
+    with tarfile.open(source, "r:gz") as archive:
+        def read(name):
+            return archive.extractfile(f"whisper.cpp-1.7.6/{name}").read()
+
+        notices = [b"whisper.cpp 1.7.6 https://github.com/ggml-org/whisper.cpp/releases/tag/v1.7.6", read("LICENSE")]
+        for name, start in (("miniaudio.h", b"This software is available as a choice"),
+                            ("stb_vorbis.c", b"This software is available under 2 licenses")):
+            text = read("examples/" + name)
+            notices.extend([name.encode(), text[text.index(start):]])
+        write(media / "LICENSE-whisper-cpp.txt", b"\n".join(notices))
 
 
 def stage(cache, media, windows):
@@ -114,7 +138,9 @@ if __name__ == "__main__":
     parser.add_argument("platform", choices=("linux", "windows"))
     parser.add_argument("media", type=Path)
     parser.add_argument("--cache", type=Path, default=ROOT / ".tools/language")
-    parser.add_argument("--voice", action="store_true", help="Stage Silero, ONNX Runtime and WebRTC APM")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--voice", action="store_true", help="Stage Silero, ONNX Runtime and WebRTC APM")
+    mode.add_argument("--helpers", action="store_true", help="Stage Tiny and cache Whisper and RNNoise sources")
     args = parser.parse_args()
-    prepare = stage_voice if args.voice else stage
+    prepare = stage_helpers if args.helpers else stage_voice if args.voice else stage
     prepare(args.cache, args.media, args.platform == "windows")

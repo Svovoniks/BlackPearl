@@ -1,19 +1,30 @@
 #Requires -Version 7.0
-# Assemble a local, portable x64 preview. Never pull binaries, register file
-# associations, or include project files and development data in the archive.
-[CmdletBinding()]
+# The portable archive accepts optional components. The stable installer and
+# updater require a new directory with a complete, validated Windows payload.
+[CmdletBinding(DefaultParameterSetName = 'Portable')]
 param(
     [Parameter(Mandatory)][string]$MediaDirectory,
     [string]$Exe,
-    [string]$Output
+    [Parameter(ParameterSetName = 'Portable')][string]$Output,
+    [Parameter(ParameterSetName = 'Stable', Mandatory)][string]$StageDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root 'src/BlackPearl.Gpui'
-if (!$Exe) { $Exe = Join-Path $project 'target/debug/blackpearl.exe' }
-if (!$Output) { $Output = Join-Path $root 'artifacts/BlackPearl-GPUI-win-x64.zip' }
-$Output = [IO.Path]::GetFullPath($Output)
-if ([IO.Path]::GetExtension($Output) -ne '.zip') { throw 'Choose a .zip output file.' }
+$MediaDirectory = (Get-Item -LiteralPath $MediaDirectory).FullName
+$paths = $ExecutionContext.SessionState.Path
+$stable = $PSCmdlet.ParameterSetName -eq 'Stable'
+if ($stable) {
+    if (!$Exe) { $Exe = Join-Path $project 'target/release/blackpearl.exe' }
+    $StageDirectory = $paths.GetUnresolvedProviderPathFromPSPath($StageDirectory)
+    if (Test-Path -LiteralPath $StageDirectory) { throw "Choose a new staging directory: $StageDirectory" }
+} else {
+    if (!$Exe) { $Exe = Join-Path $project 'target/debug/blackpearl.exe' }
+    if (!$Output) { $Output = Join-Path $root 'artifacts/BlackPearl-GPUI-win-x64.zip' }
+    $Output = $paths.GetUnresolvedProviderPathFromPSPath($Output)
+    if ([IO.Path]::GetExtension($Output) -ne '.zip') { throw 'Choose a .zip output file.' }
+}
+$Exe = (Get-Item -LiteralPath $Exe).FullName
 
 function Test-WindowsX64([string]$Path) {
     $stream = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
@@ -43,14 +54,43 @@ function Test-EmbeddedShaders([string]$Path) {
 }
 
 $files = [ordered]@{
-    'blackpearl.exe' = $Exe
     'libmpv-2.dll' = Join-Path $MediaDirectory 'libmpv-2.dll'
     'ffprobe.exe' = Join-Path $MediaDirectory 'ffprobe.exe'
     'ffmpeg.exe' = Join-Path $MediaDirectory 'ffmpeg.exe'
-    'README.md' = Join-Path $project 'README.md'
     'LICENSE-gpui' = Join-Path $project 'LICENSE-gpui'
     'Assets/NewEpisodes.ico' = Join-Path $root 'src/BlackPearl.Desktop/Assets/NewEpisodes.ico'
     'Assets/BlackPearl.png' = Join-Path $root 'src/BlackPearl.Desktop/Assets/BlackPearl.png'
+}
+if ($stable) {
+    $files['BlackPearl.exe'] = $Exe
+    $files['THIRD-PARTY-NOTICES.md'] = Join-Path $root 'packaging/BlackPearl-Windows-NOTICES.md'
+    # These components are optional only for local development. Missing one
+    # must not silently ship a player without voice, subtitles or track analysis.
+    foreach ($name in 'whisper-cli.exe','libcld3.dll','webrtc-apm.dll','silero_vad.onnx','rnnoise.dll','deepfilter.dll') {
+        if (!(Test-Path -LiteralPath (Join-Path $MediaDirectory $name) -PathType Leaf)) {
+            throw "Missing $name. Run scripts/prepare-gpui-windows.ps1 first."
+        }
+    }
+    $hashes = @{
+        'libmpv-2.dll' = '0cdea144d82472c0fa7b74e6184d30cbea123d2bcad9f4f8dec9bded4fccb62a'
+        'ffmpeg.exe' = 'ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07'
+        'ffprobe.exe' = 'df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08'
+        'vulkan-1.dll' = '98bc6e33b384f83e8cc36174ce1ba81357611d0cbe03462e1ca58d0663034039'
+    }
+    foreach ($name in $hashes.Keys) {
+        $file = Join-Path $MediaDirectory $name
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $hashes[$name]) { throw "Unexpected $name." }
+        $files[$name] = $file
+    }
+    foreach ($name in 'NOTICE-mpv-Copyright.txt','NOTICE-mpv-LICENSE.GPL.txt','NOTICE-mpv-LICENSE.LGPL.txt',
+                        'LICENSE-FFmpeg.txt','LICENSE-VulkanRT.txt','LICENSE-soundflow.txt','NOTICE-soundflow.txt') {
+        $files["media-licenses/$name"] = Join-Path $MediaDirectory $name
+    }
+} else {
+    $files['blackpearl.exe'] = $Exe
+    $files['README.md'] = Join-Path $project 'README.md'
+    $loader = Join-Path $MediaDirectory 'vulkan-1.dll'
+    if (Test-Path -LiteralPath $loader) { $files['vulkan-1.dll'] = $loader }
 }
 $model = 'ggml-tiny-q5_1.bin'
 $cli = Join-Path $MediaDirectory 'whisper-cli.exe'
@@ -127,7 +167,25 @@ foreach ($entry in $files.GetEnumerator()) {
     }
 }
 if (!(Test-EmbeddedShaders $Exe)) {
-    throw 'The preview has no embedded Direct3D shaders. Rebuild with the Windows SDK or set GPUI_SHADERS_DIR for a cross-build.'
+    throw 'The app has no embedded Direct3D shaders. Rebuild with the Windows SDK or set GPUI_SHADERS_DIR for a cross-build.'
+}
+if ($stable) {
+    $work = "$StageDirectory.$([guid]::NewGuid()).tmp"
+    try {
+        foreach ($entry in $files.GetEnumerator()) {
+            $destination = Join-Path $work $entry.Key
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+            [IO.File]::Copy($entry.Value, $destination)
+        }
+        & "$PSScriptRoot/copy-native-runtime.ps1" -Destination $work
+        # ONNX Runtime also imports MSVCP140_1, in addition to the base CRT.
+        if (!(Test-Path -LiteralPath "$work/msvcp140_1.dll")) { throw 'Missing msvcp140_1.dll.' }
+        [IO.Directory]::Move($work, $StageDirectory)
+        Write-Host "Staged BlackPearl for Windows x64 in $StageDirectory"
+    } finally {
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Force -Recurse }
+    }
+    return
 }
 foreach ($notice in Get-ChildItem -LiteralPath $MediaDirectory -File) {
     if ($notice.Name -match '^(LICENSE|COPYING|NOTICE)([-.][A-Za-z0-9._-]+)?$' -and !$files.Contains($notice.Name)) {
