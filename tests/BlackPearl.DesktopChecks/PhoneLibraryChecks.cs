@@ -54,7 +54,8 @@ static class PhoneLibraryChecks
             store.Setting("queuePosition", "-1");
             store.Setting("watched:harbor-3", "true");
             var paired = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Check phone", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now);
-            new LibraryPhoneStore(store).Save([paired]);
+            var display = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Check TV", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, Television: true);
+            new LibraryPhoneStore(store).Save([paired, display]);
             var dual = await DualAudioVideo(data);
             store.Save(new MediaItem("dual-audio", dual, "Dual Audio", "Movie", 2025));
             store.Save(new MediaItem("untagged-audio", UntaggedCopy(dual), "Untagged Audio", "Movie", 2025));
@@ -66,6 +67,7 @@ static class PhoneLibraryChecks
             using var remote = new PhoneRemoteHost(new PhoneRemoteOptions
             {
                 Server = url, HostKey = hostKey, PcName = "Check PC", AppVersion = "0.0.0-check", Store = new LibraryPhoneStore(store), Features = PhoneLibrary.Features,
+                Lan = new PhoneLanOptions { LoopbackOnly = true }, TvUpdateDirectory = null,
             });
             var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
             var plays = 0;
@@ -157,6 +159,7 @@ static class PhoneLibraryChecks
             Check(store.Setting("queuePosition") == "-1", "a video handed to the PC outside a queue plays on its own, not from the queue it was last in");
             await ConvertedSound(store, phone, data);
             await ConvertAnyway(phone, data);
+            await TelevisionVideo(remote, display);
             await ConvertedSubtitles(store, phone);
             phone.Send(new { type = "watch", request = 16, id = "night-signal", quality = StreamQuality.OriginalId, network = "home" });
             await phone.Next("stream", 15000);
@@ -302,6 +305,33 @@ static class PhoneLibraryChecks
         var path = Path.Combine(Path.GetDirectoryName(tagged)!, "Untagged Audio (2025).mkv");
         File.WriteAllBytes(path, bytes);
         return path;
+    }
+
+    static async Task TelevisionVideo(PhoneRemoteHost remote, PairedPhone display)
+    {
+        var address = $"http://127.0.0.1:{remote.Lan!.Port}";
+        await using var tv = await FakePhone.Connect(address, remote.PcId, display.Id, display.Secret, television: true);
+        Check(await tv.Opened() && await tv.MediaOpened(), "a paired TV connects over the local listener");
+        tv.Send(new { type = "hello", protocol = 1 });
+        Check(await tv.Next("welcome") != null, "the TV is welcomed");
+        foreach (var quality in new[] { "auto", "720p", StreamQuality.OriginalId })
+        {
+            tv.Send(new { type = "watch", request = 90, id = "small-xvid", quality, network = "home" });
+            var answer = await tv.Next("stream", 60000);
+            Check(answer?.GetProperty("kind").GetString() == "hls", $"a TV receives converted video for {quality}, even for a small file");
+            var resource = "stream/" + answer!.Value.GetProperty("streamId").GetString() + "/0";
+            var read = await tv.Read(resource, 0, 188);
+            for (var retries = 0; read.Error != null && retries < 60; retries++)
+            {
+                await Task.Delay(500);
+                read = await tv.Read(resource, 0, 188);
+            }
+            Check(read.Error == null && read.Bytes.Length == 188, $"the TV reads converted {quality} video");
+        }
+        tv.Send(new { type = "watch", request = 91, id = "night-signal", quality = "auto", network = "home" });
+        Check(await tv.Next("error", 60000) is { } error && error.GetProperty("code").GetString() == "conversion",
+            "an unreadable video gives the TV a conversion error instead of an inaccessible file");
+        tv.Send(new { type = "stream-stop" });
     }
 
     // An old DVD-sized XviD AVI with B-frames, at a bitrate below what a 480p conversion takes.

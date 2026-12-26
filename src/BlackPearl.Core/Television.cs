@@ -8,16 +8,21 @@ namespace BlackPearl.Core;
 // TV roles are bound to the saved credential. A hello or device name never grants permissions.
 public sealed partial class PhoneRemoteHost
 {
-    private string? tvInvitation;
+    private string? tvInvitation, tvInvitedBy;
     private DateTimeOffset tvExpires;
     private sealed record TvCommand(PhoneRemoteSession Sender, PhoneRemoteSession Target, long Request, long Deadline);
     private readonly Dictionary<string, TvCommand> tvPending = new();
 
-    public bool EnrollTv(string code)
+    public bool EnrollTv(string code) => EnrollTv(code, null);
+
+    private bool EnrollTv(string code, PhoneRemoteSession? controller)
     {
         if (!PhoneRemoteProtocol.IsHex(code, 32) || Lan?.State != "listening") return false;
         lock (gate)
         {
+            // Revocation and issuing an invitation must be atomic. An invitation entered on the PC has no owner.
+            if (controller != null && !Controller(controller)) return false;
+            tvInvitedBy = controller?.PhoneId;
             tvInvitation = code.ToLowerInvariant();
             tvExpires = DateTimeOffset.UtcNow.AddMinutes(2);
         }
@@ -32,7 +37,7 @@ public sealed partial class PhoneRemoteHost
             if (index < 0) return;
             phones[index] = phones[index] with { ControlTv = enabled };
             options.Store.Save(phones);
-            if (!enabled) tvInvitation = null;
+            if (!enabled && tvInvitedBy == id) tvInvitation = tvInvitedBy = null;
         }
     }
 
@@ -136,7 +141,7 @@ public sealed partial class PhoneRemoteHost
         }
         if (type == "tv-enroll")
         {
-            if (!EnrollTv(Text(message, "code") ?? "")) Error("Check the TV code and the PC’s home-network listener.");
+            if (!EnrollTv(Text(message, "code") ?? "", s)) Error("Check the TV code and the PC’s home-network listener.");
             else SendMessage(s, new { type = "done", request });
             return;
         }

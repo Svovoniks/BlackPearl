@@ -486,18 +486,23 @@ public sealed partial class PhoneRemoteHost : IDisposable
         {
             if (phones.RemoveAll(p => p.Id == phoneId) == 0) return;
             options.Store.Save(phones);
+            if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;
             sessions.Remove(phoneId, out open);
         }
         if (open is not null) { Close(open, "removed"); Disconnected?.Invoke(open); }
         Changed?.Invoke();
     }
 
+    private static bool ReceivesPlayerState(PhoneRemoteSession s) => s.Open && !s.Television && s.PhoneId != "pair";
+
+    public bool HasPlayerStateRecipients { get { lock (gate) return sessions.Values.Any(ReceivesPlayerState); } }
+
     public void Publish(RemoteState state)
     {
         var text = Wire.Serialize(state);
         PhoneRemoteSession[] open;
         // Only paired phones: a pairing session hasn't been granted anything yet.
-        lock (gate) open = sessions.Values.Where(s => s.Open && !s.Television && s.PhoneId != "pair").ToArray();
+        lock (gate) open = sessions.Values.Where(ReceivesPlayerState).ToArray();
         foreach (var session in open) Send(session, text);
     }
 
@@ -1043,7 +1048,7 @@ public sealed partial class PhoneRemoteHost : IDisposable
                     paired = new(PhoneRemoteProtocol.NewHex(16), name, PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, session.Television);
                     phones.Add(paired);
                     options.Store.Save(phones);
-                    if (session.Television) tvInvitation = null; else pairingCode = null;
+                    if (session.Television) tvInvitation = tvInvitedBy = null; else pairingCode = null;
                     session.PhoneId = paired.Id;
                     sessions.Remove(sessionKey);
                     if (sessions.Remove(paired.Id, out var stale)) Close(stale, "replaced");

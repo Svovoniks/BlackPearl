@@ -436,6 +436,8 @@ internal sealed partial class PhoneLibrary(LibraryStore library, Func<PhoneRemot
         var item = Items().FirstOrDefault(x => x.Id == id && x.Available && !x.IsVirtual);
         if (item is null || !File.Exists(item.Path)) { fail("gone", "That video isn't available on the PC. Its drive may be disconnected."); return; }
         var wanted = Text(message, "quality") ?? "auto";
+        // A TV can read only converted pieces, never a file resource. Even small or local videos need HLS.
+        if (session.Television && (wanted == "auto" || wanted == StreamQuality.OriginalId)) wanted = "1080p";
         var home = Text(message, "network") == "home";
         // At home the file plays as it is, and the probe only lists the qualities the file allows; it starts now, so a
         // video taken over from the PC isn't left stopped while it runs.
@@ -465,11 +467,12 @@ internal sealed partial class PhoneLibrary(LibraryStore library, Func<PhoneRemot
             ? (knownWidth, knownHeight) : (0, 0);
         if (wanted != StreamQuality.OriginalId && !(wanted == "auto" && home) && !item.IsMusic)
         {
-            var (converted, why, smaller) = await ConvertVideo(item, file, wanted == "auto" ? "720p" : wanted, Number(message, "audio"), Number(message, "subtitle"), TrackHint(message, "audio"), TrackHint(message, "subtitle"), qualities, Flag(message, "convertAnyway"), replaced);
+            var (converted, why, smaller) = await ConvertVideo(item, file, wanted == "auto" ? "720p" : wanted, Number(message, "audio"), Number(message, "subtitle"), TrackHint(message, "audio"), TrackHint(message, "subtitle"), qualities, session.Television || Flag(message, "convertAnyway"), replaced);
             if (Stale()) { converted?.Dispose(); return; }
             if (converted is not null) { stream = converted; durationMs = converted.Converter!.Stream.DurationMs; }
             else
             {
+                if (session.Television) { fail("conversion", "The PC could not convert this video for TV playback. Check FFmpeg and free disk space."); return; }
                 (note, convertible) = (why, smaller);
                 // The phone plays the file after all: ffmpeg has just read it for the conversion that wasn't made, and
                 // found the picture's size if the library hadn't.

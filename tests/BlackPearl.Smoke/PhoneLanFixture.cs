@@ -81,9 +81,31 @@ static class PhoneLanFixture
         tv.Send(new { type = "tv-result", request = 5, controller = token });
         check(await controller.Next("done") is { } ack && ack.GetProperty("target").GetString() == session,
             "the TV acknowledges the phone's command for the selected session");
+        check(host.HasPlayerStateRecipients, "a phone beside a TV receives PC player updates");
+        var nextCode = PhoneRemoteProtocol.NewHex(16);
+        check(host.EnrollTv(nextCode), "the PC invites a second display");
+        host.AllowTvControl(id!, false);
+        await using var second = await FakePhone.Connect(lan, "", "pair", nextCode, television: true);
+        check(await second.Opened(), "changing another display's edit permission keeps the PC invitation");
+        second.Send(hello);
+        await second.Welcome.WaitAsync(TimeSpan.FromSeconds(5));
+        second.Send(new { type = "pair", name = "Second" });
+        check(await second.Next("paired") != null, "the second display can finish pairing");
+        var lastCode = PhoneRemoteProtocol.NewHex(16);
+        controller.Send(new { type = "tv-enroll", request = 6, code = lastCode });
+        check(await controller.Next("done") != null, "the phone starts a new invitation");
         host.AllowTvControl(phone.Id, false);
-        controller.Send(new { type = "tv-targets", request = 6 });
+        await using (var revoked = await FakePhone.Connect(lan, "", "pair", lastCode, television: true))
+            check(!await revoked.Opened(1500), "revoking a phone cancels its outstanding invitation");
+        controller.Send(new { type = "tv-targets", request = 7 });
         check(await controller.Next("error") != null, "revoking TV control takes effect immediately");
+        host.AllowTvControl(phone.Id, true);
+        controller.Send(new { type = "tv-enroll", request = 8, code = lastCode });
+        check(await controller.Next("done") != null, "the phone can invite again after reauthorization");
+        host.Forget(phone.Id);
+        check(!host.HasPlayerStateRecipients && host.Connected.Count == 2, "TV-only sessions need no PC player state");
+        await using var forgotten = await FakePhone.Connect(lan, "", "pair", lastCode, television: true);
+        check(!await forgotten.Opened(1500), "forgetting a phone cancels its outstanding invitation");
     }
 
     public static async Task Run(Action<bool, string> check)

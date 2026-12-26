@@ -289,7 +289,7 @@ public partial class MainWindow
     // while playing so phones that advance the position themselves don't drift.
     private void PublishPhoneRemoteState(bool force = false)
     {
-        if (phoneRemote is not { } remote || remote.Connected.Count == 0) { phoneRemoteSentKey = null; return; }
+        if (phoneRemote is not { } remote || !remote.HasPlayerStateRecipients) { phoneRemoteSentKey = null; return; }
         var state = PhoneRemoteState();
         var key = Wire.Serialize(state with { PositionMs = 0 });
         var now = Environment.TickCount64;

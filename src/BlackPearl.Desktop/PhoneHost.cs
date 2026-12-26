@@ -375,7 +375,7 @@ internal sealed class PhoneHostProcess(LibraryStore library)
     {
         if (tray is null || remote is not { } link) return;
         var connected = link.Connected.Count;
-        tray.Tip = connected > 0 ? $"BlackPearl: {connected} phone{(connected == 1 ? "" : "s")} connected" : "BlackPearl: your phone can reach this PC's library";
+        tray.Tip = connected > 0 ? $"BlackPearl: {connected} device{(connected == 1 ? "" : "s")} connected" : "BlackPearl: your phone can reach this PC's library";
     }
 
     // Continue on the PC: BlackPearl opens and plays the video from where the phone was. The phone hears "done" first;
