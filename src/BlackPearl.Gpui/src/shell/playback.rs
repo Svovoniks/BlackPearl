@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    browse::catalog::{playback_candidates, playback_order},
     library::store::PlaybackProgress,
     player::{Autoplay, EndActions, QueueData, QueueRequest, QueueRow},
     queues::{self, QueueSelection},
@@ -95,9 +96,8 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
     // Continue in the release the viewer actually opened, including when
     // it differs from the pinned version shown on the series page. Compare
     // offline copies too for version labels, then exclude them from playback.
-    crate::browse::catalog::preferred_for_playback(items, &members, Some(&item.id))
+    playback_order(items, playback_candidates(items, &members, item))
         .into_iter()
-        .filter(|&i| playable(&items[i]))
         .map(|i| items[i].id.clone())
         .collect()
 }
@@ -1260,6 +1260,11 @@ mod tests {
         assert_eq!(player.ids, ["1", "2", "3"]);
         assert_eq!(player.neighbor(1, &by_id), Some(1));
         assert_eq!(player.destination(), Destination::Room);
+        // Track numbers can repeat. Opening a later track must not move it
+        // ahead of an earlier one with the same number.
+        let mut tracks = tracks;
+        tracks[0].episode = Some(1);
+        assert_eq!(siblings(&tracks[0], &tracks), ["1", "2", "3"]);
     }
     fn episode(id: &str, number: i32) -> MediaItem {
         MediaItem {
@@ -1431,6 +1436,9 @@ mod tests {
             }
         }
         assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
+        let mut combined = episode("combined", 1);
+        combined.episode_end = Some(2);
+        files.push(combined);
         files[0].available = false;
         assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
         files[3].available = false;
@@ -1438,9 +1446,56 @@ mod tests {
     }
 
     #[test]
+    fn next_after_a_single_episode_ignores_overlapping_releases_unless_queued() {
+        let mut double = episode("double", 1);
+        double.episode_end = Some(2);
+        let files = [
+            episode("one", 1),
+            episode("two", 2),
+            episode("three", 3),
+            double,
+        ];
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        for room in [false, true] {
+            let mut state = Playback {
+                current: Some(files[0].clone()),
+                room,
+                ..Default::default()
+            };
+            state.refresh_current(&files);
+            let (previous, next, actions) = state.controls(&files, &by_id, room);
+            assert!(!previous && next);
+            assert_eq!(actions.next_episode.as_deref(), Some("two"));
+            assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "two"));
+            let next = state.neighbor(1, &by_id).unwrap();
+            assert_eq!(state.ids[next], "two");
+            if room {
+                let (previous, next, actions) = state.controls(&files, &by_id, false);
+                assert!(!previous && !next && actions.next_episode.is_none());
+                assert!(matches!(actions.autoplay, Autoplay::Stop));
+            }
+
+            state.queue = true;
+            state.ids = vec!["one".into(), "double".into()];
+            let (_, next, actions) = state.controls(&files, &by_id, room);
+            assert!(next && matches!(actions.autoplay, Autoplay::Queue));
+            assert_eq!(actions.next_episode.as_deref(), Some("two"));
+            let next = state.neighbor(1, &by_id).unwrap();
+            assert_eq!(state.ids[next], "double");
+        }
+        assert_eq!(siblings(&files[1], &files), ["one", "two", "three"]);
+        assert_eq!(siblings(&files[3], &files), ["double", "three"]);
+        let mut files = files;
+        files[1].available = false;
+        assert_eq!(siblings(&files[0], &files), ["one", "three"]);
+    }
+
+    #[test]
     fn autoplay_skips_covered_episodes_and_respects_a_manual_version() {
         let mut double = episode("double", 2);
         double.episode_end = Some(3);
+        let mut overlapping = episode("later-double", 3);
+        overlapping.episode_end = Some(4);
         let mut bonus = episode("extra", 5);
         bonus.is_bonus = true;
         let mut missing = episode("missing", 6);
@@ -1453,6 +1508,7 @@ mod tests {
             episode("fourth", 4),
             bonus,
             missing,
+            overlapping,
         ];
         assert_eq!(siblings(&files[0], &files), ["first", "double", "fourth"]);
         assert_eq!(siblings(&files[3], &files), ["first", "double", "fourth"]);

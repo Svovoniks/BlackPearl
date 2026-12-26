@@ -62,6 +62,24 @@ impl Fixture {
 }
 
 #[test]
+fn phone_hidden_resume_does_not_return_a_finished_film_to_unwatched() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save_film_copies()?;
+    let db = &f.host.db;
+    db.mark_watched("HD", true)?;
+    db.set_setting("position:UHD", "42000")?;
+    db.set_setting("played:UHD", "7")?;
+    assert_eq!(f.continuing().unwrap()["id"], "UHD");
+    db.set_setting("continue-hidden:UHD", "8")?;
+    assert!(f.continuing().is_none());
+    let unwatched = || f.ask(json!({"type":"browse","unwatched":true}))["total"].clone();
+    assert_eq!(unwatched(), 0);
+    db.mark_watched("HD", false)?;
+    assert_eq!(unwatched(), 1);
+    Ok(())
+}
+
+#[test]
 fn phone_home_follows_the_next_episode_instead_of_an_older_rewatch() -> Result<()> {
     use crate::browse::catalog::Catalog;
     let f = Fixture::new()?;
@@ -192,6 +210,129 @@ fn phone_next_follows_a_chosen_release_when_its_other_copy_goes_offline() -> Res
 }
 
 #[test]
+fn watch_history_survives_clearing_a_different_film_copy() -> Result<()> {
+    use crate::browse::catalog::{Catalog, Level};
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    f.save_film_copies()?;
+    db.save_progress("UHD", 61_000, 240_000, false)?;
+    let played = db.setting("played:UHD")?;
+    for phone in [true, false] {
+        db.mark_watched("HD", true)?;
+        db.set_setting("rewatch:HD", "29000")?;
+        if phone {
+            let reply =
+                f.ask(json!({"type":"mark-watched","id":"HD","level":"movie","watched":false}));
+            assert_eq!(reply["type"], "done");
+        } else {
+            let catalog = Catalog::new(db.all()?);
+            let ids = catalog.marked(catalog.by_id["HD"], Level::File, false);
+            db.mark_many_watched(ids.iter().map(|&i| catalog.items[i].id.as_str()), false)?;
+        }
+        assert_eq!(db.setting("position:UHD")?.as_deref(), Some("61000"));
+        assert_eq!(db.setting("played:UHD")?, played);
+        assert_eq!(db.setting("rewatch:HD")?, None);
+        assert!(db.all()?.iter().all(|m| !m.watched));
+        let next = f.continuing().unwrap();
+        assert_eq!(next["id"], "UHD");
+        assert_eq!(next["positionMs"], 61_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_history_distinguishes_card_marks_from_details_and_start_over() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    db.save_progress("film", 61_000, 240_000, false)?;
+    for watched in [true, false] {
+        let reply =
+            f.ask(json!({"type":"mark-watched","id":"film","level":"movie","watched":watched}));
+        assert_eq!(reply["type"], "done");
+        assert_eq!(db.setting("position:film")?.as_deref(), Some("61000"));
+        let film = db.all()?.remove(0);
+        assert_eq!(film.watched, watched);
+        assert_eq!(film.position_ms, if watched { 0 } else { 61_000 });
+    }
+    db.mark_detail_watched("film")?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
+    db.mark_watched("film", false)?;
+    db.save_progress("film", 61_000, 240_000, false)?;
+    db.restart_video("film")?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
+    Ok(())
+}
+
+#[test]
+fn watch_history_of_disconnected_episodes_counts_without_listing_them() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    f.save("BW", Some(1), "BW")?;
+    f.save("Color", Some(1), "Color")?;
+    let mut offline = db.all()?.into_iter().find(|m| m.id == "Color").unwrap();
+    offline.available = false;
+    offline.episode_title = Some("Invisible cut".into());
+    db.save(&offline)?;
+    db.mark_watched("Color", true)?;
+    let series = || f.ask(json!({"type":"browse","category":2}));
+    let seasons = || f.ask(json!({"type":"browse","parentId":"BW"}));
+    let episodes = || f.ask(json!({"type":"browse","parentId":"BW","season":1}));
+    for page in [episodes(), seasons(), series()] {
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["entries"][0]["id"], "BW");
+        assert_eq!(page["entries"][0]["watched"], true);
+        for hidden in ["Color", "Invisible cut", ".mkv"] {
+            assert!(!page.to_string().contains(hidden));
+        }
+    }
+    assert_eq!(
+        f.ask(json!({"type":"browse","query":"Invisible cut"}))["total"],
+        0
+    );
+    assert_eq!(
+        f.ask(json!({"type":"browse","parentId":"Color"}))["type"],
+        "error"
+    );
+    // A distinct episode still counts towards the season even while absent.
+    offline.id = "away".into();
+    offline.path = "unmounted/episode2.mkv".into();
+    offline.episode = Some(2);
+    db.save(&offline)?;
+    assert_eq!(episodes()["total"], 1);
+    assert_eq!(episodes()["entries"][0]["watched"], true);
+    assert_eq!(seasons()["entries"][0]["watched"], false);
+    assert_eq!(series()["entries"][0]["watched"], false);
+    assert_eq!(series()["entries"][0]["episodes"], 1);
+    db.mark_watched("away", true)?;
+    assert_eq!(seasons()["entries"][0]["watched"], true);
+    assert_eq!(series()["entries"][0]["watched"], true);
+    Ok(())
+}
+
+#[test]
+fn watch_history_of_a_disconnected_film_yields_to_the_visible_copys_place() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save_film_copies()?;
+    let db = &f.host.db;
+    let mut hd = db.all()?.into_iter().find(|m| m.id == "HD").unwrap();
+    hd.available = false;
+    db.save(&hd)?;
+    db.mark_watched("HD", true)?;
+    for position in [0, 9_999, 10_000, 61_000] {
+        db.set_setting("position:UHD", &position.to_string())?;
+        let page = f.ask(json!({"type":"browse","category":1}));
+        assert_eq!(page["total"], 1);
+        let entry = &page["entries"][0];
+        assert_eq!(entry["id"], "UHD");
+        assert_eq!(entry["positionMs"], position);
+        assert_eq!(entry["watched"], position < 10_000);
+        assert!(!entry["caption"].as_str().unwrap().contains("version"));
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_unwatch_clears_combined_files_covering_the_episode() -> Result<()> {
     let f = Fixture::new()?;
     f.save("second", Some(2), "")?;
@@ -209,10 +350,14 @@ fn phone_unwatch_clears_combined_files_covering_the_episode() -> Result<()> {
         ..Default::default()
     })?;
     db.mark_many_watched(["combined", "third"], true)?;
+    db.set_setting("rewatch:combined", "24000")?;
+    db.set_setting("position:second", "61000")?;
     let reply =
         f.ask(json!({"type":"mark-watched","id":"second","level":"episode","watched":false}));
     assert_eq!(reply["type"], "done");
     assert_eq!(db.setting("watched:combined")?.as_deref(), Some("false"));
+    assert_eq!(db.setting("rewatch:combined")?, None);
+    assert_eq!(db.setting("position:second")?.as_deref(), Some("61000"));
     assert_eq!(db.setting("watched:third")?.as_deref(), Some("true"));
     Ok(())
 }
@@ -702,6 +847,40 @@ fn takeover_keeps_the_desktop_viewing_even_after_marking_watched() -> Result<()>
 }
 
 #[test]
+fn watch_history_phone_undo_keeps_the_desktop_pause_and_its_next_sample() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let item = db.all()?.remove(0);
+    let mut desktop = store::PlaybackProgress::default();
+    let mark = |watched: bool| {
+        assert_eq!(
+            f.ask(json!({"type":"mark-watched","id":"film","level":"movie","watched":watched}))["type"],
+            "done"
+        );
+    };
+    assert!(desktop.report(21_000, true));
+    desktop.save(db, &item, 21_000, 120_000, true, false)?;
+    mark(true);
+    desktop.save(db, &item, 21_000, 120_000, true, false)?;
+    mark(false);
+    desktop.save(db, &item, 21_000, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("21000"));
+    // Resume and pause before another throttled save has updated the checkpoint.
+    desktop.report(35_000, false);
+    assert!(desktop.report(36_000, true));
+    desktop.save(db, &item, 36_000, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("36000"));
+    mark(true);
+    desktop.save(db, &item, 36_000, 120_000, true, false)?;
+    mark(false);
+    f.ask(json!({"type":"progress","id":"film","positionMs":71000,"durationMs":120000}));
+    desktop.save(db, &item, 36_000, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("71000"));
+    Ok(())
+}
+
+#[test]
 fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;
@@ -711,7 +890,7 @@ fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
     assert!(desktop.report(21_000, true));
     let mut save = || desktop.save(db, &item, 21_000, 120_000, true, false);
     save()?;
-    db.mark_watched("film", true)?;
+    db.mark_detail_watched("film")?;
     save()?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
     assert!(db.setting("rewatch:film")?.is_none());
@@ -726,7 +905,7 @@ fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
     assert_eq!(db.all()?.remove(0), phone);
     // A phone can also save after the mark was undone but before the
     // desktop has seen that undo. Its newer place must still win.
-    db.mark_watched("film", true)?;
+    db.mark_detail_watched("film")?;
     save()?;
     db.mark_watched("film", false)?;
     f.ask(json!({"type":"progress","id":"film","positionMs":72000,"durationMs":120000}));
@@ -1109,5 +1288,41 @@ fn pages_stay_bounded_with_long_unicode_summaries() -> Result<()> {
         f.ask(json!({"type":"browse","query":"a".repeat(101)}))["code"],
         "browse"
     );
+    Ok(())
+}
+
+#[test]
+fn next_after_a_single_episode_checks_playable_files_before_collapsing_ranges() -> Result<()> {
+    let f = Fixture::new()?;
+    for (id, n) in [("one", 1), ("two", 2), ("three", 3), ("double", 1)] {
+        f.save(id, Some(n), "")?;
+    }
+    let db = &f.host.db;
+    let mut double = db.all()?.into_iter().find(|m| m.id == "double").unwrap();
+    double.episode_end = Some(2);
+    db.save(&double)?;
+    let watch = |id| f.ask(json!({"type":"watch","id":id,"network":"home"}));
+    assert_eq!(watch("one")["next"]["id"], "two");
+    assert_eq!(watch("two")["previous"]["id"], "one");
+    assert_eq!(watch("double")["next"]["id"], "three");
+    let episodes = f.ask(json!({"type":"browse","episodesOf":"one"}));
+    assert_eq!(episodes["entries"][1]["id"], "two");
+    assert_eq!(episodes["total"], 3);
+    db.set_queues(&[SavedQueue {
+        id: "q".into(),
+        name: "Tonight".into(),
+        media_ids: vec!["one".into(), "double".into()],
+    }])?;
+    let queued = f.ask(json!({"type":"watch","queue":"q","id":"one","network":"home"}));
+    assert_eq!(queued["next"]["id"], "double");
+    assert_eq!(queued["next"]["queueIndex"], 1);
+
+    // A vanished double episode must not hide either of the two singles.
+    double.episode = Some(2);
+    double.episode_end = Some(3);
+    db.save(&double)?;
+    assert_eq!(watch("one")["next"]["id"], "double");
+    std::fs::remove_file(&double.path)?;
+    assert_eq!(watch("one")["next"]["id"], "two");
     Ok(())
 }

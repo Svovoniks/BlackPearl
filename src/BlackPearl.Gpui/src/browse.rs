@@ -64,6 +64,7 @@ pub enum BrowseEvent {
     HideContinue { id: String, title: String },
     PlayAll(Vec<String>),
     SetWatched(Vec<String>, bool),
+    MarkDetailWatched(String),
     QueueMany(Vec<String>),
     FixMatch(String),
     FindSubtitles(String),
@@ -341,6 +342,7 @@ impl Browse {
         self.home_dirty |= old.started != title.started
             || old.watched != title.watched
             || old.hidden != title.hidden
+            || old.home_unwatched != title.home_unwatched
             || old.next.is_some() != title.next.is_some();
         if !self.home_dirty && title.last_played > old.last_played {
             self.home.promote(&self.db, title_index);

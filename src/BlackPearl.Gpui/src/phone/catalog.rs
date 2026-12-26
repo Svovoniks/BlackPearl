@@ -3,7 +3,7 @@
 //! cannot cross the data channel.
 use super::{protocol::error, *};
 use crate::browse::catalog::{
-    Card, Catalog, Level, Location, episode_art, preferred_for_playback, version_label,
+    Card, Catalog, Level, Location, episode_art, playback_candidates, playback_order, version_label,
 };
 use crate::{browse::BrowsePage, library::store};
 use sha2::{Digest, Sha256};
@@ -104,17 +104,21 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
         }
     }
     let mut items = host.db.all()?;
-    if kind == "browse" && msg["queue"].is_null() && msg["episodesOf"].is_null() {
+    let db = if kind == "browse" && !msg["queue"].is_string() && !msg["episodesOf"].is_string() {
         if msg["home"] == true || msg["unwatched"] == true {
             // Home needs the viewing history of disconnected copies too.
             // The catalog only chooses playable files as continuation targets.
             items.retain(|m| !m.is_extra && !m.is_virtual && !m.is_music());
+            Catalog::new(items)
         } else {
             let missing = msg["missing"] == true;
-            items.retain(|m| !m.is_extra && (ready(m) || (missing && m.is_virtual)));
+            Catalog::for_listing(items, |m| {
+                !m.is_extra && (ready(m) || (missing && m.is_virtual))
+            })
         }
-    }
-    let db = Catalog::new(items);
+    } else {
+        Catalog::new(items)
+    };
     let queues = host.db.queues()?;
     let ctx = Listing {
         host,
@@ -276,7 +280,7 @@ impl Listing<'_> {
             .filter_map(|(place, id)| Some((place, *self.db.by_id.get(id)?)))
             .collect()
     }
-    fn episodes(&self, id: &str) -> Places {
+    fn episode_candidates(&self, id: &str) -> Vec<usize> {
         let Some(card) = self.db.title(id) else {
             return vec![];
         };
@@ -300,9 +304,11 @@ impl Listing<'_> {
                     && (episode.id == id || episode.numbering_conflict.is_none())
             })
             .collect();
-        preferred_for_playback(&self.db.items, &members, Some(id))
+        playback_candidates(&self.db.items, &members, anchor)
+    }
+    fn episodes(&self, candidates: Vec<usize>) -> Places {
+        playback_order(&self.db.items, candidates)
             .into_iter()
-            .filter(|&i| self.db.items[i].id == id || ready(&self.db.items[i]))
             .enumerate()
             .collect()
     }
@@ -356,7 +362,7 @@ impl Listing<'_> {
             } else if card.next.is_some_and(|i| ready(&self.db.items[i])) {
                 if !card.hidden {
                     ongoing.push(card)
-                } else if !card.watched {
+                } else if card.home_unwatched {
                     removed.push(card)
                 }
             }
@@ -416,7 +422,7 @@ impl Listing<'_> {
                 } else if let Some(id) = msg["episodesOf"].as_str()
                     && let Some(c) = self.db.title(id)
                 {
-                    (self.episodes(id), c.title.as_str())
+                    (self.episodes(self.episode_candidates(id)), c.title.as_str())
                 } else {
                     return error("browse", "This list is no longer available.");
                 };
@@ -660,60 +666,43 @@ impl Listing<'_> {
             self.host.media.stop(phone);
             return Ok(done());
         }
-        let (queue, places, cursor) = if let Some((q, places, cursor)) = queue {
+        let playable_step = |i: usize, place: Option<usize>| {
+            let item = &self.db.items[i];
+            (ready(item) && Path::new(&item.path).is_file()).then(||json!({
+                "id":item.id,"title":limit(&item.queue_title(),180),"detail":limit(&detail(item),240),
+                "queueIndex":place
+            }))
+        };
+        let queued = queue.is_some();
+        let step = |&(place, i): &(usize, usize)| playable_step(i, queued.then_some(place));
+        let (queue, places, cursor, next) = if let Some((q, places, cursor)) = queue {
+            let next = places.iter().skip(cursor + 1).find_map(step);
             (
                 json!({"id":q.id,"name":limit(&q.name,120),"index":places[cursor].0}),
                 places,
                 cursor,
+                next,
             )
         } else if m.series.is_some() && !m.is_music() {
-            let places = self.episodes(&m.id);
-            let cursor = places.iter().position(|&(_, i)| i == index).or_else(|| {
-                places.iter().position(|&(_, i)| {
-                    let v = &self.db.items[i];
-                    (v.season, v.episode) == (m.season, m.episode)
-                })
-            });
-            if let Some(cursor) = cursor {
-                (Value::Null, places, cursor)
+            let candidates = self.episode_candidates(&m.id);
+            // Check the disk only as far as the first playable file. A missing
+            // combined file must not hide a shorter release in the same slot.
+            let next = if m.numbering_conflict.is_none() {
+                candidates
+                    .iter()
+                    .skip_while(|&&i| i != index)
+                    .skip(1)
+                    .find_map(|&i| playable_step(i, None))
             } else {
-                (Value::Null, vec![], 0)
-            }
+                None
+            };
+            let places = self.episodes(candidates);
+            let cursor = places.iter().position(|&(_, i)| i == index).unwrap_or(0);
+            (Value::Null, places, cursor, next)
         } else {
-            (Value::Null, vec![], 0)
-        };
-        let step = |&(place, i): &(usize, usize)| {
-            let item = &self.db.items[i];
-            (ready(item) && Path::new(&item.path).is_file()).then(||json!({
-                "id":item.id,"title":limit(&item.queue_title(),180),"detail":limit(&detail(item),240),
-                "queueIndex":(!queue.is_null()).then_some(place)
-            }))
+            (Value::Null, vec![], 0, None)
         };
         let previous = places.iter().take(cursor).rev().find_map(step);
-        let next = places
-            .iter()
-            .skip(cursor + 1)
-            .find_map(|pair @ &(place, i)| {
-                if !queue.is_null() {
-                    return step(pair);
-                }
-                let candidate = &self.db.items[i];
-                if m.numbering_conflict.is_some()
-                    || (candidate.season, candidate.episode)
-                        <= (m.season, m.episode_end.or(m.episode))
-                {
-                    return None;
-                }
-                // The preferred file can disappear before a scan notices it.
-                // Check its alternate copies before skipping an entire episode.
-                step(pair).or_else(|| {
-                    self.db
-                        .versions(i)
-                        .into_iter()
-                        .filter(|&other| other != i)
-                        .find_map(|other| step(&(place, other)))
-                })
-            });
         let first = if next.is_some() {
             None
         } else if !queue.is_null() {

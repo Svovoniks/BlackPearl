@@ -361,22 +361,12 @@ fn home_titles(items: Vec<MediaItem>) -> (Home, Vec<MediaItem>) {
             main,
             started: c.started,
         });
-        if !c.started {
+        if c.home_unwatched {
             newest.push((title, c.added));
-        } else if let Some(next) = c.next.and_then(|i| indices[i]) {
-            if !c.hidden {
-                continuing.push((next, c.last_played));
-            } else {
-                // Hiding a rewatch never returns a finished film to Unwatched.
-                let finished = if m.series.is_none() {
-                    c.members.iter().any(|&i| db.items[i].watched)
-                } else {
-                    c.watched
-                };
-                if !finished {
-                    newest.push((title, c.added));
-                }
-            }
+        } else if !c.hidden
+            && let Some(next) = c.next.and_then(|i| indices[i])
+        {
+            continuing.push((next, c.last_played));
         }
     }
     // The offer is immutable. Sort once so browsing further pages of the
@@ -1558,6 +1548,22 @@ mod tests {
         assert_eq!(ids.len(), 31);
         assert_eq!(&ids[29..], &["4-HD", "1-HD"]);
         assert_eq!(offers.draw(Default::default()).unwrap().unseen, 32);
+    }
+
+    #[test]
+    fn room_hidden_resume_on_a_special_only_returns_unfinished_shows() {
+        let mut regular = episode(1, 1);
+        regular.watched = true;
+        let special = MediaItem {
+            position_ms: 42_000,
+            hidden_at: 10,
+            ..episode(0, 2)
+        };
+        let finished = Offers::new(vec![regular.clone(), special.clone()]);
+        assert!(unwatched(&finished).entries.is_empty());
+        regular.watched = false;
+        let unfinished = Offers::new(vec![regular, special]);
+        assert_eq!(unwatched(&unfinished).total, 1);
     }
 
     #[test]

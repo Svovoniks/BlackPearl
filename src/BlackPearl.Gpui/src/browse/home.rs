@@ -149,7 +149,7 @@ impl Home {
         self.continuing.truncate(20);
     }
 
-    pub fn rebuild(&mut self, db: &Catalog, cx: &gpui::App) {
+    fn collect_titles(&mut self, db: &Catalog) {
         self.continuing.clear();
         self.seen.clear();
         self.unseen.clear();
@@ -167,7 +167,7 @@ impl Home {
                         self.continuing.push(i);
                     } else {
                         self.removed = true;
-                        if !c.watched {
+                        if c.home_unwatched {
                             self.unwatched.push(i);
                         }
                     }
@@ -179,9 +179,6 @@ impl Home {
         self.continuing
             .sort_by_key(|&i| Reverse(db.titles[i].last_played));
         self.continuing.truncate(20);
-        self.focus.resize_with(self.continuing.len().max(1), || {
-            cx.focus_handle().tab_stop(true)
-        });
         let newest = |&i: &usize| {
             let c = &db.titles[i];
             (Reverse(c.added), db.items[c.main].title_key())
@@ -189,6 +186,13 @@ impl Home {
         self.unseen.sort_by_cached_key(newest);
         self.unwatched.extend(self.unseen.iter().take(30));
         self.unwatched.sort_by_cached_key(newest);
+    }
+
+    pub fn rebuild(&mut self, db: &Catalog, cx: &gpui::App) {
+        self.collect_titles(db);
+        self.focus.resize_with(self.continuing.len().max(1), || {
+            cx.focus_handle().tab_stop(true)
+        });
         for i in 0..3 {
             if self.seeds[i] == 0 {
                 self.seeds[i] = rand::random();
@@ -1268,6 +1272,104 @@ impl Browse {
                 ),
         )
         .on_click(cx.listener(open))
+    }
+}
+
+#[cfg(test)]
+mod hidden_resume {
+    use super::*;
+
+    fn check(files: Vec<MediaItem>, next: &str, unwatched: bool) {
+        let db = Catalog::new(files);
+        let mut home = Home::default();
+        home.collect_titles(&db);
+        let card = &db.titles[0];
+        assert_eq!(db.items[card.next.unwrap()].id, next);
+        assert!(!card.watched, "the poster still shows unfinished progress");
+        assert!(home.removed && home.continuing.is_empty());
+        assert_eq!(home.seen, [0]);
+        assert!(home.unseen.is_empty());
+        assert_eq!(!home.unwatched.is_empty(), unwatched);
+        let mut all = Location::new(BrowsePage::Search);
+        all.search.filters[6] = "Unwatched".into();
+        assert_eq!(!db.browse(&all).is_empty(), unwatched);
+    }
+
+    #[test]
+    fn special_or_bonus_does_not_reopen_a_finished_show() {
+        let mut episode = MediaItem {
+            id: "regular".into(),
+            kind: "Show".into(),
+            series: Some("Example".into()),
+            season: Some(1),
+            episode: Some(1),
+            watched: true,
+            ..Default::default()
+        };
+        let mut special = MediaItem {
+            id: "pilot".into(),
+            season: Some(0),
+            episode: None,
+            watched: false,
+            position_ms: 60_000,
+            hidden_at: 10,
+            ..episode.clone()
+        };
+        check(vec![episode.clone(), special.clone()], "pilot", false);
+        special.is_bonus = true;
+        special.season = Some(1);
+        check(vec![episode.clone(), special.clone()], "pilot", false);
+        episode.position_ms = 30_000; // Rewatching a regular episode.
+        check(vec![episode.clone(), special.clone()], "pilot", false);
+        episode.position_ms = 0;
+        episode.watched = false;
+        check(vec![episode, special], "pilot", true);
+    }
+
+    #[test]
+    fn specials_only_show_still_needs_its_remaining_specials() {
+        let first = MediaItem {
+            id: "first".into(),
+            kind: "Show".into(),
+            series: Some("Example".into()),
+            season: Some(0),
+            episode: Some(1),
+            watched: true,
+            ..Default::default()
+        };
+        let second = MediaItem {
+            id: "second".into(),
+            episode: Some(2),
+            watched: false,
+            hidden_at: 10,
+            ..first.clone()
+        };
+        check(vec![first, second], "second", true);
+    }
+
+    #[test]
+    fn a_finished_copy_keeps_a_film_out_of_unwatched() {
+        let mut hd = MediaItem {
+            id: "HD".into(),
+            path: "Film HD.mkv".into(),
+            provider_ids: [("tmdb".into(), "123".into())].into(),
+            watched: true,
+            ..Default::default()
+        };
+        let uhd = MediaItem {
+            id: "UHD".into(),
+            path: "Film UHD.mkv".into(),
+            watched: false,
+            position_ms: 42_000,
+            last_played: 7,
+            hidden_at: 8,
+            ..hd.clone()
+        };
+        check(vec![hd.clone(), uhd.clone()], "UHD", false);
+        hd.available = false;
+        check(vec![hd.clone(), uhd.clone()], "UHD", false);
+        hd.watched = false;
+        check(vec![hd, uhd], "UHD", true);
     }
 }
 

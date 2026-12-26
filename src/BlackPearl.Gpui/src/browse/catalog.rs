@@ -114,6 +114,7 @@ pub(crate) struct Card {
     pub added: i64,
     pub last_played: i64,
     pub hidden: bool,
+    pub home_unwatched: bool,
     pub next: Option<usize>,
     show_progress: Option<Arc<ShowProgress>>,
 }
@@ -123,6 +124,7 @@ pub(crate) struct Catalog {
     pub by_id: HashMap<String, usize>,
     pub titles: Vec<Card>,
     pub title_for: HashMap<usize, usize>,
+    history_only: HashMap<String, Vec<usize>>,
     pub filters: [Vec<String>; 7],
     pub extras: HashMap<String, Vec<usize>>,
     pub unavailable: usize,
@@ -238,23 +240,10 @@ fn film_order(m: &MediaItem) -> (bool, bool, bool, std::cmp::Reverse<i64>, Strin
     )
 }
 
-fn preferred(items: &[MediaItem], members: &[usize]) -> Vec<usize> {
-    preferred_for_playback(items, members, None)
-}
-
-pub(crate) fn preferred_for_playback(
-    items: &[MediaItem],
-    members: &[usize],
-    selected: Option<&str>,
-) -> Vec<usize> {
+fn ranked_files(items: &[MediaItem], members: &[usize], selected: Option<&str>) -> Vec<usize> {
     let mut preferred = HashSet::new();
     if let Some(&first) = members.first() {
         let title = &items[first];
-        if title.series.is_none() {
-            let mut files = members.to_vec();
-            files.sort_by_cached_key(|&i| film_order(&items[i]));
-            return files;
-        }
         if !title.is_music() && (selected.is_some() || title.preferred_version.is_some()) {
             let mut versions = HashMap::<_, Vec<_>>::new();
             for &i in members {
@@ -300,7 +289,6 @@ pub(crate) fn preferred_for_playback(
         (
             m.is_virtual,
             !m.available,
-            selected != Some(m.id.as_str()),
             !preferred.contains(i),
             std::cmp::Reverse(
                 m.episode_end
@@ -311,6 +299,66 @@ pub(crate) fn preferred_for_playback(
             m.path.to_lowercase(),
         )
     });
+    files
+}
+
+// Rank copies within each episode before deciding which episodes a file covers.
+// E1–2 must not hide E2 when watching E1, or hide E1 when going back from E2.
+// Keep all copies in each slot so a phone can try another file on disk.
+pub(crate) fn playback_candidates(
+    items: &[MediaItem],
+    members: &[usize],
+    current: &MediaItem,
+) -> Vec<usize> {
+    let mut files = ranked_files(items, members, Some(&current.id));
+    files.retain(|&i| {
+        let m = &items[i];
+        if m.id == current.id {
+            return true;
+        }
+        if !m.available || m.is_virtual || m.path.is_empty() {
+            return false;
+        }
+        current.is_music()
+            || m.season != current.season
+            || m.episode_end.max(m.episode) < current.episode
+            || m.episode > current.episode_end.max(current.episode)
+    });
+    files.sort_by_key(|&i| {
+        let m = &items[i];
+        (m.season.unwrap_or(i32::MAX), m.episode.unwrap_or(i32::MAX))
+    });
+    files
+}
+
+// In playback order a file competes only with files starting at or before it.
+// Later overlapping ranges must not replay an episode in the same run.
+pub(crate) fn playback_order(items: &[MediaItem], mut files: Vec<usize>) -> Vec<usize> {
+    let mut through = None;
+    files.retain(|&i| {
+        let m = &items[i];
+        if m.is_music() {
+            return true;
+        }
+        let (Some(season), Some(episode)) = (m.season, m.episode) else {
+            return true;
+        };
+        if through.is_some_and(|last| (season, episode) <= last) {
+            return false;
+        }
+        through = Some((season, m.episode_end.unwrap_or(episode).max(episode)));
+        true
+    });
+    files
+}
+
+fn preferred(items: &[MediaItem], members: &[usize]) -> Vec<usize> {
+    if members.first().is_some_and(|&i| items[i].series.is_none()) {
+        let mut files = members.to_vec();
+        files.sort_by_cached_key(|&i| film_order(&items[i]));
+        return files;
+    }
+    let mut files = ranked_files(items, members, None);
     let mut covered = HashSet::new();
     files.retain(|i| {
         let m = &items[*i];
@@ -448,6 +496,12 @@ pub(crate) fn episode_meta(m: &MediaItem) -> String {
 
 impl Catalog {
     pub fn new(items: Vec<MediaItem>) -> Self {
+        Self::for_listing(items, |_| true)
+    }
+
+    // A phone lists only available files. Keep the other copies out of
+    // navigation, search, version labels and counts, but retain their history.
+    pub(crate) fn for_listing(items: Vec<MediaItem>, listed: impl Fn(&MediaItem) -> bool) -> Self {
         let mut db = Self {
             items,
             ..Default::default()
@@ -455,6 +509,15 @@ impl Catalog {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut sets: [BTreeSet<String>; 4] = Default::default();
         for (i, m) in db.items.iter().enumerate() {
+            if !listed(m) {
+                if !m.is_extra && m.extra_of.is_none() && !m.is_virtual && !m.is_music() {
+                    db.history_only
+                        .entry(m.title_key().to_lowercase())
+                        .or_default()
+                        .push(i);
+                }
+                continue;
+            }
             db.by_id.insert(m.id.clone(), i);
             if m.is_extra {
                 continue;
@@ -637,21 +700,38 @@ impl Catalog {
         if considered.iter().any(|&i| regular(&items[i])) {
             considered.retain(|&i| regular(&items[i]));
         }
+        // Title and season badges require even the disconnected episodes.
+        // A file only needs its own keys against the full title's coverage.
+        let history = if level == Level::File || self.history_only.is_empty() {
+            None
+        } else {
+            self.history_only
+                .get(&m.title_key().to_lowercase())
+                .map(|other| {
+                    let mut history = members.clone();
+                    history.extend(other.iter().copied().filter(|&i| match level {
+                        Level::Season(s) => items[i].season.unwrap_or(-1) == s,
+                        _ => true,
+                    }));
+                    history
+                })
+        };
+        let required = history.as_deref().unwrap_or(&members);
         // Compute coverage once per title. Season and episode badges use
         // every release, including combined files hidden by the preferred cut.
         let show = (m.series.is_some() && !m.is_music()).then(|| {
             if level != Level::Title
                 && let Some(coverage) = self.title(&m.id).and_then(|c| c.show_progress.as_ref())
             {
-                return ShowProgress::with_coverage(items, &members, coverage);
+                return ShowProgress::with_coverage(items, required, coverage);
             }
-            ShowProgress::new(items, &members, &members)
+            ShowProgress::new(items, required, required)
         });
         let started = all().any(|v| v.watched || v.position_ms >= 10_000);
         let watched = match &show {
             Some(show) => show.watched,
             None if m.series.is_none() => {
-                m.watched || (members.len() > 1 && !m.can_resume() && all().any(|v| v.watched))
+                m.watched || (!m.can_resume() && required.iter().any(|&i| items[i].watched))
             }
             None => !considered.is_empty() && considered.iter().all(|&i| items[i].watched),
         };
@@ -684,6 +764,18 @@ impl Catalog {
         if next.is_none() && show.is_some() {
             next = next_rewatch(items, &members, &considered);
         }
+        // Home returns a hidden continuation to Unwatched only if the title
+        // was never finished. The poster's watched mark has stricter rules.
+        let home_unwatched = if !started {
+            true
+        } else if !hidden || next.is_none() {
+            false
+        } else if m.series.is_none() {
+            !all().any(|v| v.watched)
+        } else {
+            // Specials count here only when there are no regular episodes.
+            considered.iter().any(|&i| !completed(i))
+        };
         let progress = if watched {
             1.0
         } else if level != Level::File
@@ -831,6 +923,7 @@ impl Catalog {
             added,
             last_played,
             hidden,
+            home_unwatched,
             next,
         }
     }
@@ -1010,7 +1103,7 @@ impl Catalog {
             "Continue watching" if !card.started || card.next.is_none() || card.hidden => {
                 return None;
             }
-            "Unwatched" if card.started && (!card.hidden || card.watched) => return None,
+            "Unwatched" if !card.home_unwatched => return None,
             "Watched" if !card.watched => return None,
             "Missing" | "Upcoming" if !all().any(|v| file_status(v) == status) => return None,
             _ => (),
@@ -1301,13 +1394,11 @@ mod tests {
                 files.push(item);
             }
         }
-        let order = |ids: &[usize]| preferred_for_playback(&files, ids, Some("Color-1"));
+        let order =
+            |ids: &[usize]| playback_order(&files, playback_candidates(&files, ids, &files[1]));
         assert_eq!(order(&[0, 1, 2, 3]), vec![1, 3]);
         assert_eq!(order(&[0, 1, 2]), vec![1, 2]);
-        assert_eq!(
-            preferred_for_playback(&files, &[0, 1, 2, 3], None),
-            vec![0, 2]
-        );
+        assert_eq!(preferred(&files, &[0, 1, 2, 3]), vec![0, 2]);
     }
 
     #[test]
