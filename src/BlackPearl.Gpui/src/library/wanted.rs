@@ -390,7 +390,40 @@ impl Wanted {
         }
         if self.movie() {
             let file = writable.next().context("No film found.")?;
-            store::write(db, self.identify(file, confirmed), Some(file))?;
+            let mut linked = self.identify(file, confirmed);
+            // A confirmed candidate can come from a different release year.
+            // Its former provider date must not contradict the selected movie.
+            // Local/locked fields take precedence. Keep the provider's original
+            // expiry deadline when moving a date off the placeholder.
+            if linked.year != file.year
+                && !linked.locked("AirDate")
+                && let Some(year) = linked.year
+                && linked
+                    .air_date
+                    .as_deref()
+                    .is_some_and(|d| !d.starts_with(&format!("{year}-")))
+            {
+                let placeholder =
+                    store::raw_item(db, &self.id)?.filter(|m| m.is_virtual && m.series.is_none());
+                linked.air_date = placeholder
+                    .as_ref()
+                    .and_then(|m| m.air_date.clone())
+                    .filter(|d| d.starts_with(&format!("{year}-")));
+                if let Some(fields) = linked.tmdb_fields.as_object_mut() {
+                    fields.remove("airDate");
+                }
+                if linked.air_date.is_some()
+                    && let Some(field) = placeholder
+                        .as_ref()
+                        .and_then(|m| m.tmdb_fields.get("airDate"))
+                {
+                    if !linked.tmdb_fields.is_object() {
+                        linked.tmdb_fields = json!({});
+                    }
+                    linked.tmdb_fields["airDate"] = field.clone();
+                }
+            }
+            store::write(db, linked, Some(file))?;
             if watched(db, &self.id)? {
                 store::put(db, &format!("watched:{}", file.id), "true")?;
             }

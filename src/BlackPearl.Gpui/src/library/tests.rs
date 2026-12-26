@@ -1123,6 +1123,8 @@ fn wanted_candidate_link_rechecks_identity_and_transfers_movie_watch_mark() -> R
         path: "placeholder".into(),
         title: "Harbor".into(),
         is_virtual: true,
+        air_date: Some("2024-02-01".into()),
+        tmdb_fields: serde_json::json!({"airDate":{"original":"null","value":"\"2024-02-01\"","fetchedAt":chrono::Utc::now().timestamp_millis()}}),
         available: false,
         ..Default::default()
     })?;
@@ -1143,6 +1145,8 @@ fn wanted_candidate_link_rechecks_identity_and_transfers_movie_watch_mark() -> R
     assert!(db.link_candidate("pending", candidate).is_err());
     assert!(db.setting("wanted:pending")?.is_some());
     physical.metadata_locked = false;
+    physical.year = Some(2025);
+    physical.air_date = Some("2025-01-01".into());
     db.save(&physical)?;
     assert_eq!(db.link_candidate("pending", candidate)?, 1);
     let (items, tracking) = db.all_with_tracking()?;
@@ -1150,6 +1154,9 @@ fn wanted_candidate_link_rechecks_identity_and_transfers_movie_watch_mark() -> R
     assert_eq!(items.len(), 1);
     assert!(items[0].watched && items[0].matched && !items[0].wanted);
     assert_eq!(items[0].metadata_id, Some(42));
+    assert_eq!(items[0].year, Some(2024));
+    assert_eq!(items[0].air_date.as_deref(), Some("2024-02-01"));
+    assert!(items[0].tmdb_fields["airDate"]["fetchedAt"].is_i64());
     assert!(db.setting("watched:pending")?.is_none());
     Ok(())
 }
@@ -1264,7 +1271,7 @@ fn wanted_show_is_still_tracked_after_last_file_arrives_until_explicit_removal()
 fn wanted_movie_folder_links_only_the_largest_eligible_file() -> Result<()> {
     let f = Fixture::new()?;
     let db = &f.library;
-    db.set_setting("wanted:pending", r#"{"id":"pending","title":"Harbor","kind":"Movie","type":"movie","provider":"tmdb","providerId":42}"#)?;
+    db.set_setting("wanted:pending", r#"{"id":"pending","title":"Harbor","year":2024,"kind":"Movie","type":"movie","provider":"tmdb","providerId":42}"#)?;
     for (id, size) in [("pending", 0), ("short", 1), ("main", 2), ("trailer", 3)] {
         db.save(&MediaItem {
             id: id.into(),
@@ -1274,6 +1281,9 @@ fn wanted_movie_folder_links_only_the_largest_eligible_file() -> Result<()> {
                 .into_owned(),
             title: "Harbor".into(),
             file_size: Some(size),
+            year: Some(2025),
+            air_date: Some("2025-01-01".into()),
+            local_metadata_fields: vec!["AirDate".into()],
             is_extra: id == "trailer",
             is_virtual: id == "pending",
             available: id != "pending",
@@ -1289,6 +1299,10 @@ fn wanted_movie_folder_links_only_the_largest_eligible_file() -> Result<()> {
     assert!(tracking.is_empty());
     assert_eq!(items.len(), 3);
     for item in items {
+        assert_eq!(item.air_date.as_deref(), Some("2025-01-01"));
+        if item.id == "main" {
+            assert_eq!(item.year, Some(2024));
+        }
         assert_eq!(
             item.id == "main",
             item.watched && item.matched && item.metadata_id == Some(42)
