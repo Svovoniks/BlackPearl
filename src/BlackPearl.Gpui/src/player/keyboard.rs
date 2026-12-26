@@ -140,7 +140,7 @@ impl Player {
                 let volume = match key {
                     "home" => 0,
                     "end" => 100,
-                    _ => (i64::from(self.volume) + 5 * step).clamp(0, 100) as u8,
+                    _ => (i64::from(self.volume.level) + 5 * step).clamp(0, 100) as u8,
                 };
                 self.set_volume(volume, cx);
                 self.volume_shown = Some(Instant::now());

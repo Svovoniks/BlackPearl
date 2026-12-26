@@ -14,6 +14,9 @@ use crate::queues::QueueChange;
 pub(crate) use queue::{QueueData, QueueRequest, QueueRow};
 mod room;
 mod sync;
+mod volume;
+use volume::Volume;
+pub(crate) use volume::saved_level;
 
 use crate::theme::Theme;
 use gpui::{
@@ -22,8 +25,8 @@ use gpui::{
     WindowOptions, prelude::*, px, size,
 };
 use languages::Preferences;
-pub(crate) use native::finish_shutdown;
 use native::{Command, Playback, Session};
+pub(crate) use native::{check_player, finish_shutdown};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -188,8 +191,8 @@ pub struct Player {
     caption: String,
     music: Option<Music>,
     error: Option<String>,
-    volume: u8,
-    muted: bool,
+    volume: Volume,
+    volume_save: Option<Task<()>>,
     phone_sound: Option<String>,
     local_path: Option<PathBuf>,
     preferences: Preferences,
@@ -252,6 +255,7 @@ impl Focusable for Player {
 impl Player {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
+            this.flush_volume();
             if let Some(frame) = this.frame.take() {
                 cx.drop_image(frame, None);
             }
@@ -297,8 +301,8 @@ impl Player {
             caption: String::new(),
             music: None,
             error: None,
-            volume: 80,
-            muted: false,
+            volume: Volume::new(Volume::DEFAULT),
+            volume_save: None,
             phone_sound: None,
             local_path: None,
             tracks: Default::default(),
@@ -350,6 +354,7 @@ impl Player {
     }
 
     pub fn set_library(&mut self, library: crate::library::Library) {
+        self.volume = Volume::new(saved_level(&library, Volume::DEFAULT));
         self.library = Some(library);
     }
     pub fn open(&mut self, path: PathBuf, title: String, start_ms: i64, cx: &mut Context<Self>) {
@@ -391,7 +396,7 @@ impl Player {
             path,
             start_ms,
             volume: self.effective_volume(),
-            muted: self.muted || self.phone_sound.is_some(),
+            muted: self.volume.muted || self.phone_sound.is_some(),
             width: self.size.0,
             height: self.size.1,
             audio_languages: self.preferences.audio.join(","),
@@ -592,13 +597,13 @@ impl Player {
         self.state.paused
     }
     pub fn volume(&self) -> u8 {
-        self.volume
+        self.volume.level
     }
     pub fn set_rate(&mut self, rate: f64, _: &mut Context<Self>) {
         self.send(Command::Speed(rate));
     }
     fn effective_volume(&self) -> u8 {
-        (self.voice_duck * f32::from(self.volume)).round() as u8
+        self.volume.effective(self.voice_duck)
     }
     pub fn set_voice_duck(&mut self, factor: f32, _: &mut Context<Self>) {
         let factor = if factor.is_finite() {
@@ -618,16 +623,40 @@ impl Player {
         }
     }
     pub fn set_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
-        self.volume = volume.min(100);
+        let muted = self.volume.muted;
+        if !self.volume.change(volume) {
+            return;
+        }
         self.send(Command::Volume(self.effective_volume()));
-        if self.muted && self.volume > 0 && self.phone_sound.is_none() {
-            self.muted = false;
+        // Raising the volume while listening on a phone unmutes the PC
+        // only once the phone gives the sound back.
+        if muted && !self.volume.muted && self.phone_sound.is_none() {
             self.send(Command::Muted(false));
         }
+        self.volume_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |player, _| player.save_volume(false));
+        }));
         cx.notify();
     }
+    fn save_volume(&mut self, closing: bool) {
+        if let Some(library) = &self.library
+            && let Err(error) = self.volume.save(library, closing)
+        {
+            eprintln!("Could not save the playback volume: {error}");
+        }
+    }
+    pub(crate) fn flush_volume(&mut self) {
+        self.volume_save = None;
+        self.save_volume(true);
+    }
     fn adjust_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
-        self.set_volume((i32::from(self.volume) + delta).clamp(0, 100) as u8, cx);
+        self.set_volume(
+            (i32::from(self.volume.level) + delta).clamp(0, 100) as u8,
+            cx,
+        );
         self.volume_shown = Some(Instant::now());
         self.show_controls(cx);
     }
@@ -1090,12 +1119,12 @@ impl Player {
             }
             Action::Sound => {
                 if self.phone_sound.take().is_some() {
-                    self.muted = false;
+                    self.volume.muted = false;
                     cx.emit(PlayerEvent::TakeSoundBack);
                 } else {
-                    self.muted = !self.muted;
+                    self.volume.muted = !self.volume.muted;
                 }
-                self.send(Command::Muted(self.muted));
+                self.send(Command::Muted(self.volume.muted));
                 self.volume_shown = Some(Instant::now());
             }
             Action::Audio(id) => {
@@ -1426,7 +1455,9 @@ impl Player {
             return;
         }
         self.phone_sound = phone;
-        self.send(Command::Muted(self.muted || self.phone_sound.is_some()));
+        self.send(Command::Muted(
+            self.volume.muted || self.phone_sound.is_some(),
+        ));
         cx.notify();
     }
     pub fn phone_state(&self) -> serde_json::Value {
@@ -1444,7 +1475,7 @@ impl Player {
         json!({
             "media":self.session.is_some(),"title":self.title,"detail":self.caption,
             "playing":self.intends_playback(),"positionMs":self.position_ms(),"durationMs":self.duration_ms(),
-            "volume":self.volume(),"muted":self.muted,"phoneSound":self.phone_sound.is_some(),"loop":match self.repeat{Repeat::Off=>"off",Repeat::All=>"all",Repeat::One=>"one"},
+            "volume":self.volume(),"muted":self.volume.muted,"phoneSound":self.phone_sound.is_some(),"loop":match self.repeat{Repeat::Off=>"off",Repeat::All=>"all",Repeat::One=>"one"},
             "shuffle":self.shuffle,"fullscreen":self.fullscreen,
             "hasPrevious":self.can(Action::Previous),"hasNext":self.can(Action::Next),
             "canControl":self.can_control,"canChangeTracks":self.state.ready && self.may_change_tracks(),
@@ -1459,7 +1490,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.is_none() && !(action == "mute" && self.phone_sound.is_some()) {
+        if self.session.is_none() && !matches!(action, "volume" | "mute") {
             return;
         }
         let action = match (action, value) {

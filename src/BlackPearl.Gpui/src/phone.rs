@@ -260,6 +260,7 @@ impl Host {
             .take(80)
             .collect();
         let can_start = db.setting("phoneRemoteCanStart")?.as_deref() != Some("off");
+        let volume = crate::player::saved_level(&db, 100);
         Ok(Self {
             db,
             root,
@@ -276,7 +277,7 @@ impl Host {
             ready: AtomicBool::new(false),
             connected: AtomicUsize::new(0),
             events,
-            state: watch::channel(json!({"type":"state","media":false})).0,
+            state: watch::channel(json!({"type":"state","media":false,"volume":volume})).0,
             media: Default::default(),
             sound: Default::default(),
             titles: Default::default(),

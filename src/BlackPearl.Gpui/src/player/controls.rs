@@ -141,7 +141,7 @@ impl Player {
             Action::Previous => "Previous or restart (P)",
             Action::Next => "Next (N)",
             Action::Sound if self.phone_sound.is_some() => "Play sound here",
-            Action::Sound if self.muted => "Unmute (M)",
+            Action::Sound if self.volume.muted => "Unmute (M)",
             Action::Sound => "Mute (M)",
             Action::Shuffle if self.shuffle => "Turn shuffle off (R)",
             Action::Shuffle => "Turn shuffle on (R)",
@@ -647,10 +647,10 @@ impl Player {
             .children(pills.into_iter().map(|p| self.pill(p, layout, cx)));
         let volume_icon = if self.phone_sound.is_some() {
             0xe8ea
-        } else if self.muted {
+        } else if self.volume.muted {
             0xe74f
         } else {
-            match self.volume {
+            match self.volume.level {
                 0 => 0xe992,
                 1..=33 => 0xe993,
                 34..=66 => 0xe994,
@@ -674,10 +674,10 @@ impl Player {
                         .text_color(rgb(MUTED))
                         .child(if self.phone_sound.is_some() {
                             "Phone".to_owned()
-                        } else if self.muted {
+                        } else if self.volume.muted {
                             "Muted".to_owned()
                         } else {
-                            format!("{}%", self.volume)
+                            format!("{}%", self.volume.level)
                         }),
                 )
             });
@@ -739,8 +739,7 @@ impl Player {
         cx.notify();
     }
     fn volume_slider(&self, layout: Layout, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let filled =
-            (VOLUME_HEIGHT - 28.) * f32::from(if self.muted { 0 } else { self.volume }) / 100.;
+        let filled = (VOLUME_HEIGHT - 28.) * f32::from(self.volume.level) / 100.;
         let rail = |height: f32, color: Hsla| {
             div()
                 .absolute()

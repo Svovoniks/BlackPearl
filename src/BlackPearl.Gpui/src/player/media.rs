@@ -112,7 +112,11 @@ impl Player {
                 .clone(),
             duration_ms: self.duration_ms(),
             position_ms: self.position_ms(),
-            volume: if self.muted { 0 } else { self.volume },
+            volume: if self.volume.muted {
+                0
+            } else {
+                self.volume.level
+            },
         };
         if state != self.media.last {
             self.media.transport.publish(state.clone());
