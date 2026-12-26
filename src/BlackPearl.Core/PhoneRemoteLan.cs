@@ -76,6 +76,7 @@ internal sealed class PhoneLanListener : IDisposable
         // Where it comes from, for the cap on unproven connections from one address.
         public IPAddress? From;
         // The session id handed to this connection's phone, and the phone that has proved itself on it.
+        public bool Television;
         public string Session = "";
         public string? Phone;
     }
@@ -255,7 +256,8 @@ internal sealed class PhoneLanListener : IDisposable
                 await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"), handshake.Token);
                 socket = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(20) });
                 var first = await SocketMessages.ReadAsync(socket, handshake.Token);
-                if (first?.Type != "remote-phone") { connection.Reason = "bad-request"; Refused("bad-request", shortId); throw new InvalidDataException("Expected remote-phone"); }
+                connection.Television = first?.Type == "remote-tv";
+                if (first?.Type is not ("remote-phone" or "remote-tv")) { connection.Reason = "bad-request"; Refused("bad-request", shortId); throw new InvalidDataException("Expected remote-phone"); }
                 if (first.Number != PhoneRemoteProtocol.Version)
                 {
                     connection.Reason = "protocol"; Refused("protocol", shortId);
@@ -263,7 +265,7 @@ internal sealed class PhoneLanListener : IDisposable
                         : "Update BlackPearl Mobile to control this PC.");
                 }
                 // Another BlackPearl on this network, or this PC under another library: the phone tries its next address.
-                if (!string.Equals(first.Target, host.PcId, StringComparison.OrdinalIgnoreCase))
+                if (!(connection.Television && string.IsNullOrEmpty(first.Target)) && !string.Equals(first.Target, host.PcId, StringComparison.OrdinalIgnoreCase))
                 { connection.Reason = "wrong-pc"; Refused("wrong-pc", shortId); throw new InvalidDataException("This is another PC."); }
             }
             PlaybackDiagnostics.Record("remote-lan", new { state = "opened", connection = shortId, connections = Count });
@@ -294,7 +296,7 @@ internal sealed class PhoneLanListener : IDisposable
                     try
                     {
                         var signal = Wire.Read<RemoteSignal>(data);
-                        if (host.HandleSignal(connection.Id, signal, connection.Session) && !connection.Proven) Proved(connection, signal.Phone);
+                        if (host.HandleSignal(connection.Id, signal, connection.Session, connection.Television) && !connection.Proven) Proved(connection, signal.Phone);
                     }
                     catch (Exception ex) { PlaybackDiagnostics.Record("remote-signal-rejected", new { error = ex.GetType().Name, via = "lan" }); }
                 }

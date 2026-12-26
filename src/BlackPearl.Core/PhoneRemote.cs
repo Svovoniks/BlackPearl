@@ -130,7 +130,7 @@ public record RemoteWelcome(string[] IceServers, bool ForceRelay);
 public record RemoteSignal(string Phone, string Session, string Kind, string Payload, string Auth);
 public record RemoteSdp(string Type, string Sdp);
 public record RemoteIce(string Candidate, string? Mid);
-public record PairedPhone(string Id, string Name, string Secret, long PairedAt, long LastSeen);
+public record PairedPhone(string Id, string Name, string Secret, long PairedAt, long LastSeen, bool Television = false, bool ControlTv = false);
 // What a phone asked for. Value is a number or a bool for the actions that take one.
 public record RemoteCommand(string Action, JsonElement? Value)
 {
@@ -166,6 +166,8 @@ public sealed class PhoneRemoteOptions
     public required string PcName { get; init; }
     public required string AppVersion { get; init; }
     public required IPairedPhoneStore Store { get; init; }
+    public string? TvUpdateDirectory { get; init; } = OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlackPearlTV") : null;
     // Whether paired phones may start videos and change queues on their own; sent in welcome.
     public bool CanStart { get; init; } = true;
     // How long a PC replaced by another copy of its library waits before taking the phone remote back. Each time it is
@@ -210,6 +212,11 @@ public sealed class PhoneRemoteSession
     public bool Open => Channel?.IsOpen == true && Greeted;
     // Whether its offer came over the home network rather than through the room server.
     public bool ViaLan { get; internal set; }
+    public bool Television { get; internal init; }
+    public string? LocalPeer { get; internal set; }
+    internal JsonElement? TvState { get; set; }
+    internal long TvSeen { get; set; }
+    internal long TvRevision { get; set; } = -1;
 
     // For the diagnostics log: short forms of the random session and phone ids, never the keys, and when it began.
     internal string LogId => Session[..8];
@@ -371,7 +378,7 @@ internal static class PhoneRemoteDiagnostics
         app is null ? null : System.Text.RegularExpressions.Regex.IsMatch(app, @"^[0-9A-Za-z][0-9A-Za-z.+\-]{0,39}$") ? app : "other";
 }
 
-public sealed class PhoneRemoteHost : IDisposable
+public sealed partial class PhoneRemoteHost : IDisposable
 {
     private readonly PhoneRemoteOptions options;
     private readonly object gate = new();
@@ -490,7 +497,7 @@ public sealed class PhoneRemoteHost : IDisposable
         var text = Wire.Serialize(state);
         PhoneRemoteSession[] open;
         // Only paired phones: a pairing session hasn't been granted anything yet.
-        lock (gate) open = sessions.Values.Where(s => s.Open && s.PhoneId != "pair").ToArray();
+        lock (gate) open = sessions.Values.Where(s => s.Open && !s.Television && s.PhoneId != "pair").ToArray();
         foreach (var session in open) Send(session, text);
     }
 
@@ -700,12 +707,12 @@ public sealed class PhoneRemoteHost : IDisposable
     // Returns whether the signal proves its sender is a phone this PC knows, now: a valid signature on an offer that
     // opened a session, or on a signal of the session that is live. On the home network [handedOut] is the session id
     // that connection was given (PHONE-REMOTE.md, "On the home network"); nothing else is taken there.
-    internal bool HandleSignal(string peer, RemoteSignal signal, string? handedOut = null)
+    internal bool HandleSignal(string peer, RemoteSignal signal, string? handedOut = null, bool television = false)
     {
-        lock (signalGate) return HandleSignalInTurn(peer, signal, handedOut);
+        lock (signalGate) return HandleSignalInTurn(peer, signal, handedOut, television);
     }
 
-    private bool HandleSignalInTurn(string peer, RemoteSignal signal, string? handedOut)
+    private bool HandleSignalInTurn(string peer, RemoteSignal signal, string? handedOut, bool television)
     {
         // Stopped: nothing would close a session opened now.
         if (Volatile.Read(ref disposed) != 0) return false;
@@ -713,15 +720,16 @@ public sealed class PhoneRemoteHost : IDisposable
         if (signal.Phone is not { Length: > 0 and <= 64 } || signal.Kind is null || signal.Payload is not { Length: <= 60000 } || !PhoneRemoteProtocol.IsHex(signal.Session, 32)) return false;
         if (handedOut is not null && !string.Equals(signal.Session, handedOut, StringComparison.OrdinalIgnoreCase)) { Ignored(signal, "wrong-session"); return false; }
         if (handedOut is null && PhoneRemoteProtocol.IsLanSession(options.HostKey, signal.Session)) { Ignored(signal, "lan-session"); return false; }
+        if (television && handedOut is null) return false;
         string key, sessionKey;
         lock (gate)
         {
             // A session begun with a pairing code keeps signing with it after pairing, under its new phone id.
-            if (signal.Phone == "pair" && sessions.Values.FirstOrDefault(s => s.SignalAs == "pair" && s.Session == signal.Session) is { } pairing)
+            if (signal.Phone == "pair" && sessions.Values.FirstOrDefault(s => s.Television == television && s.SignalAs == "pair" && s.Session == signal.Session) is { } pairing)
             { key = pairing.Key; sessionKey = pairing.PhoneId == "pair" ? "pair:" + signal.Session : pairing.PhoneId; }
             else if (signal.Phone == "pair")
-            { key = pairingCode is not null && DateTimeOffset.UtcNow < pairingExpires ? pairingCode : ""; sessionKey = "pair:" + signal.Session; }
-            else { key = phones.FirstOrDefault(p => p.Id == signal.Phone)?.Secret ?? ""; sessionKey = signal.Phone; }
+            { key = television ? (DateTimeOffset.UtcNow < tvExpires ? tvInvitation ?? "" : "") : pairingCode is not null && DateTimeOffset.UtcNow < pairingExpires ? pairingCode : ""; sessionKey = "pair:" + signal.Session; }
+            else { key = phones.FirstOrDefault(p => p.Id == signal.Phone && p.Television == television)?.Secret ?? ""; sessionKey = signal.Phone; }
         }
         if (key.Length == 0)
         {
@@ -758,7 +766,7 @@ public sealed class PhoneRemoteHost : IDisposable
             if (session is not null) return true;
             var sdp = Wire.Read<RemoteSdp>(signal.Payload);
             if (sdp.Type != "offer" || sdp.Sdp is not { Length: > 0 }) return false;
-            session = Open(sessionKey, signal.Phone, signal.Session, peer, key, replaced is not null);
+            session = Open(sessionKey, signal.Phone, signal.Session, peer, key, replaced is not null, television);
             if (session is null) { Ignored(signal, "too-many-sessions"); return false; }
             // A signed offer can still be one the native library can't read.
             try { session.Peer.SetRemoteDescription(new RtcDescription { Type = RtcDescriptionType.Offer, Sdp = sdp.Sdp }); }
@@ -778,7 +786,7 @@ public sealed class PhoneRemoteHost : IDisposable
         return true;
     }
 
-    private PhoneRemoteSession? Open(string sessionKey, string phoneId, string sessionId, string peer, string key, bool replacing)
+    private PhoneRemoteSession? Open(string sessionKey, string phoneId, string sessionId, string peer, string key, bool replacing, bool television)
     {
         string[] servers; bool relay, relayWanted;
         var viaLan = peer.StartsWith("lan:", StringComparison.Ordinal);
@@ -797,7 +805,7 @@ public sealed class PhoneRemoteHost : IDisposable
             TransportPolicy = relay ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
         });
         var session = new PhoneRemoteSession(phoneId, sessionId, peer, key, connection)
-            { ViaLan = viaLan, ConnectTrace = PhoneLinkReports.Start(PhoneLinkReports.Connecting), IceServers = servers, RelayOnly = relay };
+            { Television = television, ViaLan = viaLan, ConnectTrace = PhoneLinkReports.Start(PhoneLinkReports.Connecting), IceServers = servers, RelayOnly = relay };
         PhoneRemoteSession? overwritten;
         lock (gate) { sessions.Remove(sessionKey, out overwritten); sessions[sessionKey] = session; }
         // Signals are handled one at a time, so nothing should be here; if something is, it is closed rather than lost
@@ -814,6 +822,7 @@ public sealed class PhoneRemoteHost : IDisposable
         {
             if (state == rtcState.RTC_CONNECTED && connection.TryGetSelectedCandidatePair(out var pair))
             {
+                session.LocalPeer = HomeAddress(pair.RemoteCandidate, viaLan && options.Lan?.LoopbackOnly == true);
                 session.Routed = true;
                 session.Relayed = pair.LocalCandidate?.Contains("typ relay") == true || pair.RemoteCandidate?.Contains("typ relay") == true;
             }
@@ -867,7 +876,10 @@ public sealed class PhoneRemoteHost : IDisposable
     }
 
     private Task<PhoneResource?> Resolve(PhoneRemoteSession session, string resource, CancellationToken ct) =>
-        session.Greeted && session.PhoneId != "pair" && ResolveMedia is { } resolve ? resolve(session, resource, ct) : Task.FromResult<PhoneResource?>(null);
+        session.Greeted && session.PhoneId != "pair" &&
+        (!session.Television || (IsCurrentHome(session) && (resource.StartsWith("art/", StringComparison.Ordinal)
+            || resource.StartsWith("stream/", StringComparison.Ordinal) || resource.StartsWith("subtitle/", StringComparison.Ordinal)))) &&
+        ResolveMedia is { } resolve ? resolve(session, resource, ct) : Task.FromResult<PhoneResource?>(null);
 
     // A media link's signal from the phone (PHONE-REMOTE.md, "Media links"): an offer opens link `link` (replacing one by
     // that number), a candidate is added to it, and `close` closes it. The answer and this PC's candidates go back the same way.
@@ -973,7 +985,21 @@ public sealed class PhoneRemoteHost : IDisposable
 
     private void Receive(string sessionKey, PhoneRemoteSession session, JsonElement message)
     {
-        switch (Text(message, "type"))
+        var kind = Text(message, "type");
+        // A data channel can open just before the native connected callback reports its route.
+        if ((session.Television || kind?.StartsWith("tv-", StringComparison.Ordinal) == true)
+            && session.LocalPeer == null && session.Peer.TryGetSelectedCandidatePair(out var route))
+        {
+            session.Relayed = route.LocalCandidate?.Contains("typ relay") == true || route.RemoteCandidate?.Contains("typ relay") == true;
+            session.LocalPeer = HomeAddress(route.RemoteCandidate, session.ViaLan && options.Lan?.LoopbackOnly == true);
+        }
+        if (session.Television && !AllowedTvRequest(session, kind, message)) return;
+        if (kind is "tv-state" or "tv-targets" or "tv-command" or "tv-enroll" or "tv-ready" or "tv-result")
+        {
+            if (session.Open && session.PhoneId != "pair") HandleTv(session, kind, message);
+            return;
+        }
+        switch (kind)
         {
             case "hello":
                 var protocol = message.TryGetProperty("protocol", out var p) && p.TryGetInt32(out var number) ? number : 0;
@@ -1005,17 +1031,19 @@ public sealed class PhoneRemoteHost : IDisposable
                 PairedPhone paired;
                 lock (gate)
                 {
-                    if (session.PhoneId != "pair" || pairingCode != session.Key || DateTimeOffset.UtcNow >= pairingExpires)
+                    if (session.PhoneId != "pair" || (session.Television
+                        ? tvInvitation != session.Key || DateTimeOffset.UtcNow >= tvExpires
+                        : pairingCode != session.Key || DateTimeOffset.UtcNow >= pairingExpires))
                     {
                         Send(session, Wire.Serialize(new { type = "error", code = "pairing", message = "That pairing code has expired. Show a new one on the PC." }));
                         PlaybackDiagnostics.Record("remote-session-refused", new { session = session.LogId, reason = session.PhoneId == "pair" ? "pairing-expired" : "already-paired" });
                         return;
                     }
                     var name = Text(message, "name")?.Trim() is { Length: > 0 } given ? given[..Math.Min(given.Length, 60)] : session.Device ?? "Phone";
-                    paired = new(PhoneRemoteProtocol.NewHex(16), name, PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now);
+                    paired = new(PhoneRemoteProtocol.NewHex(16), name, PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, session.Television);
                     phones.Add(paired);
                     options.Store.Save(phones);
-                    pairingCode = null;
+                    if (session.Television) tvInvitation = null; else pairingCode = null;
                     session.PhoneId = paired.Id;
                     sessions.Remove(sessionKey);
                     if (sessions.Remove(paired.Id, out var stale)) Close(stale, "replaced");
@@ -1068,7 +1096,7 @@ public sealed class PhoneRemoteHost : IDisposable
     }
     private void SendState(PhoneRemoteSession session)
     {
-        if (CurrentState?.Invoke() is { } state) Send(session, Wire.Serialize(state));
+        if (!session.Television && CurrentState?.Invoke() is { } state) Send(session, Wire.Serialize(state));
     }
 
     private void Seen(string phoneId)

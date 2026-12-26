@@ -70,7 +70,12 @@ public partial class MainWindow
         });
         var remote = phoneRemote;
         remote.Changed += () => Dispatcher.BeginInvoke(() => { if (phoneRemote == remote) RenderPhoneRemote(); });
-        remote.Paired += _ => Dispatcher.BeginInvoke(() => { if (phoneRemote == remote) { pairingWindow?.Close(); SetStatus("Phone paired. It can now control BlackPearl."); } });
+        remote.Paired += device => Dispatcher.BeginInvoke(() =>
+        {
+            if (phoneRemote != remote) return;
+            if (!device.Television) pairingWindow?.Close();
+            SetStatus(device.Television ? "TV paired. Open BlackPearl on the TV to browse." : "Phone paired. It can now control BlackPearl.");
+        });
         remote.Command += (session, command) => Dispatcher.BeginInvoke(() => { if (phoneRemote == remote) RunPhoneCommand(session, command); });
         // Asked from a native thread when a phone connects. The state is read on the UI thread, which then sends it to
         // every phone, rather than holding the native thread until it can.
@@ -355,7 +360,7 @@ public partial class MainWindow
         var connected = remote?.Connected.Select(s => (s.PhoneId, s.Relayed)).ToArray() ?? [];
         if (force) RefreshPhoneFirewall(soon: true);
         var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, claimed = OpenFileHandoff.Claimed, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
-            lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
+            tvUpdates = phones.Where(p => p.Television).Select(p => remote?.TvUpdateStatus(p.Id)), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
         if (!force && key == phoneRemoteKey) return;
         phoneRemoteKey = key;
         PhoneRemoteContent.Content = PhoneRemotePanel(remote, phones, connected);
@@ -417,7 +422,27 @@ public partial class MainWindow
         main.Children.Add(status);
         if (enabled && remote?.Lan is { } lan) main.Children.Add(PhoneHomeNetwork(lan, phoneFirewall, lan is { State: "listening", LoopbackOnly: false } ? PhoneRemoteProtocol.CachedLanAddresses().FirstOrDefault() : null));
 
-        var list = Card("Paired phones");
+        if (remote?.Lan is { State: "listening", Port: { } port } listener)
+        {
+            var tv = Card("Samsung TV");
+            var address = listener.LoopbackOnly ? "127.0.0.1" : PhoneRemoteProtocol.CachedLanAddresses().FirstOrDefault();
+            tv.Children.Add(Line($"Open BlackPearl on the TV and enter {address}:{port}. Scan the TV code in Mobile → Play on → Pair a TV, or enter the code below."));
+            var code = new TextBox { MaxLength = 48, Margin = new Thickness(0, 8, 0, 8) };
+            AutomationProperties.SetName(code, "TV pairing code");
+            tv.Children.Add(code);
+            var enroll = new Button { Content = "Pair TV", HorizontalAlignment = HorizontalAlignment.Left };
+            var result = Line("");
+            enroll.Click += (_, _) =>
+            {
+                result.Text = remote.EnrollTv(code.Text.Replace(" ", "").Replace("-", ""))
+                    ? "Waiting for the TV for up to two minutes." : "Enter all 32 characters shown on the TV.";
+                code.Clear();
+            };
+            tv.Children.Add(enroll);
+            tv.Children.Add(result);
+            main.Children.Add(Line("TV pairing and control are available below on this network."));
+        }
+        var list = Card("Paired phones and TVs");
         if (phones.Count == 0) list.Children.Add(Line("No phones yet. Choose Pair a phone and scan the code with BlackPearl Mobile."));
         foreach (var phone in phones.OrderByDescending(p => p.LastSeen))
         {
@@ -435,10 +460,27 @@ public partial class MainWindow
             var name = Line(phone.Name, muted: false); name.FontWeight = FontWeights.SemiBold; texts.Children.Add(name);
             var link = connected.FirstOrDefault(c => c.PhoneId == phone.Id);
             texts.Children.Add(Line(link.PhoneId is not null ? (link.Relayed ? "Connected through the relay" : "Connected") : "Last used " + When(phone.LastSeen), size: 12.5));
+            if (phone.Television)
+            {
+                var copyId = new Button { Content = "Copy TV update ID", HorizontalAlignment = HorizontalAlignment.Left };
+                copyId.Click += (_, _) => { try { Clipboard.SetText(phone.Id); } catch (System.Runtime.InteropServices.COMException) { SetStatus("Clipboard busy. Try again."); } };
+                var actions = new WrapPanel();
+                actions.Children.Add(copyId);
+                var check = new Button { Content = "Check for TV update", IsEnabled = remote != null };
+                check.Click += (_, _) => { remote?.CheckTvUpdate(phone.Id); RenderPhoneRemote(force: true); };
+                actions.Children.Add(check);
+                texts.Children.Add(actions);
+                if (remote?.TvUpdateStatus(phone.Id) is string updateText) texts.Children.Add(Line(updateText, size: 12.5));
+            }
+            var permission = new CheckBox { IsChecked = phone.ControlTv, IsEnabled = remote != null,
+                Content = phone.Television ? "Allow watched and Continue watching changes" : "Allow pairing and controlling TVs at home",
+                Margin = new Thickness(0, 6, 0, 4) };
+            permission.Click += (_, _) => remote?.AllowTvControl(phone.Id, permission.IsChecked == true);
+            texts.Children.Add(permission);
             row.Children.Add(texts); AutomationProperties.SetName(row, phone.Name);
             list.Children.Add(row);
         }
-        if (phones.Count > 0) { var hint = Line("Removing a phone cuts it off at once, wherever it is."); hint.Margin = new Thickness(0, 6, 0, 0); list.Children.Add(hint); }
+        if (phones.Count > 0) { var hint = Line("Removing a device disconnects it immediately."); hint.Margin = new Thickness(0, 6, 0, 0); list.Children.Add(hint); }
         return page;
     }
 
