@@ -2,8 +2,13 @@
 //! file IDs, queue references, playback settings and explicitly merged shows.
 use super::*;
 use serde_json::json;
+use std::fs;
+
+#[cfg(test)]
+mod upgrade_tests;
 
 pub(super) const PRE_UPGRADE: &str = "library-before-rust-v1.db";
+const PREVIOUS: &str = "library-before-rust-v1-previous-";
 pub(super) const BACKUPS: [&str; 4] = [
     "library-before-grouping-repair-v1.db",
     "library-before-metadata-repair-v1.db",
@@ -26,7 +31,7 @@ impl Library {
             "The existing library is missing required tables. Restore library.db from a backup."
         );
         if store::setting(&db, "gpui-library-import")?.is_none() {
-            snapshot(root, &db, PRE_UPGRADE)
+            upgrade_snapshot(root, &path, &db)
                 .with_context(|| format!("Saving a pre-upgrade copy in {}", root.display()))?;
         }
         Ok(())
@@ -55,11 +60,7 @@ pub(super) fn backup(library: &Library, db: &Connection, name: &str) -> Result<(
     snapshot(&library.root, db, name)
 }
 
-fn snapshot(root: &Path, db: &Connection, name: &str) -> Result<()> {
-    let destination = root.join(name);
-    if destination.try_exists()? {
-        return verify_snapshot(&destination);
-    }
+fn prepare_snapshot(root: &Path, db: &Connection) -> Result<tempfile::TempPath> {
     let partial = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
     // VACUUM INTO includes committed rows still held in the WAL.
     db.execute(
@@ -67,10 +68,16 @@ fn snapshot(root: &Path, db: &Connection, name: &str) -> Result<()> {
         [partial.to_str().context("Invalid backup path")?],
     )?;
     verify_snapshot(&partial)?;
-    std::fs::File::options()
-        .write(true)
-        .open(&partial)?
-        .sync_all()?;
+    fs::File::options().write(true).open(&partial)?.sync_all()?;
+    Ok(partial)
+}
+
+fn snapshot(root: &Path, db: &Connection, name: &str) -> Result<()> {
+    let destination = root.join(name);
+    if destination.try_exists()? {
+        return verify_snapshot(&destination);
+    }
+    let partial = prepare_snapshot(root, db)?;
     match partial.persist_noclobber(&destination) {
         Ok(_) => Ok(()),
         // A phone host and the UI can start at the same time.
@@ -79,6 +86,90 @@ fn snapshot(root: &Path, db: &Connection, name: &str) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn digest(path: &Path) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+pub(super) fn previous_upgrades(root: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_prefix(PREVIOUS)?.strip_suffix(".db")?;
+            (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| entry.path())
+        })
+}
+
+// A journal alongside the recovery copy could contain pending changes or
+// be replayed against the replacement. Never rename just one of those files.
+fn check_sidecars(root: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = root.join(format!("{PRE_UPGRADE}{suffix}"));
+        ensure!(
+            fs::symlink_metadata(&sidecar).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "Close any open recovery copy and check {} before upgrading.",
+            sidecar.display()
+        );
+    }
+    Ok(())
+}
+
+fn upgrade_snapshot(root: &Path, path: &Path, db: &Connection) -> Result<()> {
+    use rusqlite::{OpenFlags, config::DbConfig};
+    // Serialize the UI, phone host and WPF writers. VACUUM INTO needs a
+    // separate connection outside the transaction. This one never writes.
+    let mut lock = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    lock.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    lock.busy_timeout(std::time::Duration::from_secs(15))?;
+    let guard = lock.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if store::setting(&guard, "gpui-library-import")?.is_some() {
+        return Ok(());
+    }
+
+    let destination = root.join(PRE_UPGRADE);
+    let partial = prepare_snapshot(root, db)?;
+    check_sidecars(root)?;
+    if !destination.try_exists()? {
+        partial.persist_noclobber(destination)?;
+        return Ok(());
+    }
+
+    // A failed attempt or a restored WPF profile can leave a valid but
+    // outdated recovery copy. Keep the old one until both saves succeed.
+    ensure!(
+        fs::symlink_metadata(&destination)?.is_file(),
+        "Expected a regular recovery copy."
+    );
+    let old = digest(&destination)?;
+    if old == digest(&partial)? {
+        return Ok(());
+    }
+    // Even a read-only SQLite connection can create WAL sidecars. Verify
+    // the old bytes in isolation so an invalid backup stays untouched.
+    let staging = tempfile::tempdir_in(root)?;
+    let mut previous = tempfile::NamedTempFile::new_in(&staging)?;
+    std::io::copy(&mut fs::File::open(&destination)?, &mut previous)?;
+    previous.as_file().sync_all()?;
+    let previous = previous.into_temp_path();
+    ensure!(
+        digest(&previous)? == old,
+        "The previous recovery copy changed during upgrade."
+    );
+    verify_snapshot(&previous)?;
+    check_sidecars(root)?;
+    let name = format!("{PREVIOUS}{}.db", uuid::Uuid::new_v4().simple());
+    previous.persist_noclobber(root.join(name))?;
+    partial.persist(destination)?;
+    Ok(())
 }
 
 fn tmdb(url: Option<&str>) -> bool {

@@ -6,7 +6,9 @@ The stable Windows and Linux x64 builds use Rust, GPUI and libmpv. The default C
 
 Use the regular BlackPearl installer. The stable app opens the existing `%LOCALAPPDATA%\BlackPearl` profile, falling back to `%LOCALAPPDATA%\Watchroom` if only that location has a library. It continues to use the same Windows account entries for TMDB and OpenSubtitles. Existing phone pairings and the background task belong to the same profile.
 
-Before upgrading a WPF database, the app takes a SQLite snapshot called `library-before-rust-v1.db` and verifies it. If that fails, startup stops before changing the schema. This snapshot covers the database, including queues, playback positions and settings. Downloaded metadata in recovery copies follows the same expiry policy as the library. Keep a separate backup of artwork and personal media. To recover, close the app and phone host, back up the entire current profile including any SQLite sidecars, and restore the snapshot as `library.db` in a copy without stale `library.db-wal` or `library.db-shm` files. Test the copy before replacing any live data.
+Before upgrading a WPF database, the app verifies a SQLite snapshot of the media records, queues, playback positions and settings, including changes committed to the write-ahead log. The latest snapshot is `library-before-rust-v1.db`. If you retry an interrupted upgrade or restore a WPF database, the app saves any differing earlier snapshot as `library-before-rust-v1-previous-<id>.db` before replacing it. A failed backup stops startup before any schema changes. Downloaded metadata in all recovery copies follows the same expiry policy as the library.
+
+Keep a separate backup of artwork and personal media. To recover, close the app and phone host, back up the entire current profile including any SQLite sidecars, and restore the chosen snapshot as `library.db` in a copy without stale `library.db-wal` or `library.db-shm` files. Test the copy before replacing any live data.
 
 ## Linux
 

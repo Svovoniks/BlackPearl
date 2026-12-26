@@ -247,8 +247,11 @@ impl Library {
             repair::import(self, db)?;
         }
         sweep_database(db, now, false)?;
-        for backup in repair::BACKUPS {
-            let path = self.root.join(backup);
+        for path in repair::BACKUPS
+            .map(|backup| self.root.join(backup))
+            .into_iter()
+            .chain(repair::previous_upgrades(&self.root))
+        {
             if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
                 && let Ok(mut copy) = Connection::open_with_flags(
                     path,
