@@ -20,6 +20,14 @@ pub(crate) enum Category {
 }
 
 impl Category {
+    fn includes(self, m: &MediaItem) -> bool {
+        match self {
+            Self::Unavailable => !m.available && !m.is_virtual,
+            Self::Missing => m.available || m.is_virtual,
+            _ => true,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -77,6 +85,13 @@ pub(crate) struct Location {
 }
 
 impl Location {
+    // Search and Home can retain the last Library tab for a later return.
+    pub(super) fn library_filter(&self) -> Option<Category> {
+        (self.page == BrowsePage::Library
+            && matches!(self.category, Category::Missing | Category::Unavailable))
+        .then_some(self.category)
+    }
+
     pub fn new(page: BrowsePage) -> Self {
         Self {
             page,
@@ -86,6 +101,23 @@ impl Location {
             detail: None,
             search: Search::default(),
         }
+    }
+
+    pub(super) fn open(&self, m: &MediaItem, level: Level) -> Self {
+        let mut loc = self.clone();
+        match level {
+            Level::Title if m.series.is_some() => {
+                loc.series = Some(m.id.clone());
+                loc.season = None;
+                if loc.page == BrowsePage::Home {
+                    loc.page = BrowsePage::Library;
+                    loc.category = Category::All;
+                }
+            }
+            Level::Season(s) => loc.season = Some(s),
+            _ => loc.detail = Some(m.id.clone()),
+        }
+        loc
     }
 }
 
@@ -169,13 +201,15 @@ pub(crate) fn season_name(n: i32, extras: bool) -> String {
         _ => format!("Season {n}"),
     }
 }
+fn air_date(m: &MediaItem) -> Option<NaiveDate> {
+    m.air_date
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+}
+
 pub(crate) fn file_status(m: &MediaItem) -> &'static str {
     if m.is_virtual {
-        if m.air_date
-            .as_deref()
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-            .is_some_and(|d| d > Utc::now().date_naive())
-        {
+        if air_date(m).is_some_and(|d| d > Utc::now().date_naive()) {
             "Upcoming"
         } else {
             "Missing"
@@ -570,12 +604,10 @@ impl Catalog {
             });
             let card = db.title_card(members);
             if !db.items[card.main].is_music() {
-                db.unavailable += usize::from(
-                    card.members
-                        .iter()
-                        .any(|&i| !db.items[i].available && !db.items[i].is_virtual),
-                );
-                db.missing += usize::from(card.members.iter().any(|&i| db.items[i].is_virtual));
+                db.unavailable +=
+                    usize::from(db.in_category(&card.members, Category::Unavailable, Level::Title));
+                db.missing +=
+                    usize::from(db.in_category(&card.members, Category::Missing, Level::Title));
                 db.unmatched += usize::from(card.unmatched);
             }
             db.titles.push(card);
@@ -683,6 +715,15 @@ impl Catalog {
     }
 
     pub(crate) fn card(&self, members: Vec<usize>, level: Level) -> Card {
+        self.listed_card(members, level, None)
+    }
+
+    pub(super) fn listed_card(
+        &self,
+        members: Vec<usize>,
+        level: Level,
+        filter: Option<Category>,
+    ) -> Card {
         let items = &self.items;
         let main = members[0];
         let m = &items[main];
@@ -702,7 +743,23 @@ impl Catalog {
         }
         // Title and season badges require even the disconnected episodes.
         // A file only needs its own keys against the full title's coverage.
-        let history = if level == Level::File || self.history_only.is_empty() {
+        let history = if level == Level::File {
+            None
+        } else if filter.is_some() {
+            // A filtered desktop card lists only the visible files, but the
+            // watched mark still covers the entire title or season.
+            self.title(&m.id).map(|title| {
+                title
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&i| match level {
+                        Level::Season(s) => items[i].season.unwrap_or(-1) == s,
+                        _ => true,
+                    })
+                    .collect()
+            })
+        } else if self.history_only.is_empty() {
             None
         } else {
             self.history_only
@@ -1000,8 +1057,39 @@ impl Catalog {
         }
         levels
     }
+    // LibraryCatalog.TitleStatus: a mixed group needs a dated, aired gap.
+    // An entirely virtual season can be upcoming. A title without playable
+    // files also needs a wanted entry to keep old placeholders out.
+    fn in_category(&self, members: &[usize], category: Category, level: Level) -> bool {
+        let mut all = members.iter().map(|&i| &self.items[i]);
+        if category == Category::Unavailable {
+            return all.any(|m| category.includes(m));
+        }
+        let playable = all.clone().any(|m| !m.is_virtual && m.available);
+        if category != Category::Missing {
+            return playable || all.any(|m| m.is_virtual && m.wanted);
+        }
+        all.any(|m| {
+            m.is_virtual
+                && if playable {
+                    air_date(m).is_some_and(|date| date <= Utc::now().date_naive())
+                } else {
+                    level != Level::Title || m.wanted
+                }
+        })
+    }
+
     pub fn browse(&self, loc: &Location) -> Vec<Card> {
+        let filter = loc.library_filter();
+        let visible = |&i: &usize| filter.is_none_or(|cat| cat.includes(&self.items[i]));
         if let Some(series) = loc.series.as_deref().and_then(|s| self.title(s)) {
+            if !self.in_category(
+                &series.members,
+                filter.unwrap_or(Category::All),
+                Level::Title,
+            ) {
+                return Vec::new();
+            }
             if self.items[series.main].is_music() {
                 return series
                     .files
@@ -1010,10 +1098,17 @@ impl Catalog {
                     .collect();
             }
             if let Some(s) = loc.season {
-                let mut files: Vec<_> = series
-                    .files
+                // Pick releases after filtering. An online cut must not hide
+                // another copy of the episode in Unavailable.
+                let source = if filter.is_some() {
+                    &series.members
+                } else {
+                    &series.files
+                };
+                let mut files: Vec<_> = source
                     .iter()
                     .copied()
+                    .filter(visible)
                     .filter(|&i| {
                         let m = &self.items[i];
                         m.season.unwrap_or(-1) == s
@@ -1023,6 +1118,18 @@ impl Catalog {
                                 && m.airs_after_season == Some(s))
                     })
                     .collect();
+                if filter.is_some() {
+                    files = preferred(&self.items, &files);
+                }
+                if filter == Some(Category::Missing) {
+                    files.retain(|&i| self.items[i].is_virtual);
+                    if files
+                        .iter()
+                        .any(|&i| file_status(&self.items[i]) == "Missing")
+                    {
+                        files.retain(|&i| file_status(&self.items[i]) == "Missing");
+                    }
+                }
                 files.sort_by_key(|&i| self.items[i].season == Some(0) && s > 0);
                 return files
                     .into_iter()
@@ -1030,13 +1137,18 @@ impl Catalog {
                     .collect();
             }
             let mut seasons: BTreeMap<(bool, bool, i32), Vec<usize>> = BTreeMap::new();
-            for &i in &series.members {
+            for i in series.members.iter().copied().filter(visible) {
                 let s = self.items[i].season.unwrap_or(-1);
                 seasons.entry((s < 0, s == 0, s)).or_default().push(i);
             }
             return seasons
                 .into_iter()
-                .map(|((_, _, s), members)| self.card(members, Level::Season(s)))
+                .filter_map(|((_, _, s), members)| {
+                    let level = Level::Season(s);
+                    filter
+                        .is_none_or(|cat| self.in_category(&members, cat, level))
+                        .then(|| self.listed_card(members, level, filter))
+                })
                 .collect();
         }
         let query = loc.search.query.trim().to_lowercase();
@@ -1049,17 +1161,18 @@ impl Catalog {
                     BrowsePage::Search => self.search(c, &loc.search, &query),
                     _ if m.is_music() => None,
                     _ => {
-                        let all = || c.members.iter().map(|&i| &self.items[i]);
-                        let matches = match loc.category {
-                            Category::Unavailable => all().any(|v| !v.available && !v.is_virtual),
-                            Category::Missing => all().any(|v| v.is_virtual),
+                        let category = loc.category;
+                        if !self.in_category(&c.members, category, Level::Title) {
+                            return None;
+                        }
+                        if filter.is_some() && !c.members.iter().all(visible) {
+                            let members = c.members.iter().copied().filter(visible).collect();
+                            return Some(self.listed_card(members, Level::Title, filter));
+                        }
+                        let matches = match category {
+                            Category::Unavailable | Category::Missing | Category::All => true,
                             Category::Unmatched => c.unmatched,
-                            Category::All => all().any(|v| v.available || v.is_virtual),
-                            cat => {
-                                !c.unmatched
-                                    && cat == Category::for_kind(&m.kind)
-                                    && all().any(|v| v.available || v.is_virtual)
-                            }
+                            cat => !c.unmatched && cat == Category::for_kind(&m.kind),
                         };
                         matches.then(|| c.clone())
                     }
@@ -1071,6 +1184,7 @@ impl Catalog {
         let m = &self.items[card.main];
         if search.category == Category::All && m.is_music()
             || search.category != Category::All && search.category != Category::for_kind(&m.kind)
+            || !self.in_category(&card.members, Category::All, Level::Title)
         {
             return None;
         }
@@ -1191,6 +1305,155 @@ mod tests {
             ..Default::default()
         }
     }
+    fn placeholder(id: &str, show: &str, season: i32, episode: i32, date: &str) -> MediaItem {
+        MediaItem {
+            is_virtual: true,
+            available: false,
+            air_date: Some(date.into()),
+            ..ep(id, show, season, episode)
+        }
+    }
+
+    fn check_category(category: Category, expected: &str) {
+        let mut offline = ep("offline", "Example", 1, 4);
+        offline.available = false;
+        let db = Catalog::new(vec![
+            ep("first", "Example", 1, 1),
+            placeholder("aired", "Example", 1, 2, "2020-01-01"),
+            placeholder("future", "Example", 1, 3, "2999-01-01"),
+            offline,
+            ep("other", "Example", 2, 1),
+        ]);
+        let mut loc = Location::new(BrowsePage::Library);
+        loc.category = category;
+        for level in [Level::Title, Level::Season(1), Level::File] {
+            let cards = db.browse(&loc);
+            assert_eq!(cards.len(), 1, "expected one {level:?} in {category:?}");
+            let card = &cards[0];
+            assert_eq!(card.level, level);
+            loc = loc.open(&db.items[card.main], card.level);
+            assert_eq!(loc.category, category);
+        }
+        assert_eq!(loc.detail.as_deref(), Some(expected));
+        let trail = db.trail(&loc);
+        for (_, parent) in &trail[..3] {
+            assert_eq!(parent.category, category);
+            assert_eq!(db.browse(parent).len(), 1);
+        }
+        assert_eq!(db.title(expected).unwrap().members.len(), 5);
+        // The Library tab is remembered when switching to Search. It must
+        // not constrain the title opened from the search results.
+        let mut search = Location::new(BrowsePage::Search);
+        search.category = category;
+        let result = &db.browse(&search)[0];
+        let from_search = search.open(&db.items[result.main], result.level);
+        assert_eq!(db.browse(&from_search).len(), 2);
+    }
+
+    #[test]
+    fn library_category_missing_keeps_only_aired_gaps_after_opening_a_show() {
+        check_category(Category::Missing, "aired");
+    }
+
+    #[test]
+    fn library_category_unavailable_keeps_only_offline_files_after_opening_a_show() {
+        check_category(Category::Unavailable, "offline");
+    }
+
+    #[test]
+    fn library_category_missing_counts_tracked_titles_and_handles_upcoming_seasons() {
+        let mut wanted = placeholder("wanted", "Tracked", 1, 1, "2999-01-01");
+        wanted.wanted = true;
+        let mut offline = ep("away", "Offline", 1, 1);
+        offline.available = false;
+        let db = Catalog::new(vec![
+            ep("first", "Example", 1, 1),
+            placeholder("aired", "Example", 1, 2, "2020-01-01"),
+            placeholder("next", "Example", 2, 1, "2999-01-01"),
+            ep("current", "Up to date", 1, 1),
+            placeholder("future", "Up to date", 1, 2, "2999-01-01"),
+            placeholder("undated", "Up to date", 1, 3, ""),
+            placeholder("orphan", "Orphan", 1, 1, "2020-01-01"),
+            offline,
+            placeholder("gone", "Offline", 1, 2, "2020-01-01"),
+            wanted,
+        ]);
+        let mut loc = Location::new(BrowsePage::Library);
+        loc.category = Category::Missing;
+        assert_eq!(db.missing, 2);
+        assert_eq!(db.unavailable, 1);
+        assert_eq!(
+            db.browse(&loc)
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Example", "Tracked"]
+        );
+        loc.series = Some("first".into());
+        let seasons = db.browse(&loc);
+        assert_eq!(seasons.len(), 2);
+        assert_eq!(seasons[1].status, "Upcoming");
+        loc.season = Some(2);
+        assert_eq!(db.items[db.browse(&loc)[0].main].id, "next");
+        loc.series = Some("orphan".into());
+        loc.season = None;
+        assert!(db.browse(&loc).is_empty());
+    }
+
+    #[test]
+    fn library_category_all_and_search_reject_untracked_placeholders_without_a_file() {
+        let mut wanted = placeholder("wanted", "Tracked", 1, 1, "2999-01-01");
+        wanted.wanted = true;
+        let mut offline = ep("away", "Offline", 1, 1);
+        offline.available = false;
+        let db = Catalog::new(vec![
+            ep("first", "Example", 1, 1),
+            placeholder("aired", "Example", 1, 2, "2020-01-01"),
+            placeholder("orphan", "Orphan", 1, 1, "2020-01-01"),
+            offline,
+            placeholder("gone", "Offline", 1, 2, "2020-01-01"),
+            wanted,
+        ]);
+        for (page, category) in [
+            (BrowsePage::Library, Category::All),
+            (BrowsePage::Library, Category::Shows),
+            (BrowsePage::Search, Category::All),
+        ] {
+            let mut loc = Location::new(page);
+            loc.category = category;
+            let cards = db.browse(&loc);
+            assert_eq!(
+                cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+                ["Example", "Tracked"]
+            );
+            let season = loc.open(&db.items[cards[1].main], Level::Title);
+            assert_eq!(db.browse(&season).len(), 1);
+            for id in ["orphan", "gone"] {
+                loc.series = Some(id.into());
+                assert!(db.browse(&loc).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn library_category_unavailable_selects_the_offline_copy_before_deduplication() {
+        let mut online = ep("online", "Example", 1, 1);
+        online.watched = true;
+        let mut offline = ep("offline", "Example", 1, 1);
+        offline.available = false;
+        let db = Catalog::new(vec![online, offline]);
+        let mut loc = Location::new(BrowsePage::Library);
+        loc.category = Category::Unavailable;
+        for _ in 0..3 {
+            let cards = db.browse(&loc);
+            assert_eq!(cards.len(), 1);
+            let card = &cards[0];
+            assert_eq!(db.items[card.main].id, "offline");
+            assert!(card.watched && db.playable(card).is_empty());
+            loc = loc.open(&db.items[card.main], card.level);
+        }
+    }
+
     #[test]
     fn detail_trail_uses_the_media_hierarchy_even_when_opened_from_home() {
         let mut film = ep("film", "", 1, 1);
@@ -1257,6 +1520,7 @@ mod tests {
         let mut missing = ep("missing", "Series", 1, 3);
         missing.is_virtual = true;
         missing.available = false;
+        missing.air_date = Some("2020-01-01".into());
         let db = Catalog::new(vec![
             bonus,
             ep("short", "Series", 1, 1),

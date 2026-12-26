@@ -371,17 +371,25 @@ impl Browse {
                 _ => self.refresh(cx),
             }
         } else {
+            let filter = loc.library_filter().filter(|_| !mirrored);
             for row in self.cards.iter_mut().filter(|c| {
                 c.members.contains(&index)
+                    || (filter.is_some()
+                        && self.db.title_for.get(&c.main) == Some(&title_index)
+                        && match c.level {
+                            Level::Title => true,
+                            Level::Season(s) => self.db.items[index].season.unwrap_or(-1) == s,
+                            Level::File => false,
+                        })
                     || (c.level == Level::File
                         && watch::episode_overlap(&self.db.items[c.main], &self.db.items[index]))
             }) {
                 // A mirrored guest card can target a specific version.
                 let main = row.main;
-                *row = if row.level == Level::Title {
+                *row = if row.level == Level::Title && filter.is_none() {
                     title.clone()
                 } else {
-                    self.db.card(row.members.clone(), row.level)
+                    self.db.listed_card(row.members.clone(), row.level, filter)
                 };
                 if mirrored {
                     row.main = main;
@@ -511,21 +519,7 @@ impl Browse {
         cx.notify();
     }
     fn activate(&mut self, main: usize, level: Level, cx: &mut Context<Self>) {
-        let m = &self.db.items[main];
-        let mut loc = self.route.location.clone();
-        match level {
-            Level::Title if m.series.is_some() => {
-                loc.series = Some(m.id.clone());
-                loc.season = None;
-                if loc.page == BrowsePage::Home {
-                    loc.page = BrowsePage::Library;
-                    loc.category = Category::All;
-                }
-            }
-            Level::Season(s) => loc.season = Some(s),
-            _ => loc.detail = Some(m.id.clone()),
-        }
-        self.push(loc, cx);
+        self.push(self.route.location.open(&self.db.items[main], level), cx);
     }
     fn emit(
         &self,
