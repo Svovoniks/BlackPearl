@@ -648,6 +648,14 @@ pub(super) fn release_folder(folder: &Path) -> bool {
         || SEASON_DIR.is_match(name) && !SEASON_DIR.find(name).is_some_and(|m| m.start() == 0)
 }
 
+// A run of "Film (1999) 01" files in Movies may be a split film.
+// Keep the files as movies until a provider verifies a complete series.
+pub(crate) fn numbered_movie_part(stem: &str) -> Option<i32> {
+    static PART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\((?:19|20)[0-9]{2}\)\s+([0-9]{1,2})$").unwrap());
+    number(&PART.captures(stem)?, 1).filter(|n| (1..=12).contains(n))
+}
+
 /// Only parse the file's name. Folder aliases and NFO titles would erase
 /// evidence of a second spelling, particularly for localized shows.
 pub(crate) fn filename_alias(path: &str) -> Option<String> {
@@ -825,6 +833,7 @@ pub(super) fn parse(path: &Path, root: Option<&Path>, kind: &str, files: &mut Fi
     }
     if movie
         && (reading.air_date.is_some()
+            || (!series_context && numbered_movie_part(stem).is_some())
             || (reading.season.is_none()
                 && reading.episode.is_some_and(|n| n < 10)
                 && reading.subtitle.is_some()

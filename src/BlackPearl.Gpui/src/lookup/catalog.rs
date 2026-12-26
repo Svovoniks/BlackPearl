@@ -22,7 +22,7 @@ fn now() -> i64 {
 fn usable(path: &Option<String>) -> bool {
     path.as_ref().is_some_and(|s| Path::new(s).is_file())
 }
-fn locked(i: &MediaItem, name: &str) -> bool {
+pub(super) fn locked(i: &MediaItem, name: &str) -> bool {
     i.metadata_locked
         || i.locked_fields
             .iter()
@@ -241,6 +241,7 @@ fn provenance(before: &MediaItem, item: &mut MediaItem, provider: &str) {
         "title",
         "providerTitle",
         "series",
+        "seriesPath",
         "kind",
         "year",
         "overview",
@@ -605,6 +606,7 @@ fn apply(item: &MediaItem, t: &Title, art: &Pictures, mode: Mode, tracked: bool)
 }
 
 mod refresh;
+mod shorts;
 pub(super) use refresh::{fix, refresh, refresh_numbering};
 
 #[cfg(test)]

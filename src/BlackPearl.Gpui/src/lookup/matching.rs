@@ -4,7 +4,7 @@ use crate::library::{Library, MediaItem};
 use anyhow::{Result, ensure};
 use regex::Regex;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
 use unicode_normalization::UnicodeNormalization;
@@ -117,13 +117,16 @@ fn score(title: &str, year: Option<i32>, t: &Title, later: bool) -> (i32, bool) 
     (score, spelled)
 }
 
-fn typo_distance(a: &str, b: &str) -> usize {
+fn same_numbers(a: &str, b: &str) -> bool {
     static NUMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
-    if !NUMBERS
+    NUMBERS
         .find_iter(a)
         .map(|m| m.as_str())
         .eq(NUMBERS.find_iter(b).map(|m| m.as_str()))
-    {
+}
+
+fn typo_distance(a: &str, b: &str) -> usize {
+    if !same_numbers(a, b) {
         return 3;
     }
     let a = normalize(a, true).chars().collect::<Vec<_>>();
@@ -156,7 +159,7 @@ fn choose<'a>(
     allow_typo: bool,
 ) -> Option<&'a Title> {
     let anime = anime_source(item);
-    let later = item.season.is_some_and(|s| s > 1);
+    let later = item.series.is_some() && item.season.is_some_and(|s| s > 1);
     let mut ranked = candidates
         .iter()
         .filter(|t| !anime || t.animated != Some(false))
@@ -181,13 +184,10 @@ fn choose<'a>(
         }
         return Some(first);
     }
-    if !allow_typo
-        || ranked.iter().any(|(_, points, _)| *points >= 6)
-        || item.year.is_none()
-        || expected_type(item).is_none()
-    {
+    if !allow_typo || ranked.iter().any(|(_, points, _)| *points >= 6) || item.year.is_none() {
         return None;
     }
+    let expected = expected_type(item)?;
     let mut near = ranked
         .iter()
         .map(|(_, _, t)| {
@@ -205,8 +205,9 @@ fn choose<'a>(
     (distance == 1
         && item.year == best.year
         && near.get(1).is_none_or(|v| v.0 > 2)
-        && (!anime || best.animated == Some(true)))
-    .then_some(best)
+        && expected == best.tv
+        && (!anime || best.animated == Some(true) || best.anime))
+        .then_some(best)
 }
 
 fn expected_type(item: &MediaItem) -> Option<bool> {
@@ -222,7 +223,7 @@ fn expected_type(item: &MediaItem) -> Option<bool> {
         || item.path.split(['\\', '/']).any(|n| {
             matches!(
                 n.to_lowercase().as_str(),
-                "movie" | "movies" | "films" | "фильмы"
+                "movie" | "movies" | "film" | "films" | "фильмы"
             )
         })
     {
@@ -277,7 +278,7 @@ pub(crate) fn search(
     static YEAR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(.+?)\s+\(?((?:18|19|20)[0-9]{2})\)?$").unwrap());
     let snapshot = if item.is_some() {
-        Snapshot::all(library, &providers.options, item)?.pop()
+        Snapshot::all(library, &providers.options, item, false)?.pop()
     } else {
         None
     };
@@ -376,6 +377,73 @@ pub(super) fn legacy(item: &MediaItem) -> Option<(&'static str, bool, i32)> {
 
 mod anime;
 mod evidence;
+
+// Index the pre-refresh snapshot once, so processing order cannot turn
+// today's guesses into evidence for the next folder.
+#[derive(Default)]
+pub(super) struct KnownShows(HashMap<String, HashSet<(String, i32)>>);
+
+impl KnownShows {
+    pub fn new(groups: &[Snapshot]) -> Self {
+        let mut index = Self::default();
+        for group in groups {
+            for item in &group.entries {
+                let (Some(series), Some(id)) = (&item.series, item.metadata_id) else {
+                    continue;
+                };
+                if item.is_virtual
+                    || id <= 0
+                    || item.metadata_type.as_deref() != Some("tv")
+                    || item.metadata_provider.as_deref() != Some("tmdb")
+                {
+                    continue;
+                }
+                // The provider may have replaced the scanned series name.
+                let original = item.tmdb_fields["series"]["original"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<String>(s).ok());
+                for title in std::iter::once(series).chain(&original) {
+                    let name = normalize(title, true);
+                    if !name.is_empty() {
+                        index
+                            .0
+                            .entry(name)
+                            .or_default()
+                            .insert((group.key.clone(), id));
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    pub fn history(&self, group: &Snapshot, first: &MediaItem) -> Result<History> {
+        let mut history = History {
+            rejected: group.rejected()?,
+            numbered: group.numbered(),
+            ..Default::default()
+        };
+        if let Some(series) = first.series.as_deref()
+            && !self.0.is_empty()
+            && let Some(copies) = self.0.get(&normalize(series, true))
+        {
+            history.known.extend(
+                copies
+                    .iter()
+                    .filter_map(|(key, id)| (key != &group.key).then_some(*id)),
+            );
+        }
+        Ok(history)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    rejected: BTreeSet<String>,
+    known: HashSet<i32>,
+    numbered: bool,
+}
+
 fn search_name(name: &str) -> String {
     static PACKAGING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\[[^\]]*\]|\([^)]*(?:dual.audio|multi.?sub|ddp|aac|web|1080|720|hevc)[^)]*\)|\b(?:collection|dvdrip|hddvdrip|hdtvrip|webrip|web.dl|bluray|bdrip)\b.*$").unwrap()
@@ -396,7 +464,7 @@ fn resolve(
     item: &MediaItem,
     retry_only: bool,
     entries: &[MediaItem],
-    rejected: &BTreeSet<String>,
+    history: &History,
 ) -> Result<Option<Title>> {
     let tv = expected_type(item);
     if (provider == "tvmaze" && tv == Some(false)) || (provider == "wikipedia" && tv == Some(true))
@@ -455,7 +523,19 @@ fn resolve(
     {
         return Ok(None);
     }
-    evidence::identify(providers, provider, item, entries, rejected)
+    if history.numbered {
+        // Prefer a film to a series, even in a mixed library.
+        let film = MediaItem {
+            metadata_type: Some("movie".into()),
+            ..item.clone()
+        };
+        let found = evidence::identify(providers, provider, &film, entries, history)?;
+        if provider != "tmdb" || found.is_some() {
+            return Ok(found);
+        }
+        return evidence::miniseries(providers, item, entries.len(), history);
+    }
+    evidence::identify(providers, provider, item, entries, history)
 }
 fn compatible_ids(item: &MediaItem, t: &Title) -> bool {
     t.ids
@@ -509,7 +589,7 @@ pub(super) fn automatic(
     providers: &Providers,
     entries: &[MediaItem],
     retry_only: bool,
-    rejected: &BTreeSet<String>,
+    history: &History,
 ) -> Result<Option<Title>> {
     let Some(item) = primary(entries) else {
         return Ok(None);
@@ -531,12 +611,20 @@ pub(super) fn automatic(
     }
     for provider in order {
         providers.net.stop.check()?;
-        match resolve(providers, provider, item, retry_only, entries, rejected)
-            .and_then(|t| t.map(|title| providers.details(&title)).transpose())
-        {
+        match resolve(providers, provider, item, retry_only, entries, history).and_then(|t| {
+            t.map(|title| {
+                if history.numbered && title.tv {
+                    // miniseries already fetched and verified the full season.
+                    Ok(title)
+                } else {
+                    providers.details(&title)
+                }
+            })
+            .transpose()
+        }) {
             Ok(Some(details)) => {
                 if !compatible_group(entries, &details)
-                    || rejected.contains(&format!(
+                    || history.rejected.contains(&format!(
                         "{}:{}:{}",
                         details.provider,
                         details.media_type(),
@@ -549,7 +637,7 @@ pub(super) fn automatic(
                     && expected_type(item).is_none()
                     && item.metadata_id.is_none()
                     && providers.options.order().contains(&"wikipedia")
-                    && resolve(providers, "wikipedia", item, retry_only, entries, rejected)?
+                    && resolve(providers, "wikipedia", item, retry_only, entries, history)?
                         .is_some()
                 {
                     return Ok(None);
@@ -603,6 +691,11 @@ mod tests {
         assert_eq!(normalize("Thé Ä & B×", false), "theaandbx");
         assert!(choose(&[film("Something 2", 2019)], &item, "Something 3", true).is_none());
         assert!(choose(&[film("Something", 2019)], &item, "Somethign", true).is_some());
+        let show = Title {
+            tv: true,
+            ..film("Something", 2019)
+        };
+        assert!(choose(&[show], &item, "Somethign", true).is_none());
         assert!(
             choose(
                 &[film("Something", 2019), film("Something!", 2019)],

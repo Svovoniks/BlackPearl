@@ -88,6 +88,7 @@ pub(crate) struct Title {
     pub ids: HashMap<String, String>,
     pub seasons: BTreeMap<i32, Season>,
     pub season_count: Option<i32>,
+    pub episode_count: Option<i32>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -345,6 +346,7 @@ fn tmdb(v: &Value, tv: bool) -> Option<Title> {
             ids,
             seasons,
             season_count: int(&v["number_of_seasons"]),
+            episode_count: int(&v["number_of_episodes"]),
             name: text(&v[if tv { "name" } else { "title" }])?,
             original: text(
                 &v[if tv {

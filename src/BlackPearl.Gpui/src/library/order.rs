@@ -19,6 +19,20 @@ pub(crate) fn can_choose<'a>(items: impl IntoIterator<Item = &'a MediaItem>) -> 
     any
 }
 
+pub(crate) fn own_title(i: &MediaItem) -> Option<String> {
+    if let Some(field) = i.tmdb_fields.get("episodeTitle") {
+        serde_json::from_str::<String>(field["original"].as_str()?).ok()
+    } else if i
+        .episode_source
+        .as_ref()
+        .is_some_and(|s| !s.contains("themoviedb.org"))
+    {
+        None
+    } else {
+        i.episode_title.clone()
+    }
+}
+
 pub(crate) struct Evidence(Vec<(i32, i32, String)>);
 impl Evidence {
     pub(crate) fn new<'a>(items: impl IntoIterator<Item = &'a MediaItem>) -> Self {
@@ -36,17 +50,7 @@ impl Evidence {
                     }
                     let season = i.season.filter(|&s| s > 0)?;
                     let episode = i.episode?;
-                    let title = if let Some(field) = i.tmdb_fields.get("episodeTitle") {
-                        serde_json::from_str::<String>(field["original"].as_str()?).ok()?
-                    } else {
-                        if i.episode_source
-                            .as_ref()
-                            .is_some_and(|s| !s.contains("themoviedb.org"))
-                        {
-                            return None;
-                        }
-                        i.episode_title.clone()?
-                    };
+                    let title = own_title(i)?;
                     if generic(&title) || words(&title).is_empty() {
                         return None;
                     }
@@ -125,7 +129,7 @@ fn script(s: &str) -> Option<usize> {
         .max_by_key(|&i| counts[i])
 }
 
-fn words(title: &str) -> Vec<String> {
+pub(crate) fn words(title: &str) -> Vec<String> {
     title
         .nfkd()
         .filter(|&c| !unicode_normalization::char::is_combining_mark(c))

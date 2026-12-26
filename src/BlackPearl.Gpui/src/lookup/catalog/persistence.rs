@@ -1,6 +1,7 @@
 //! Exercise the real SQLite store with offline provider replies. No fixture
 //! falls back to the network when a URL is missing.
 use super::*;
+mod recovery;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -616,6 +617,58 @@ fn runtime_breaks_only_well_separated_movie_ties() -> Result<()> {
 }
 
 #[test]
+fn matching_another_copy_breaks_only_unambiguous_show_ties() -> Result<()> {
+    for (copies, expected) in [
+        (vec![], None),
+        (vec![11], Some(11)),
+        (vec![21], Some(21)),
+        (vec![11, 21], None),
+    ] {
+        let mut f = Fixture::new()?;
+        f.library
+            .set_setting("metadata-options", r#"{"providers":["tmdb"]}"#)?;
+        f.p.options = Options::load(&f.library)?;
+        let a = json!({"name":"Example","id":11,"first_air_date":"2021-05-01"});
+        let b = json!({"name":"Example","id":21,"first_air_date":"2021-06-01"});
+        f.p.net.offline(
+            true,
+            [
+                ("/3/search/tv", json!({"results":[a,b]})),
+                ("/3/tv/11", a),
+                ("/3/tv/21", b),
+                ("/3/tv/11/alternative_titles", json!({"results":[]})),
+                ("/3/tv/21/alternative_titles", json!({"results":[]})),
+            ],
+        );
+        let mut new = f.file(1);
+        new.show_id = Some("unidentified".into());
+        f.library.save(&new)?;
+        for id in &copies {
+            let mut copy = f.file(*id);
+            copy.show_id = Some(format!("copy-{id}"));
+            copy.metadata_type = Some("tv".into());
+            copy.metadata_provider = Some("tmdb".into());
+            copy.metadata_id = Some(*id);
+            if *id == 21 {
+                copy.series = Some("Localized".into());
+                copy.tmdb_fields =
+                    json!({"series":{"original":"\"Example\"","value":"\"Localized\""}});
+            }
+            f.library.save(&copy)?;
+        }
+        refresh(&f.p, &f.library, 1, |_| {})?;
+        let row = f
+            .library
+            .all()?
+            .into_iter()
+            .find(|i| i.id == new.id)
+            .unwrap();
+        assert_eq!(row.metadata_id, expected, "{copies:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn season_count_breaks_a_show_tie_only_when_all_other_shows_are_shorter() -> Result<()> {
     for (count, chosen) in [(Some(2), true), (Some(5), false), (None, false)] {
         let mut f = Fixture::new()?;
@@ -742,8 +795,7 @@ fn anime_alias_recovers_an_unmatched_show_without_changing_other_libraries() -> 
     file.title = "Romaji".into();
     file.series = Some("Romaji".into());
     file.path = "Romaji.S01E01.mkv".into();
-    let rejected = BTreeSet::new();
-    let lookup = |item| matching::automatic(&f.p, &[item], false, &rejected);
+    let lookup = |item| matching::automatic(&f.p, &[item], false, &Default::default());
     assert!(lookup(file.clone())?.is_none());
     assert!(!f.dir.path().join("anidb-titles-attempt.txt").exists());
     file.source_library_kind = Some("Anime".into());

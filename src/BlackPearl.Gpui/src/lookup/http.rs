@@ -251,9 +251,16 @@ impl Network {
     fn fetch(&self, mut url: Url, art: bool) -> Result<Vec<u8>> {
         #[cfg(test)]
         if let Some(fixtures) = &self.fixtures {
-            let value = fixtures
-                .get(url.path())
+            // A title request can return different rows for different spellings.
+            let value = url
+                .query_pairs()
+                .find(|(key, _)| key == "query")
+                .and_then(|(_, query)| fixtures.get(&format!("{}?query={query}", url.path())))
+                .or_else(|| fixtures.get(url.path()))
                 .ok_or_else(|| anyhow::anyhow!("No offline response for this path."))?;
+            if art && value.is_array() {
+                return Ok(serde_json::from_value(value.clone())?);
+            }
             return Ok(serde_json::to_vec(value)?);
         }
         let origin = url.origin();

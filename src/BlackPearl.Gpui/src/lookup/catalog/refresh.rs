@@ -519,7 +519,8 @@ fn run(
         providers.net.stop.check()?;
         tx.commit()?;
     }
-    let mut groups = Snapshot::all(library, options, None)?;
+    let combine_parts = global && order.contains(&"tmdb") && providers.net.has_tmdb();
+    let mut groups = Snapshot::all(library, options, None, combine_parts)?;
     let (local, mut art_errors) = if global {
         sidecars(providers, &mut db, &groups, automatic)?
     } else {
@@ -532,8 +533,13 @@ fn run(
         ));
     }
     if !local.is_empty() {
-        groups = Snapshot::all(library, options, None)?;
+        groups = Snapshot::all(library, options, None, combine_parts)?;
     }
+    let known = if order.contains(&"tmdb") && providers.net.has_tmdb() && request != 3 {
+        matching::KnownShows::new(&groups)
+    } else {
+        matching::KnownShows::default()
+    };
     if let Some(ids) = selected {
         groups.retain(|group| {
             group
@@ -625,12 +631,71 @@ fn run(
             index + 1,
             first.shown_title()
         ));
-        let mut details = match matching::automatic(
+        let resolved = matching::automatic(
             providers,
             entries,
             mode == Mode::Retry,
-            &group.rejected()?,
-        ) {
+            &known.history(&group, first)?,
+        );
+        let resolved = match resolved {
+            Ok(None) if first.series.is_some() => {
+                match shorts::prepare(providers, &db, &group, mode) {
+                    Ok(Some(plan)) => {
+                        let saved = group.write(&mut db, stop, automatic, |tx| {
+                            let mut count = 0;
+                            for (item, old) in plan.rows.iter().zip(entries) {
+                                stop.check()?;
+                                if item != old {
+                                    store::write(tx, item.clone(), Some(old))?;
+                                    count += usize::from(!local.contains(&item.id));
+                                }
+                            }
+                            if plan.art_errors == 0 {
+                                store::put(tx, &plan.key, &plan.fingerprint)?;
+                            } else {
+                                tx.execute("DELETE FROM settings WHERE key=?1", [&plan.key])?;
+                            }
+                            retry(
+                                tx,
+                                providers,
+                                &group,
+                                if plan.rows.is_empty() {
+                                    entries
+                                } else {
+                                    &plan.rows
+                                },
+                                if plan.art_errors > 0 {
+                                    DAY / 24
+                                } else if plan.matched {
+                                    0
+                                } else {
+                                    DAY
+                                },
+                            )?;
+                            Ok(count)
+                        })?;
+                        if let Some(count) = saved {
+                            updated += count;
+                            art_errors += plan.art_errors;
+                            if !plan.matched {
+                                unresolved += 1;
+                                issue("unmatched");
+                            }
+                            if plan.art_errors > 0 {
+                                issue("artwork");
+                            }
+                        } else {
+                            skipped += 1;
+                        }
+                        continue;
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            result => result,
+        };
+        let mut details = match resolved {
             Ok(Some(t)) => t,
             result => {
                 let delay = if let Err(e) = result {
@@ -651,8 +716,31 @@ fn run(
                 continue;
             }
         };
-        let episode_error =
-            details.tv && numbering::listing(providers, &mut details, entries).is_err();
+        // Only a fully verified, single-season listing can turn the movie
+        // snapshots into episodes. Keep the original rows for the transaction.
+        let numbered = details.tv && group.numbered();
+        let projected = numbered.then(|| {
+            entries
+                .iter()
+                .enumerate()
+                .map(|(index, old)| {
+                    let mut file = old.clone();
+                    file.series = Some(file.title.clone());
+                    file.season = Some(1);
+                    file.episode = Some(index as i32 + 1);
+                    file.series_path = file
+                        .path
+                        .rsplit_once(['/', '\\'])
+                        .map(|(dir, _)| dir.to_owned());
+                    file.numbering_source = Some("filename".into());
+                    file
+                })
+                .collect::<Vec<_>>()
+        });
+        let entries = projected.as_deref().unwrap_or(entries);
+        let episode_error = details.tv
+            && !numbered
+            && numbering::listing(providers, &mut details, entries).is_err();
         if episode_error {
             failed += 1;
             issue("episode-list");
@@ -665,7 +753,7 @@ fn run(
                 continue;
             }
         }
-        let weighed = if !episode_error && details.tv && mode != Mode::Retry {
+        let weighed = if !numbered && !episode_error && details.tv && mode != Mode::Retry {
             let marked =
                 store::setting(&db, &format!("show-holds-copies:{}", group.key))?.is_some();
             match numbering::weigh(providers, &mut details, entries, marked) {
@@ -689,7 +777,7 @@ fn run(
             let mut exports = Vec::new();
             let mut current = Vec::with_capacity(entries.len());
             let mut count = 0;
-            for item in entries {
+            for (item, original) in entries.iter().zip(&group.entries) {
                 stop.check()?;
                 let mut new = if item.available || item.is_virtual {
                     apply(item, &details, &art, mode, group.wanted().is_some())
@@ -704,8 +792,12 @@ fn run(
                 if episode_error || art.failed > 0 {
                     new.metadata_fetched_at = item.metadata_fetched_at;
                 }
-                if new != *item {
-                    store::write(tx, new.clone(), Some(item))?;
+                if numbered {
+                    new.tmdb_fields.clone_from(&original.tmdb_fields);
+                    provenance(original, &mut new, details.provider);
+                }
+                if new != *original {
+                    store::write(tx, new.clone(), Some(original))?;
                     if options.save_nfo && mode != Mode::Retry && !new.is_virtual && new.available {
                         exports.push(new.clone());
                     }
