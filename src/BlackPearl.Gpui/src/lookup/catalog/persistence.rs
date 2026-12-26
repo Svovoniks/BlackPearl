@@ -360,6 +360,27 @@ fn number_mapping_handles_part_breaks_absolute_ranges_and_dates() -> Result<()> 
 }
 
 #[test]
+fn automatic_refresh_skips_disabled_artwork_and_missing_tmdb_key() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.library.save(&f.file(1))?;
+    let before = f.library.all()?;
+    f.library.set_setting("artwork", "false")?;
+    refresh(&f.p, &f.library, 4, |_| {
+        panic!("automatic artwork disabled")
+    })?;
+    assert_eq!(before, f.library.all()?);
+    f.library.set_setting("artwork", "true")?;
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["tmdb","tvmaze"]}"#)?;
+    f.p.options = Options::load(&f.library)?;
+    refresh(&f.p, &f.library, 4, |_| {
+        panic!("keyless startup used a fallback provider")
+    })?;
+    assert_eq!(before, f.library.all()?);
+    Ok(())
+}
+
+#[test]
 fn automatic_retry_is_scoped_to_the_current_record() -> Result<()> {
     let f = Fixture::new()?;
     let mut item = f.file(1);

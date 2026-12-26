@@ -12,7 +12,7 @@ use crate::phone::{Phone, PhoneEvent};
 use crate::{
     Options,
     browse::{Browse, BrowseEvent, BrowsePage},
-    library::{Library, MediaItem},
+    library::{FolderWatch, Library, MediaItem, ScanMode},
     lookup::{Lookup, LookupEvent},
     player::{Player, PlayerEvent, Repeat},
     queues::{QueueEvent, Queues, ShuffleOrder},
@@ -81,6 +81,8 @@ pub struct Shell {
     playback: playback::Playback,
     sharing: sharing::Sharing,
     scan: Option<Arc<AtomicBool>>,
+    folder_watch: FolderWatch,
+    scan_pending: bool,
     load_revision: u64,
 }
 
@@ -203,6 +205,20 @@ impl Shell {
             ImageFormat::Png,
             include_bytes!("../../BlackPearl.Desktop/Assets/BlackPearl.png").to_vec(),
         ));
+        let (folder_watch, changes) = FolderWatch::start(library.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this
+                    .update_in(cx, |s, window, cx| {
+                        s.start_scan(ScanMode::Automatic, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut shell = Self {
             library,
             theme,
@@ -229,6 +245,8 @@ impl Shell {
             playback: Default::default(),
             sharing: Default::default(),
             scan: None,
+            folder_watch,
+            scan_pending: false,
             load_revision: 0,
         };
         dev::listen(window, cx);
@@ -386,7 +404,10 @@ impl Shell {
                 self.lookup.update(cx, |l, cx| l.set_theme(t, cx));
             }
             SettingsEvent::Status(s) => self.status = s.clone(),
-            SettingsEvent::Rescan => self.rescan(window, cx),
+            SettingsEvent::Rescan => {
+                self.folder_watch.settings_changed();
+                self.rescan(window, cx);
+            }
             SettingsEvent::CancelScan => {
                 self.cancel_scan();
                 self.lookup.update(cx, |l, cx| l.cancel_refresh(cx));

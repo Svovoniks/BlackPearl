@@ -1,13 +1,10 @@
 //! Windowless phone access. The foreground and background processes share a
 //! profile, with separate locks for the windows, the host and the transport.
 use super::*;
-use std::{
-    env,
-    fs::{self, TryLockError},
-    path::Path,
-    process::Command,
-    thread,
-};
+use crate::library::{FolderWatch, ScanMode};
+#[cfg(any(test, target_os = "linux"))]
+use std::fs;
+use std::{env, fs::TryLockError, path::Path, process::Command, thread};
 #[cfg(target_os = "linux")]
 #[path = "background/linux.rs"]
 mod platform;
@@ -200,44 +197,20 @@ fn claim_host(root: &Path, deadline: Instant) -> Result<Option<File>> {
     }
 }
 
-// Directory timestamps change on create, remove and rename, including for a
-// new subfolder. Poll on a worker so sleeping disks never block tray actions.
-fn watch(db: Library, stop: Arc<AtomicBool>, rescan: Arc<AtomicBool>) {
-    let folders = db.folders().unwrap_or_default();
-    let mut previous = None;
-    while !stop.load(Ordering::Acquire) {
-        let mut stamps = std::collections::BTreeMap::new();
-        for folder in &folders {
-            for entry in walkdir::WalkDir::new(&folder.path)
-                .into_iter()
-                .filter_entry(|e| e.file_type().is_dir())
-                .flatten()
+// Consume one request at a time. The watcher retains a single pending request
+// if files arrive during a scan. Closing the watcher cancels the active walk.
+fn watch(db: Library) -> FolderWatch {
+    let (watch, scans) = FolderWatch::start(db.clone());
+    thread::spawn(move || {
+        while scans.recv_blocking().is_ok() && !scans.is_closed() {
+            if let Err(e) = db.scan_with_progress(ScanMode::Automatic, |_, _| !scans.is_closed())
+                && !scans.is_closed()
             {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(stamp) = fs::metadata(entry.path()).and_then(|m| m.modified()) {
-                    stamps.insert(entry.into_path(), stamp);
-                }
-            }
-        }
-        let changed = previous.as_ref().is_some_and(|old| old != &stamps);
-        previous = Some(stamps);
-        if rescan.swap(false, Ordering::AcqRel) || changed {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(e) = db.scan_with_progress(|_, _| !stop.load(Ordering::Acquire)) {
                 eprintln!("Phone host scan interrupted. {e}");
             }
         }
-        for _ in 0..30 {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
+    });
+    watch
 }
 
 pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
@@ -269,12 +242,7 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
     if intro {
         let _ = db.set_setting("phoneHostIntroduced", "1");
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let rescan = Arc::new(AtomicBool::new(false));
-    {
-        let (db, stop, rescan) = (db.clone(), stop.clone(), rescan.clone());
-        thread::spawn(move || watch(db, stop, rescan));
-    }
+    let watcher = watch(db.clone());
     let mut checked = Instant::now();
     while phone.active() && !busy(&windows) {
         if checked.elapsed() >= Duration::from_secs(2) {
@@ -306,7 +274,7 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
                     let key = String::new();
                     let _ = reply.try_send(key);
                 }
-                PhoneEvent::Rescan => rescan.store(true, Ordering::Release),
+                PhoneEvent::Rescan => watcher.request_scan(),
                 PhoneEvent::Play {
                     id,
                     position_ms,
@@ -324,7 +292,7 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    stop.store(true, Ordering::Release);
+    drop(watcher);
     phone.stop();
     drop(tray);
     claim.unlock()?;
@@ -334,6 +302,39 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_watch_scans_plugin_results_and_later_file_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Library::open(&dir.path().join("profile"))?;
+        let root = dir.path().join("movies");
+        fs::create_dir(&root)?;
+        db.set_folders(&[crate::library::LibraryFolder {
+            path: root.display().to_string(),
+            kind: "Movie".into(),
+        }])?;
+        let movie = root.join("Harbor.mkv");
+        fs::write(&movie, "video")?;
+        let watcher = watch(db.clone());
+        let wait = |available| -> Result<()> {
+            let start = Instant::now();
+            while !db.all()?.iter().any(|item| item.available == available) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "host did not scan"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        watcher.request_scan();
+        wait(true)?;
+        fs::remove_file(movie)?;
+        wait(false)?;
+        drop(watcher);
+        Ok(())
+    }
+
     #[test]
     fn host_requires_pairing_while_closed_and_separate_signin_opt_in() -> Result<()> {
         let dir = tempfile::tempdir()?;

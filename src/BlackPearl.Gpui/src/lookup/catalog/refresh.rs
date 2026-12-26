@@ -458,6 +458,11 @@ fn run(
     let options = &providers.options;
     let order = options.order();
     let keyless = order.contains(&"tmdb") && !providers.net.has_tmdb();
+    // A development build or locked keychain must not silently identify a
+    // library through fallback providers at startup or after a folder change.
+    if automatic && keyless {
+        return Ok(String::new());
+    }
     let locale = format!("{}|{}", options.language, options.country);
     let relocalize = matches!(request, 0 | 4)
         && !keyless

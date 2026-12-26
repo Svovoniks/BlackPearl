@@ -60,6 +60,7 @@ pub struct Lookup {
     pending: Pending,
     stop: Stop,
     refresh_stop: Option<Stop>,
+    refresh_pending: bool,
     open: Option<MediaItem>,
     item: Option<MediaItem>,
     snapshot: Option<std::sync::Arc<snapshot::Snapshot>>,
@@ -144,6 +145,7 @@ impl Lookup {
             pending: Pending::Idle,
             stop: Stop::default(),
             refresh_stop: None,
+            refresh_pending: false,
             open: None,
             item: None,
             snapshot: None,
@@ -677,6 +679,7 @@ impl Lookup {
         }
     }
     pub fn cancel_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pending = false;
         if let Some(cancel) = self.refresh_stop.take() {
             cancel.cancel();
             cx.emit(LookupEvent::Status("Metadata refresh cancelled.".into()));
@@ -687,6 +690,12 @@ impl Lookup {
         self.start_refresh(1, Some(ids), cx);
     }
     pub fn refresh(&mut self, mode: usize, cx: &mut Context<Self>) {
+        // An incoming folder change must not cancel an explicit refresh.
+        // Coalesce changes to one pass over the new catalog when it finishes.
+        if mode == 4 && self.refresh_stop.is_some() {
+            self.refresh_pending = true;
+            return;
+        }
         self.start_refresh(mode, None, cx);
     }
     fn start_refresh(&mut self, mode: usize, ids: Option<Vec<String>>, cx: &mut Context<Self>) {
@@ -745,6 +754,9 @@ impl Lookup {
                 if !message.is_empty() {
                     cx.emit(LookupEvent::LibraryChanged);
                     cx.emit(LookupEvent::Status(message));
+                }
+                if std::mem::take(&mut this.refresh_pending) {
+                    this.refresh(4, cx);
                 }
             });
         })

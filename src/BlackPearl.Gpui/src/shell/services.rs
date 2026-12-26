@@ -60,7 +60,7 @@ impl Shell {
             AcquisitionEvent::Opened => {}
             AcquisitionEvent::Close => window.focus(&self.focus, cx),
             AcquisitionEvent::Status(text) => self.status = text.clone(),
-            AcquisitionEvent::Rescan => self.rescan(window, cx),
+            AcquisitionEvent::Rescan => self.folder_watch.request_scan(),
             AcquisitionEvent::OpenDownloads => {
                 self.navigate(Page::Settings, window, cx);
                 self.settings.update(cx, |s, cx| s.open_downloads(cx));
@@ -113,7 +113,7 @@ impl Shell {
                     crate::diagnostics::record("phone.connection.changed", &[]);
                     self.phone_status(cx);
                 }
-                PhoneEvent::Rescan => self.rescan(window, cx),
+                PhoneEvent::Rescan => self.folder_watch.request_scan(),
                 PhoneEvent::TitleKey(reply) => {
                     // Provider credentials never enter the phone protocol.
                     // Resolve on the platform keychain outside the UI tick.

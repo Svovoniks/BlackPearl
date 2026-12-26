@@ -42,14 +42,25 @@ impl Shell {
             } else {
                 Vec::new()
             };
-            anyhow::Ok((items, db.folders()?, setting(&db, "rooms"), missing))
+            let startup_refresh = initial
+                && !items.is_empty()
+                && db
+                    .setting("artwork")
+                    .is_ok_and(|value| value.as_deref() != Some("false"));
+            anyhow::Ok((
+                items,
+                db.folders()?,
+                setting(&db, "rooms"),
+                missing,
+                startup_refresh,
+            ))
         });
         cx.spawn_in(window, async move |this, cx| {
             let snapshot = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
                     match snapshot {
-                        Ok((items, folders, rooms, missing)) => {
+                        Ok((items, folders, rooms, missing, startup_refresh)) => {
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
                             let welcome = folders.is_empty()
@@ -67,6 +78,19 @@ impl Shell {
                             );
                             if initial {
                                 s.status = s.library_status.clone();
+                            }
+                            if startup_refresh {
+                                // Give the window its first frame, and a launch
+                                // file or phone handoff time to start playing.
+                                let playing = file.is_some() || s.phone_play.is_some();
+                                cx.spawn(async move |this, cx| {
+                                    let delay = Duration::from_secs(if playing { 10 } else { 1 });
+                                    cx.background_executor().timer(delay).await;
+                                    let _ = this.update(cx, |s, cx| {
+                                        s.lookup.update(cx, |lookup, cx| lookup.refresh(4, cx));
+                                    });
+                                })
+                                .detach();
                             }
                             if !missing.is_empty() {
                                 s.backfill_headers(missing, window, cx);
@@ -142,7 +166,12 @@ impl Shell {
     }
 
     pub(super) fn rescan(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.start_scan(ScanMode::Manual, window, cx);
+    }
+
+    pub(super) fn start_scan(&mut self, mode: ScanMode, window: &Window, cx: &mut Context<Self>) {
         if self.scan.is_some() {
+            self.scan_pending = true;
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
@@ -154,7 +183,7 @@ impl Shell {
         let db = self.library.clone();
         let scan = cx.background_executor().spawn(async move {
             let mut last = Instant::now();
-            db.scan_with_progress(move |count, path| {
+            db.scan_with_progress(mode, move |count, path| {
                 if last.elapsed() >= Duration::from_millis(150) {
                     let file = path.file_name().unwrap_or_default().to_string_lossy();
                     let _ = tx.try_send(format!("Scanning {count} · {file}"));
@@ -196,7 +225,11 @@ impl Shell {
                         if let Some(warning) = report.warnings.first() {
                             summary.push_str(&format!(" · {warning}"));
                         }
-                        if report.scanned > 0 {
+                        if report.scanned > 0
+                            && (mode == ScanMode::Manual
+                                || report.added + report.updated + report.missing + report.removed
+                                    > 0)
+                        {
                             s.lookup.update(cx, |l, cx| l.refresh(4, cx));
                         }
                         summary
@@ -204,6 +237,9 @@ impl Shell {
                     Err(e) => format!("Scan failed. {e}"),
                 };
                 s.reload(false, None, window, cx);
+                if std::mem::take(&mut s.scan_pending) && !cancelled {
+                    s.start_scan(ScanMode::Automatic, window, cx);
+                }
                 cx.notify();
             });
         })

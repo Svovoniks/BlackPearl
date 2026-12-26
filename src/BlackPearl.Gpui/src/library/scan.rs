@@ -6,6 +6,15 @@ use std::{
 };
 use walkdir::WalkDir;
 
+mod watch;
+pub(crate) use watch::FolderWatch;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ScanMode {
+    Manual,
+    Automatic,
+}
+
 #[derive(PartialEq)]
 struct Plan {
     folders: Vec<LibraryFolder>,
@@ -105,11 +114,12 @@ struct Scan {
 impl Library {
     #[cfg(test)]
     pub fn scan(&self) -> Result<ScanReport> {
-        self.scan_with_progress(|_, _| true)
+        self.scan_with_progress(ScanMode::Manual, |_, _| true)
     }
 
     pub fn scan_with_progress(
         &self,
+        mode: ScanMode,
         mut progress: impl FnMut(usize, &Path) -> bool,
     ) -> Result<ScanReport> {
         let mut db = self.connect()?;
@@ -134,14 +144,21 @@ impl Library {
         let mut roots = HashSet::new();
         let mut listed = HashSet::new();
         let mut offline_video = false;
+        let mut unreadable = Vec::new();
         for folder in &plan.folders {
             let root = Path::new(&folder.path);
             if !roots.insert(path_key(&folder.path)) {
                 continue;
             }
             ensure!(progress(scan.report.scanned, root), "Scan cancelled");
-            if import::foreign(&folder.path) || !root.is_dir() {
+            let identity = (!import::foreign(&folder.path))
+                .then(|| watch::root_id(root))
+                .flatten();
+            if identity.is_none() {
                 offline_video |= folder.kind != "Music";
+                if mode == ScanMode::Automatic {
+                    unreadable.push(root.to_owned());
+                }
                 scan.report
                     .warnings
                     .push(format!("Folder unavailable: {}", root.display()));
@@ -172,6 +189,7 @@ impl Library {
                     Ok(entry) => entry,
                     Err(error) => {
                         offline_video |= folder.kind != "Music";
+                        unreadable.push(error.path().unwrap_or(root).to_owned());
                         scan.report.warnings.push(error.to_string());
                         continue;
                     }
@@ -200,6 +218,10 @@ impl Library {
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
+                        offline_video |= folder.kind != "Music";
+                        if let Some(previous) = old {
+                            scan.seen.insert(previous.id.clone());
+                        }
                         scan.report.warnings.push(err.to_string());
                         continue;
                     }
@@ -263,6 +285,31 @@ impl Library {
                     previous: old.map(|o| o.id.clone()),
                 });
                 scan.report.scanned += 1;
+            }
+            if watch::root_id(root) != identity {
+                offline_video |= folder.kind != "Music";
+                unreadable.push(root.to_owned());
+                scan.report
+                    .warnings
+                    .push(format!("Folder disconnected: {}", root.display()));
+            }
+        }
+        // A failed enumeration is not a deletion. Exclude affected records
+        // from both move recovery and missing/replacement handling, otherwise
+        // an unrelated new file can inherit an offline file's ID and history.
+        if !unreadable.is_empty() {
+            for item in &old {
+                let path = Path::new(&item.path);
+                if !item.is_virtual
+                    && !scan.seen.contains(&item.id)
+                    && unreadable.iter().any(|dir| within(path, dir))
+                    && plan
+                        .owner(path)
+                        .is_some_and(|folder| plan.lists(folder, path))
+                    && !plan.excluded(path)
+                {
+                    scan.seen.insert(item.id.clone());
+                }
             }
         }
         scan.recover_moves(&old);

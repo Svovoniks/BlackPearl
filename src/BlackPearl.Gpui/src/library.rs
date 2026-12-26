@@ -32,6 +32,7 @@ mod repair;
 pub(crate) use repair::wikipedia_lead_year;
 mod retention;
 mod scan;
+pub(crate) use scan::{FolderWatch, ScanMode};
 pub(crate) mod store;
 mod tracks;
 pub(crate) use tracks::{language, subtitle_files, subtitle_language};

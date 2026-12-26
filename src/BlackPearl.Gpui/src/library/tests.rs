@@ -463,19 +463,86 @@ fn progress_queues_renames_rewatch_and_offline_files() -> Result<()> {
 }
 
 #[test]
+fn automatic_scans_keep_offline_files_and_dont_steal_their_history() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    db.set_folders(&[f.root("removable", "Mixed"), f.root("local", "Mixed")])?;
+    let file = f.file("removable/Harbor.mkv", "first")?;
+    f.file("local/Old.mkv", "old")?;
+    db.scan()?;
+    let original = db
+        .all()?
+        .into_iter()
+        .find(|i| Path::new(&i.path) == file)
+        .unwrap();
+    db.save_progress(&original.id, 3000, 9000, false)?;
+    fs::rename(f.path("removable"), f.path("offline"))?;
+    fs::remove_file(f.path("local/Old.mkv"))?;
+    f.file("local/Harbor.mkv", "other")?;
+    let report = db.scan_with_progress(ScanMode::Automatic, |_, _| true)?;
+    assert_eq!((report.added, report.missing), (1, 1));
+    let saved = || {
+        db.all()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == original.id)
+            .unwrap()
+    };
+    assert_eq!(saved().path, original.path);
+    assert!(saved().available);
+    assert_eq!(saved().position_ms, 3000);
+    // An explicit desktop scan still reports an offline drive as unavailable.
+    assert_eq!(db.scan()?.missing, 1);
+    assert!(!saved().available);
+    fs::rename(f.path("offline"), f.path("removable"))?;
+    assert_eq!(
+        db.scan_with_progress(ScanMode::Automatic, |_, _| true)?
+            .updated,
+        1
+    );
+    assert!(saved().available);
+    assert_eq!(saved().position_ms, 3000);
+    Ok(())
+}
+
+#[cfg(unix)] // WalkDir on Windows already has file metadata from the directory listing.
+#[test]
+fn failed_file_metadata_read_does_not_mark_a_file_missing() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.file("Harbor.mkv", "media")?;
+    let db = &f.library;
+    db.scan()?;
+    let moved = f.path("elsewhere.tmp");
+    let result = db.scan_with_progress(ScanMode::Automatic, |_, current| {
+        if current == path {
+            fs::rename(&path, &moved).unwrap();
+        }
+        true
+    })?;
+    assert!(!result.warnings.is_empty());
+    assert_eq!(result.missing, 0);
+    assert!(db.all()?[0].available);
+    assert_eq!(db.scan()?.missing, 1);
+    Ok(())
+}
+
+#[test]
 fn scan_cancellation_and_concurrent_edits() -> Result<()> {
     let f = Fixture::new()?;
     f.file("One.mkv", "")?;
     f.file("Two.mkv", "")?;
     let db = &f.library;
-    assert!(db.scan_with_progress(|n, _| n < 1).is_err());
+    assert!(
+        db.scan_with_progress(ScanMode::Manual, |n, _| n < 1)
+            .is_err()
+    );
     assert!(db.all()?.is_empty());
     db.scan()?;
     let mut item = db.all()?.remove(0);
     item.title = "Hand corrected".into();
     item.locked_fields.push("Title".into());
     let mut edited = false;
-    db.scan_with_progress(|n, _| {
+    db.scan_with_progress(ScanMode::Manual, |n, _| {
         if n == 1 && !edited {
             db.save(&item).unwrap();
             edited = true;

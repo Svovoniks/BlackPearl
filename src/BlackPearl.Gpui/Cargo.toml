@@ -27,6 +27,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 isolang = "2.4"
 libloading = "0.8"
 lofty = "0.22"
+notify = "9.0.1"
 quick-xml = "0.38"
 rand = "0.9"
 raw-window-handle = "0.6"
