@@ -8,15 +8,27 @@ media=${2:-}
 out=${3:-artifacts}
 version=$(sed -n 's|.*<Version>\([0-9.]*\)</Version>.*|\1|p' Directory.Build.props)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-name=blackpearl-gpui
 mkdir -p -- "$out"
 work=$(mktemp -d "$out/.gpui-deb.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+if [[ $exe == --stable-payload ]]; then
+    payload=$media
+    name=blackpearl
+    product=BlackPearl
+    title=BlackPearl
+    description='BlackPearl desktop media player and watch rooms'
+else
+    payload="$work/app.tar.gz"
+    name=blackpearl-gpui
+    product=BlackPearl-GPUI
+    title='BlackPearl GPUI'
+    description='BlackPearl desktop media player and watch rooms (GPUI preview)'
+    bash scripts/package-gpui-linux.sh "$exe" "$media" "$payload"
+fi
 root="$work/package"
 app="$root/usr/lib/$name"
 mkdir -p "$app" "$root/usr/bin" "$root/usr/share/applications" "$root/DEBIAN"
-bash scripts/package-gpui-linux.sh "$exe" "$media" "$work/app.tar.gz"
-tar -xzf "$work/app.tar.gz" -C "$app" --no-same-owner
+tar -xzf "$payload" -C "$app" --no-same-owner
 
 # Some prepared models and shared libraries are owner-only. APT installs
 # them as root and every user who runs the player needs to read them.
@@ -26,12 +38,12 @@ chmod 755 "$app/blackpearl"
 if [[ -f $app/whisper-cli ]]; then chmod 755 "$app/whisper-cli"; fi
 ln -s "../lib/$name/blackpearl" "$root/usr/bin/$name"
 install -Dm644 "$app/BlackPearl.png" "$root/usr/share/icons/hicolor/256x256/apps/$name.png"
-install -Dm644 THIRD-PARTY-NOTICES.md "$root/usr/share/doc/$name/THIRD-PARTY-NOTICES.md"
-desktop="$root/usr/share/applications/BlackPearl.desktop"
+install -Dm644 packaging/BlackPearl-Linux-NOTICES.md "$root/usr/share/doc/$name/THIRD-PARTY-NOTICES.md"
+desktop="$root/usr/share/applications/$product.desktop"
 cat >"$desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=BlackPearl GPUI
+Name=$title
 Exec=$name %f
 Icon=$name
 Terminal=false
@@ -47,14 +59,18 @@ Version: $version
 Architecture: amd64
 Section: video
 Priority: optional
-Maintainer: BlackPearl local build <blackpearl@local.invalid>
+Maintainer: BlackPearl <Svovoniks@users.noreply.github.com>
+Homepage: https://github.com/Svovoniks/BlackPearl
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: libc6 (>= $minimum), libasound2t64 | libasound2, libgcc-s1, libstdc++6, libopus0, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libvulkan1, libmpv2, ffmpeg, fonts-noto-core
-Recommends: tesseract-ocr, libnotify-bin, xdg-utils, xdg-user-dirs
-Description: BlackPearl desktop media player and watch rooms (GPUI preview)
+Depends: libc6 (>= $minimum), libasound2t64 | libasound2, libgcc-s1, libstdc++6, libopus0, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libvulkan1, libmpv2, ffmpeg, fonts-noto-core, tesseract-ocr
+Recommends: libnotify-bin, xdg-utils, xdg-user-dirs
+Description: $description
  Browse a local media library, play movies and episodes, manage queues
  and watch together in synchronized rooms.
 EOF
+# The original preview used the stable desktop file name. APT should
+# allow an upgrade without requiring the user to remove the preview first.
+if [[ $name == blackpearl ]]; then echo 'Replaces: blackpearl-gpui' >>"$root/DEBIAN/control"; fi
 package="${name}_${version}_amd64.deb"
 dpkg-deb --root-owner-group -Zxz -z3 --build "$root" "$work/$package"
 mv -- "$work/$package" "$out/$package"

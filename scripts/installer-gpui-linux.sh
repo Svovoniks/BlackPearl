@@ -9,11 +9,21 @@ version=$(sed -n 's|.*<Version>\([0-9.]*\)</Version>.*|\1|p' Directory.Build.pro
 mkdir -p -- "$out"
 work=$(mktemp -d "$out/.gpui-installer.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-bash scripts/package-gpui-linux.sh "$exe" "$media" "$work/app.tar.gz"
-digest=$(sha256sum "$work/app.tar.gz" | cut -d ' ' -f 1)
-sed -e "s/@DIGEST@/$digest/g" -e "s/@VERSION@/$version/g" packaging/install-gpui-linux.sh > "$work/setup"
-cat "$work/app.tar.gz" >> "$work/setup"
+if [[ $exe == --stable-payload ]]; then
+    payload=$media
+    product=BlackPearl
+    title=BlackPearl
+else
+    payload="$work/app.tar.gz"
+    product=BlackPearl-GPUI
+    title='BlackPearl GPUI'
+    bash scripts/package-gpui-linux.sh "$exe" "$media" "$payload"
+fi
+digest=$(sha256sum < "$payload" | cut -d ' ' -f 1)
+sed -e "s/@DIGEST@/$digest/g" -e "s/@VERSION@/$version/g" \
+    -e "s/@PRODUCT@/$product/g" -e "s/@TITLE@/$title/g" packaging/install-gpui-linux.sh > "$work/setup"
+cat "$payload" >> "$work/setup"
 chmod 755 "$work/setup"
-installer="$out/BlackPearl-GPUI-Setup-$version-linux-x64.run"
+installer="$out/$product-Setup-$version-linux-x64.run"
 mv -- "$work/setup" "$installer"
 sha256sum "$installer"
