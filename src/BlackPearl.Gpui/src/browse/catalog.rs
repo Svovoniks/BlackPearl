@@ -967,7 +967,10 @@ impl Catalog {
                     caption.push(clock(s as i64));
                 }
                 if let Some(t) = self.title(&m.id)
-                    && t.members.iter().any(|&i| items[i].season != m.season)
+                    && t.members.iter().any(|&i| {
+                        items[i].season != m.season
+                            && filter.is_none_or(|cat| cat.includes(&items[i]))
+                    })
                     && let Some(disc) = m.season
                 {
                     caption.push(format!("Disc {disc}"));
@@ -975,7 +978,12 @@ impl Catalog {
             }
             Level::File => {
                 caption.push(episode_meta(m));
-                let versions = self.versions(main);
+                // Details can switch between all copies. The grid counts
+                // only the versions in the current listing.
+                let mut versions = self.versions(main);
+                if let Some(category) = filter {
+                    versions.retain(|&i| category.includes(&items[i]));
+                }
                 if versions.len() > 1 {
                     caption.push(version_label(items, main, &versions));
                     caption.push(count(versions.len(), "version"));
@@ -1197,7 +1205,7 @@ impl Catalog {
                     .files
                     .iter()
                     .filter(|&i| visible(i))
-                    .map(|&i| self.card(vec![i], Level::File))
+                    .map(|&i| self.listed_card(vec![i], Level::File, Some(category)))
                     .collect();
             }
             if let Some(s) = loc.season {
@@ -1238,7 +1246,7 @@ impl Catalog {
                 });
                 return files
                     .into_iter()
-                    .map(|i| self.card(vec![i], Level::File))
+                    .map(|i| self.listed_card(vec![i], Level::File, Some(category)))
                     .collect();
             }
             let mut seasons: BTreeMap<(bool, bool, i32), Vec<usize>> = BTreeMap::new();
@@ -1555,6 +1563,7 @@ mod tests {
             let card = &cards[0];
             assert_eq!(db.items[card.main].id, "offline");
             assert!(card.watched && db.playable(card).is_empty());
+            assert!(!card.caption.contains("versions"), "{}", card.caption);
             loc = loc.open(&db.items[card.main], card.level);
         }
     }
@@ -1645,6 +1654,13 @@ mod tests {
             let files = db.browse(&loc);
             assert_eq!(files.len(), 1);
             assert!(files[0].watched);
+            assert!(
+                !files[0].caption.contains("versions"),
+                "{}",
+                files[0].caption
+            );
+            // Details still offers both copies.
+            assert_eq!(db.versions(files[0].main).len(), 2);
         }
         let mut search = Location::new(BrowsePage::Search);
         search.search.query = "Hidden episode".into();
@@ -1660,14 +1676,19 @@ mod tests {
         };
         let db = Catalog::new(vec![
             track("here", "Album", true),
-            track("lost", "Album", false),
+            MediaItem {
+                season: Some(2),
+                ..track("lost", "Album", false)
+            },
             track("gone", "Offline", false),
         ]);
         let music = Location::new(BrowsePage::Music);
         let albums = db.browse(&music);
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].members, [0]);
-        assert_eq!(db.browse(&music.open(&db.items[0], Level::Title)).len(), 1);
+        let here = db.browse(&music.open(&db.items[0], Level::Title));
+        assert_eq!(here.len(), 1);
+        assert!(!here[0].caption.contains("Disc "), "{}", here[0].caption);
         let mut loc = Location::new(BrowsePage::Library);
         loc.category = Category::Unavailable;
         assert_eq!(db.unavailable, 2);
@@ -1677,6 +1698,11 @@ mod tests {
             let tracks = db.browse(&loc.open(&db.items[album.main], Level::Title));
             assert_eq!(tracks.len(), 1);
             assert!(!db.items[tracks[0].main].available);
+            assert!(
+                !tracks[0].caption.contains("Disc "),
+                "{}",
+                tracks[0].caption
+            );
         }
     }
 
