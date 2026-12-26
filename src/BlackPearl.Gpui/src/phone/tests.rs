@@ -77,12 +77,26 @@ fn phone_browse_music_can_start_on_pc_without_writing_video_progress() -> Result
     assert!(matches!(f.events.try_recv(), Ok(PhoneEvent::Play {
         id, position_ms: 0, queue: None
     }) if id == "song"));
+    f.host.db.set_queues(&[SavedQueue {
+        id: "q".into(),
+        name: "Album".into(),
+        media_ids: vec!["unavailable".into(), "song".into()],
+    }])?;
+    let queued = json!({"type":"play","id":"song","queue":"q","queueIndex":1,"positionMs":32000});
+    assert_eq!(f.ask(queued.clone())["type"], "done");
+    assert!(matches!(f.events.try_recv(), Ok(PhoneEvent::Play {
+        id, position_ms: 0, queue: Some((queue_id, 1))
+    }) if id == "song" && queue_id == "q"));
+    f.ask(json!({"type":"progress","id":"song","positionMs":15000,"durationMs":120000}));
     assert_eq!(
         f.ask(json!({"type":"mark-watched","id":"song","level":"movie","watched":true}))["code"],
         "gone"
     );
     assert!(f.host.db.setting("position:song")?.is_none());
     assert!(f.host.db.setting("watched:song")?.is_none());
+    f.host.state.send_replace(json!({"room":{"name":"Room"}}));
+    assert_eq!(f.ask(queued)["code"], "in-room");
+    f.host.state.send_replace(json!({"media":false}));
     f.host.can_start = false;
     assert_eq!(f.ask(play)["code"], "not-allowed");
     assert!(f.events.try_recv().is_err());
