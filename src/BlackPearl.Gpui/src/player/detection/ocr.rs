@@ -428,7 +428,10 @@ mod tests {
         pgs::create_vobsub_pair(&video);
         let idx = video.with_extension("idx");
         let sub = video.with_extension("sub");
-        assert_eq!(crate::library::subtitle_files(&video), [idx.clone()]);
+        assert_eq!(
+            crate::library::subtitle_files(&video),
+            std::slice::from_ref(&idx)
+        );
         check_sidecar(&video, &idx);
         let folder = dir.path().join("Subtitles");
         std::fs::create_dir(&folder).unwrap();
@@ -436,7 +439,10 @@ mod tests {
         std::fs::rename(idx, &mixed).unwrap();
         let packets = folder.join("EPISODE.sUb");
         std::fs::rename(sub, &packets).unwrap();
-        assert_eq!(crate::library::subtitle_files(&video), [mixed.clone()]);
+        assert_eq!(
+            crate::library::subtitle_files(&video),
+            std::slice::from_ref(&mixed)
+        );
         check_sidecar(&video, &mixed);
         check_sidecar(&video, &packets);
     }

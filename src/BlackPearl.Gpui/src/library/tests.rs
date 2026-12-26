@@ -75,15 +75,22 @@ impl Fixture {
         Ok(result)
     }
 
+    // Build the same native path strings that a directory scan returns.
+    fn path(&self, relative: &str) -> PathBuf {
+        let mut path = self.folder.clone();
+        path.extend(Path::new(relative).components());
+        path
+    }
+
     fn root(&self, path: &str, kind: &str) -> LibraryFolder {
         LibraryFolder {
-            path: self.folder.join(path).to_string_lossy().into_owned(),
+            path: self.path(path).to_string_lossy().into_owned(),
             kind: kind.into(),
         }
     }
 
     fn file(&self, path: &str, data: impl AsRef<[u8]>) -> Result<PathBuf> {
-        let file = self.folder.join(path);
+        let file = self.path(path);
         fs::create_dir_all(file.parent().unwrap())?;
         fs::write(&file, data)?;
         Ok(file)

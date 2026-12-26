@@ -625,7 +625,7 @@ mod tests {
         ] {
             store::put(&db, key, value)?;
         }
-        let poster = source.join("posters/p.jpg");
+        let poster = source.join("posters").join("p.jpg");
         fs::create_dir_all(poster.parent().unwrap())?;
         fs::write(&poster, b"poster")?;
         store::put(
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(import_profile(&source, &dest, &mappings)?, 1);
         assert_eq!(before, tree(&source)?);
         assert!(!dest.join("api.key").exists() && !dest.join("log.txt").exists());
-        let poster = dest.join("posters/p.jpg");
+        let poster = dest.join("posters").join("p.jpg");
         assert_eq!(fs::read(&poster)?, b"poster");
         assert!(
             !String::from_utf8_lossy(&fs::read(dest.join("library.db"))?)
@@ -704,7 +704,7 @@ mod tests {
         );
         assert_eq!(
             paths.rewrite(r"m:\shows2\A")?.as_deref(),
-            root.path().join("m/shows2/A").to_str()
+            root.path().join("m").join("shows2").join("A").to_str()
         );
         assert!(paths.rewrite(r"m:\shows\..\escape").is_err());
         assert_eq!(paths.rewrite("https://example.com/M:/shows/A")?, None);
