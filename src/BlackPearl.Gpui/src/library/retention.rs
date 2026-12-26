@@ -52,7 +52,7 @@ fn stored(value: &Value) -> Option<Value> {
     serde_json::from_str(value.as_str()?).ok()
 }
 
-fn expire(row: &mut Value, cutoff: i64) -> bool {
+fn expire(row: &mut Value, cutoff: i64, backup: bool) -> bool {
     let Some(mut tracked) = row["tmdbFields"].as_object().cloned() else {
         return false;
     };
@@ -68,6 +68,12 @@ fn expire(row: &mut Value, cutoff: i64) -> bool {
         };
         let provider = name.strip_prefix("providerIds.");
         let current = provider.map_or_else(|| &row[name], |id| &row["providerIds"][id]);
+        // WPF can copy show-level tracking to a season without copying the
+        // provider ID itself. Do not normalize recovery copies on first open.
+        // They still obey the same expiry deadline as the active database.
+        if backup && at > cutoff {
+            return true;
+        }
         if current != &value {
             return false;
         }
@@ -106,7 +112,7 @@ fn expire(row: &mut Value, cutoff: i64) -> bool {
 /// Do not copy downloaded values into permanent files or back into a new match.
 pub(super) fn local_copy(item: &MediaItem) -> Result<MediaItem> {
     let mut value = serde_json::to_value(item)?;
-    expire(&mut value, i64::MAX);
+    expire(&mut value, i64::MAX, false);
     ensure!(
         value["tmdbFields"].as_object().is_none_or(|m| m.is_empty()),
         "This title has unrecognized metadata snapshots."
@@ -114,7 +120,7 @@ pub(super) fn local_copy(item: &MediaItem) -> Result<MediaItem> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn sweep_database(db: &mut Connection, now: i64) -> Result<()> {
+fn sweep_database(db: &mut Connection, now: i64, backup: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let cutoff = now - LIMIT;
     for table in ["media", "shows", "seasons"] {
@@ -128,7 +134,7 @@ fn sweep_database(db: &mut Connection, now: i64) -> Result<()> {
         let mut expired = Vec::new();
         while let Some(row) = rows.next()? {
             let mut item: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            if expire(&mut item, cutoff) {
+            if expire(&mut item, cutoff, backup) {
                 if table == "media" {
                     // A malformed snapshot must never make the row unreadable.
                     serde_json::from_value::<MediaItem>(item.clone())
@@ -240,7 +246,7 @@ impl Library {
         if *last == 0 {
             repair::import(self, db)?;
         }
-        sweep_database(db, now)?;
+        sweep_database(db, now, false)?;
         for backup in repair::BACKUPS {
             let path = self.root.join(backup);
             if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
@@ -253,8 +259,8 @@ impl Library {
                 // Older backups may predate hierarchy tables. An unavailable
                 // backup should never prevent access to the active library.
                 let _ = copy.busy_timeout(std::time::Duration::ZERO);
-                let _ =
-                    repair::track_legacy(&mut copy).and_then(|()| sweep_database(&mut copy, now));
+                let _ = repair::track_legacy(&mut copy)
+                    .and_then(|()| sweep_database(&mut copy, now, true));
             }
         }
         clean_cache(&self.root);

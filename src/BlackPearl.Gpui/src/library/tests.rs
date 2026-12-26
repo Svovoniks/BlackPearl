@@ -126,6 +126,47 @@ fn direct_upgrade_captures_committed_wal_and_leaves_current_wpf_identities_alone
 }
 
 #[test]
+fn rollback_keeps_recent_season_tracking_even_when_the_id_lives_on_the_show() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Library::open(root.path())?;
+    let conn = db.connect()?;
+    conn.execute("DELETE FROM settings WHERE key='gpui-library-import'", [])?;
+    let recent = chrono::Utc::now().timestamp_millis();
+    let season = |at| {
+        serde_json::json!({
+            "title": "Season 1",
+            "tmdbFields": {
+                "providerIds.tmdb": {"value":"\"5\"","original":"null","fetchedAt":at},
+            },
+        })
+        .to_string()
+    };
+    let original = season(recent);
+    for (id, json) in [("recent", original.clone()), ("expired", season(1))] {
+        conn.execute(
+            "INSERT INTO seasons(id,show_id,json) VALUES (?1,'show',?2)",
+            params![id, json],
+        )?;
+    }
+    Library::backup_for_upgrade(root.path())?;
+    db.all()?;
+    let backup = Connection::open(root.path().join(repair::PRE_UPGRADE))?;
+    let row = |db: &Connection, id: &str| {
+        db.query_row("SELECT json FROM seasons WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    assert_eq!(row(&backup, "recent")?, original);
+    // Active maintenance follows WPF, and expired data is removed from both copies.
+    for (db, id) in [(&conn, "recent"), (&conn, "expired"), (&backup, "expired")] {
+        let json: Value = serde_json::from_str(&row(db, id)?)?;
+        assert_eq!(json["title"], "Season 1");
+        assert!(json["tmdbFields"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_upgrade_refuses_broken_database_or_incomplete_backup() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
