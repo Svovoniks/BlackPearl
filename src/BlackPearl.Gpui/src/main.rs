@@ -12,6 +12,7 @@ mod lookup;
 mod media_tools;
 mod phone;
 mod player;
+mod profile;
 mod queues;
 mod rooms;
 mod scrollbar;
@@ -54,26 +55,17 @@ fn provider_key(value: Option<&str>) -> Option<&str> {
 }
 
 fn default_profile() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"))
-    } else {
-        env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-    };
-    base.map(|p| p.join("BlackPearl-GPUI-preview"))
+    profile::default_directory().ok()
 }
 
-// Only normal launches of the portable preview may set up background services.
 // A launcher, custom profile or build tree must never register on the user's desktop.
 fn background_profile(root: &std::path::Path) -> bool {
     if cfg!(test)
+        || (cfg!(feature = "stable-desktop") && !profile::production())
         || !cfg!(any(windows, target_os = "linux"))
         || default_profile().as_deref() != Some(root)
-        || env::args_os().any(|arg| arg == "--data-dir")
+        || (env::args_os().any(|arg| arg == "--data-dir")
+            && profile::legacy_background(&env::args_os().skip(1).collect::<Vec<_>>()).is_none())
         || [
             "BLACKPEARL_DEV_LAUNCH",
             "BLACKPEARL_GPUI_DATA",
@@ -85,11 +77,7 @@ fn background_profile(root: &std::path::Path) -> bool {
     {
         return false;
     }
-    env::current_exe().is_ok_and(|exe| {
-        !exe.ancestors().any(|p| {
-            p.file_name().is_some_and(|s| s == "target") || p.join(".rustc_info.json").is_file()
-        })
-    })
+    !profile::development_tree()
 }
 
 struct Options {
@@ -99,16 +87,21 @@ struct Options {
     phone_host: bool,
     signed_in: bool,
     default_profile_selected: bool,
+    updated: bool,
     data: PathBuf,
     file: Option<PathBuf>,
 }
 
 impl Options {
     fn parse() -> Result<Self> {
-        let mut args = env::args_os().skip(1);
-        let mut data = env::var_os("BLACKPEARL_GPUI_DATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+        if let Some(command) = profile::legacy_background(&args) {
+            args = vec![command.to_owned()];
+        }
+        let count = args.len();
+        let mut args = args.into_iter();
+        let mut data = profile::override_directory();
+        let mut updated = false;
         let mut file = None;
         let mut downloads = None;
         let mut phone_host = false;
@@ -117,28 +110,27 @@ impl Options {
         let mut position_ms = 0;
         let mut queue = None;
         while let Some(arg) = args.next() {
-            if arg == "--episode-link" {
+            if arg == "--updated" && cfg!(feature = "stable-desktop") {
+                updated = true;
+            } else if arg == "--episode-link" {
                 let link = args.next().context("Missing notification action.")?;
                 let link = link.to_string_lossy();
                 anyhow::ensure!(
-                    link.to_ascii_lowercase()
-                        .starts_with("blackpearl-gpui-downloads:")
-                        && env::args_os().count() == 3,
+                    acquisition::background::is_link(&link) && count == 2,
                     "Invalid notification action."
                 );
                 downloads = Some(
                     acquisition::background::parse(&link).context("Invalid notification link.")?,
                 );
             } else if let Some(command) = acquisition::background::parse(&arg.to_string_lossy()) {
-                anyhow::ensure!(
-                    env::args_os().count() == 2,
-                    "Use one episode action at a time."
-                );
+                anyhow::ensure!(count == 1, "Use one episode action at a time.");
                 downloads = Some(command);
             } else if arg == "--data-dir" {
-                data = Some(PathBuf::from(
-                    args.next().context("Missing directory after --data-dir")?,
-                ));
+                let path = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with("--"))
+                    .context("Missing directory after --data-dir")?;
+                data = Some(PathBuf::from(path));
             } else if arg == "--phone-host" {
                 phone_host = true;
             } else if arg == "--signed-in" {
@@ -168,11 +160,11 @@ impl Options {
                 file = Some(PathBuf::from(arg));
             }
         }
-        // Keep the preview separate from the installed app, including on Windows.
         let default_profile_selected = data.is_none();
-        let data = data
-            .or_else(default_profile)
-            .context("No profile directory. Specify --data-dir")?;
+        let data = match data {
+            Some(path) => path,
+            None => profile::default_directory()?,
+        };
         anyhow::ensure!(
             !signed_in || phone_host,
             "--signed-in requires --phone-host"
@@ -196,6 +188,7 @@ impl Options {
             phone_host,
             signed_in,
             default_profile_selected,
+            updated,
         })
     }
 }
@@ -234,6 +227,21 @@ impl Import {
 }
 
 fn main() -> Result<()> {
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--version")])
+    {
+        let label = if profile::STABLE {
+            "BlackPearl"
+        } else {
+            "BlackPearl GPUI preview"
+        };
+        println!("{label} {VERSION}");
+        return Ok(());
+    }
+    if updates::check_install_requested() {
+        return updates::check_install();
+    }
     // Do this before opening the destination profile or starting any services.
     let mut args = env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--import-library")) {
@@ -247,6 +255,10 @@ fn main() -> Result<()> {
     }
     let mut log = None;
     let result = Options::parse().and_then(|options| {
+        if cfg!(feature = "stable-desktop") {
+            Library::backup_for_upgrade(&options.data)
+                .context("Could not prepare the library for the BlackPearl update")?;
+        }
         log = diagnostics::start(&options.data);
         run(options)
     });
@@ -266,6 +278,19 @@ fn main() -> Result<()> {
         if let Err(error) = &result {
             let file = exe.with_file_name(format!(".blackpearl-{}.failed", std::process::id()));
             let _ = std::fs::write(file, format!("{error:#}"));
+        }
+    }
+    #[cfg(windows)]
+    if let Err(error) = &result
+        && profile::production()
+        && !env::args_os().any(|arg| arg == "--phone-host" || arg == "--check-episodes")
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::{HSTRING, w};
+        let message = HSTRING::from(format!("BlackPearl could not start.\n\n{error:#}"));
+        // The installed Windows app has no console to display startup errors.
+        unsafe {
+            let _ = MessageBoxW(None, &message, w!("BlackPearl"), MB_OK | MB_ICONERROR);
         }
     }
     result
@@ -330,7 +355,18 @@ fn run(mut options: Options) -> Result<()> {
                 app_id: Some("BlackPearl".into()),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| shell::Shell::new(library, options, handoff, window, cx)),
+            move |window, cx| {
+                // The Windows installer waits until the new window has drawn.
+                if options.updated {
+                    let root = options.data.clone();
+                    window.on_next_frame(move |_, _| {
+                        if let Err(error) = profile::signal_update(&root) {
+                            eprintln!("Could not signal update startup: {error}");
+                        }
+                    });
+                }
+                cx.new(|cx| shell::Shell::new(library, options, handoff, window, cx))
+            },
         );
         // A failed renderer never fires on_window_closed. End the event loop
         // and return the error to the launcher instead of idling without UI.

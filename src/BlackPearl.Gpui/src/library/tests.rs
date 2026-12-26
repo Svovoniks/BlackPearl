@@ -10,6 +10,27 @@ async fn desktop_interop_library_round_trip() -> Result<()> {
     let root = scratch.path();
     Desktop::start("seed", root, "").finish().await;
     let original = root.join("original");
+    // Test the direct update separately from the cross-machine import. The
+    // former keeps device preferences and leaves artwork in the same place.
+    let upgrade = tempfile::tempdir()?;
+    Desktop::start("seed", upgrade.path(), "").finish().await;
+    let existing = upgrade.path().join("original");
+    Library::backup_for_upgrade(&existing)?;
+    let upgraded = Library::open(&existing)?;
+    let existing_items = upgraded.all()?;
+    assert_eq!(existing_items.len(), 4);
+    let film = existing_items.iter().find(|row| row.id == "film").unwrap();
+    assert_eq!(film.position_ms, 90876);
+    assert_eq!(
+        film.poster.as_deref().map(Path::new),
+        Some(existing.join("posters/cover.png").as_path())
+    );
+    assert_eq!(upgraded.setting("phoneRemote")?.as_deref(), Some("on"));
+    assert_eq!(upgraded.queues()?[0].media_ids, ["ep2", "film", "ep2"]);
+    let backup = Connection::open(existing.join(repair::PRE_UPGRADE))?;
+    assert_eq!(store::setting(&backup, "gpui-library-import")?, None);
+    assert_eq!(store::read_catalog(&backup)?.len(), 4);
+
     let imported = root.join("imported");
     let before = fs::read(original.join("library.db"))?;
     assert_eq!(import_profile(&original, &imported, &[])?, 4);
@@ -51,6 +72,82 @@ async fn desktop_interop_library_round_trip() -> Result<()> {
         fs::read(original.join("library.db"))? == before,
         "Changed the original library"
     );
+    Ok(())
+}
+
+#[test]
+fn direct_upgrade_captures_committed_wal_and_leaves_current_wpf_identities_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("library.db");
+    let backup = root.join(repair::PRE_UPGRADE);
+    let db = Connection::open(&path)?;
+    db.execute_batch(r#"
+        PRAGMA journal_mode=WAL;
+        PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
+        CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO settings VALUES
+            ('hierarchy-version','1'),('release-folder-hierarchy-version','3'),
+            ('wikipedia-numbered-episode-repair','1'),('metadata-identity-repair','1'),
+            ('tmdb-retention-version','1'),('adaptation-confidence-version','1'),
+            ('filename-reader-version','1'),('position:episode','43120'),('theme','light'),
+            ('queues','[{"id":"q","name":"Tonight","mediaIds":["episode","episode"]}]');
+        INSERT INTO media VALUES ('episode','a.mkv','{"id":"episode","title":"Chosen title","series":"Chosen show","kind":"Show","path":"a.mkv","episode":1,"season":2,"futureProperty":"keep"}');
+    "#)?;
+    assert!(root.join("library.db-wal").metadata()?.len() > 0);
+    let raw =
+        |db: &Connection| db.query_row("SELECT json FROM media", [], |row| row.get::<_, String>(0));
+    let before = raw(&db)?;
+    Library::backup_for_upgrade(root)?;
+    let original = Connection::open(&backup)?;
+    assert_eq!(
+        store::setting(&original, "position:episode")?.as_deref(),
+        Some("43120")
+    );
+    assert!(!original.table_exists(None, "shows")?);
+    assert_eq!(raw(&original)?, before);
+    drop(original);
+    let upgraded = Library::open(root)?;
+    assert_eq!(upgraded.all()?[0].position_ms, 43120);
+    assert_eq!(raw(&db)?, before);
+    assert_eq!(upgraded.queues()?[0].media_ids, ["episode", "episode"]);
+    assert_eq!(upgraded.setting("theme")?.as_deref(), Some("light"));
+    upgraded.set_setting("theme", "dark")?;
+    Library::backup_for_upgrade(root)?;
+    let previous = Connection::open(&backup)?;
+    assert_eq!(
+        store::setting(&previous, "theme")?.as_deref(),
+        Some("light")
+    );
+    assert_eq!(store::setting(&previous, "gpui-library-import")?, None);
+    assert_eq!(raw(&previous)?, before);
+    Ok(())
+}
+
+#[test]
+fn direct_upgrade_refuses_broken_database_or_incomplete_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("library.db");
+    let backup = root.join(repair::PRE_UPGRADE);
+    Library::backup_for_upgrade(root)?;
+    assert!(!path.exists());
+    fs::write(&path, b"invalid")?;
+    assert!(Library::backup_for_upgrade(root).is_err());
+    assert_eq!(fs::read(&path)?, b"invalid");
+    assert!(!backup.exists());
+    fs::remove_file(&path)?;
+    let library = Library::open(root)?;
+    Library::backup_for_upgrade(root)?;
+    assert!(!backup.exists());
+    library
+        .connect()?
+        .execute("DELETE FROM settings WHERE key='gpui-library-import'", [])?;
+    fs::write(&backup, b"partial")?;
+    assert!(Library::backup_for_upgrade(root).is_err());
+    assert_eq!(fs::read(&backup)?, b"partial");
+    assert_eq!(library.setting("gpui-library-import")?, None);
     Ok(())
 }
 

@@ -3,22 +3,82 @@
 use super::*;
 use serde_json::json;
 
-pub(super) const BACKUPS: [&str; 3] = [
+pub(super) const PRE_UPGRADE: &str = "library-before-rust-v1.db";
+pub(super) const BACKUPS: [&str; 4] = [
     "library-before-grouping-repair-v1.db",
     "library-before-metadata-repair-v1.db",
     "library-before-filename-reader-v1.db",
+    PRE_UPGRADE,
 ];
 
-pub(super) fn backup(library: &Library, db: &Connection, name: &str) -> Result<()> {
-    let destination = library.root.join(name);
-    if destination.try_exists()? {
-        return Ok(());
+impl Library {
+    /// The Windows update reuses the original database in place. Capture a
+    /// complete SQLite snapshot before Library::open runs any schema changes.
+    /// This also covers hourly checks and phone hosts started before the UI.
+    pub(crate) fn backup_for_upgrade(root: &Path) -> Result<()> {
+        let path = root.join("library.db");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let db = read_only(&path)?;
+        ensure!(
+            db.table_exists(None, "settings")? && db.table_exists(None, "media")?,
+            "The existing library is missing required tables. Restore library.db from a backup."
+        );
+        if store::setting(&db, "gpui-library-import")?.is_none() {
+            snapshot(root, &db, PRE_UPGRADE)
+                .with_context(|| format!("Saving a pre-upgrade copy in {}", root.display()))?;
+        }
+        Ok(())
     }
-    let partial = tempfile::NamedTempFile::new_in(&library.root)?.into_temp_path();
-    // VACUUM INTO includes committed rows still held in the WAL.
-    db.execute("VACUUM INTO ?1", [partial.to_string_lossy().as_ref()])?;
-    partial.persist_noclobber(destination)?;
+}
+
+fn read_only(path: &Path) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
+fn verify_snapshot(path: &Path) -> Result<()> {
+    let db = read_only(path)?;
+    let check: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    ensure!(
+        check == "ok" && db.table_exists(None, "settings")? && db.table_exists(None, "media")?,
+        "The database backup could not be verified."
+    );
     Ok(())
+}
+
+pub(super) fn backup(library: &Library, db: &Connection, name: &str) -> Result<()> {
+    snapshot(&library.root, db, name)
+}
+
+fn snapshot(root: &Path, db: &Connection, name: &str) -> Result<()> {
+    let destination = root.join(name);
+    if destination.try_exists()? {
+        return verify_snapshot(&destination);
+    }
+    let partial = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
+    // VACUUM INTO includes committed rows still held in the WAL.
+    db.execute(
+        "VACUUM INTO ?1",
+        [partial.to_str().context("Invalid backup path")?],
+    )?;
+    verify_snapshot(&partial)?;
+    std::fs::File::options()
+        .write(true)
+        .open(&partial)?
+        .sync_all()?;
+    match partial.persist_noclobber(&destination) {
+        Ok(_) => Ok(()),
+        // A phone host and the UI can start at the same time.
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_snapshot(&destination)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn tmdb(url: Option<&str>) -> bool {
@@ -296,6 +356,9 @@ pub(super) fn import(library: &Library, db: &mut Connection) -> Result<()> {
     let legacy = store::setting(db, "gpui-library-import")?.is_none();
     let release = store::setting(db, "release-folder-hierarchy-version")?;
     let wiki = store::setting(db, "wikipedia-numbered-episode-repair")?;
+    // A current WPF library already resolved its hierarchy. Missing values
+    // on those records aren't permission to derive a different show from disk.
+    let hierarchy_pending = store::setting(db, "hierarchy-version")?.as_deref() != Some("1");
     let releases = release.as_deref() != Some("3") && (legacy || release.is_some());
     let numbered = wiki.as_deref() != Some("1") && (legacy || wiki.is_some());
     let pending = |key: &str| -> Result<bool> {
@@ -304,11 +367,14 @@ pub(super) fn import(library: &Library, db: &mut Connection) -> Result<()> {
     };
     let identity = pending("metadata-identity-repair")?;
     let adaptation = pending("adaptation-confidence-version")?;
-    if !legacy && !releases && !numbered && !identity && !adaptation {
-        return Ok(());
-    }
     if legacy && store::setting(db, "tmdb-retention-version")?.as_deref() != Some("1") {
         track_legacy(db)?;
+    }
+    if (!legacy || !hierarchy_pending) && !releases && !numbered && !identity && !adaptation {
+        if legacy {
+            store::put(db, "gpui-library-import", "1")?;
+        }
+        return Ok(());
     }
     let mut roots: Vec<LibraryFolder> = store::get_json(db, "folders").unwrap_or_default();
     roots.sort_by_key(|r| std::cmp::Reverse(r.path.len()));
@@ -335,7 +401,9 @@ pub(super) fn import(library: &Library, db: &mut Connection) -> Result<()> {
                 names::release_folder(Path::new(dir))
                     && item.show_key() == format!("show-{}", hash(&path_key(dir)))
             });
-        let missing = item.series.is_some() && (item.show_id.is_none() || item.season_id.is_none());
+        let missing = hierarchy_pending
+            && item.series.is_some()
+            && (item.show_id.is_none() || item.season_id.is_none());
         let wiki = numbered
             && item.metadata_provider.as_deref() == Some("wikipedia")
             && item.metadata_type.as_deref() == Some("movie");
