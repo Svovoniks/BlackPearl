@@ -47,7 +47,9 @@ pwsh -NoProfile ./scripts/dev-launch.ps1 -Gpui
 
 The launcher uses `.tools/gpui-dev-data` by default, waits for a rendered frame and only closes a preview started from the same executable. Use `-Stop` to close it. On Windows use `-Gpui -Scratch` to make an independent copy of the usual library with the existing .NET copy tool. On Linux that switch creates an empty temporary profile. Use `-Data` to reopen a test copy. Media paths may still reference original files. Use generated clips to test anything that writes beside a video. Development launches disable follow timers, automatic updates and LAN exposure.
 
-The portable packaging helpers accept x64 media binaries and license notices for local testing. Use trusted builds. Windows needs the three media files listed above. To bundle speech detection, include `whisper-cli` (with the Windows extension where applicable), `ggml-tiny-q5_1.bin` and `LICENSE-whisper-cpp.txt` in the same media folder. Linux uses the system libmpv, FFmpeg and ffprobe. The initial local Linux build requires glibc 2.43. Build from source on older distributions.
+The portable packaging helpers accept x64 media binaries and license notices for local testing. Use trusted builds. Windows needs the three media files listed above. To bundle speech detection, include `whisper-cli` (with the Windows extension where applicable), `ggml-tiny-q5_1.bin` and `LICENSE-whisper-cpp.txt` in the same media folder. Linux uses the system libmpv, FFmpeg and ffprobe.
+
+For Ubuntu 24.04 compatibility, build the app, Whisper and DeepFilterNet on that distribution or link against its libraries. Set `BLACKPEARL_MAX_GLIBC=2.39` when packaging to reject newer requirements. The Linux packager uses `readelf` from binutils and records the highest glibc version required by the app and all bundled native components in `minimum-glibc.txt`. Check the installed version with `getconf GNU_LIBC_VERSION`. The installer leaves the previous app in place when it detects an older runtime.
 
 ```powershell
 ./scripts/package-gpui-windows.ps1 -MediaDirectory <media-folder> -Exe <path-to-blackpearl.exe>

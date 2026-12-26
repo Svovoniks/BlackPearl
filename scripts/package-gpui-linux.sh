@@ -66,6 +66,27 @@ if [[ -n $media ]]; then
         cp "src/BlackPearl.Desktop/Models/LICENSE-$license.txt" "$stage/app/media-licenses/"
     done
 fi
+# A newer build host can raise the minimum glibc in a helper or a filter
+# independently of the main executable. Check the staged files and skip
+# optional (weak) imports, such as Rust's pidfd_spawnp on older systems.
+shopt -s nullglob
+binaries=("$stage/app/blackpearl" "$stage/app/"*.so)
+if [[ -f $stage/app/whisper-cli ]]; then binaries+=("$stage/app/whisper-cli"); fi
+minimum=$(
+    LC_ALL=C readelf --wide --version-info "${binaries[@]}" |
+        awk '$2 == "Name:" && $3 ~ /^GLIBC_[0-9]/ && $5 != "WEAK" { print substr($3, 7) }' |
+        sort -Vu | tail -n 1
+)
+[[ $minimum =~ ^[0-9]+([.][0-9]+)+$ ]] || { echo 'Could not determine required glibc.' >&2; exit 1; }
+echo "Bundled binaries require glibc $minimum or newer."
+if [[ -n ${BLACKPEARL_MAX_GLIBC:-} ]]; then
+    [[ $BLACKPEARL_MAX_GLIBC =~ ^[0-9]+([.][0-9]+)+$ ]] || { echo 'Invalid BLACKPEARL_MAX_GLIBC.' >&2; exit 1; }
+    if ! printf '%s\n' "$minimum" "$BLACKPEARL_MAX_GLIBC" | sort -VC; then
+        echo "The package exceeds the requested glibc target of $BLACKPEARL_MAX_GLIBC." >&2
+        exit 1
+    fi
+fi
+printf '%s\n' "$minimum" > "$stage/app/minimum-glibc.txt"
 tar --owner=0 --group=0 --numeric-owner -czf "$stage/preview.tar.gz" -C "$stage/app" .
 mv "$stage/preview.tar.gz" "$output"
 sha256sum "$output"

@@ -40,6 +40,17 @@ echo "@DIGEST@  $work/payload.tar.gz" | sha256sum --check --status
 mkdir "$work/new"
 tar -xzf "$work/payload.tar.gz" -C "$work/new" --no-same-owner
 test -x "$work/new/blackpearl"
+# Check before replacing the previous installation. A machine with an
+# older runtime cannot load the new executable or all of its helpers.
+read -r required < "$work/new/minimum-glibc.txt"
+if runtime=$(getconf GNU_LIBC_VERSION 2>/dev/null) && [[ $runtime == "glibc "* ]]; then
+    if ! printf '%s\n' "$required" "${runtime#glibc }" | sort -VC; then
+        echo "BlackPearl requires glibc $required or newer. This system has $runtime. No changes installed." >&2
+        exit 1
+    fi
+else
+    echo "Could not check the system runtime. BlackPearl requires glibc $required or newer." >&2
+fi
 printf '%s\n' '@VERSION@' > "$work/new/.gpui-install"
 # Quote the executable for desktop-entry syntax, including its field codes.
 execpath=$(printf '%s' "$app/blackpearl" | sed 's/[%]/%%/g; s/["$`\\]/\\\\&/g')
