@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -15,6 +16,13 @@ const SCHEMA: &str = "
       AND EXISTS (SELECT 1 FROM media WHERE coalesce(json_extract(json,'$.isVirtual'),0)=0 AND coalesce(json_extract(json,'$.kind'),'')<>'Music')
       THEN 'pending' ELSE '1' END WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='filename-reader-version');
 ";
+
+pub(super) fn wanted_ids(db: &Connection) -> Result<HashSet<String>> {
+    Ok(db
+        .prepare("SELECT substr(key,8) FROM settings WHERE key GLOB 'wanted:*'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
 
 pub(crate) fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
     Ok(db
@@ -390,6 +398,12 @@ impl Library {
         let tx = db.transaction()?;
         let mut items = read_catalog(&tx)?;
         let mut settings = playback(&tx)?;
+        if items.iter().any(|m| m.is_virtual) {
+            let wanted = wanted_ids(&tx)?;
+            for m in items.iter_mut().filter(|m| m.is_virtual) {
+                m.wanted = wanted.contains(&m.show_key());
+            }
+        }
         tx.commit()?;
         // WPF only stored write times on tracks and transport streams. For
         // earlier video rows prefer a unique cached key to probing a drive on

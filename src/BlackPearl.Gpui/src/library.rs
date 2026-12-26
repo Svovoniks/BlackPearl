@@ -170,6 +170,9 @@ pub struct MediaItem {
     pub extra: BTreeMap<String, Value>,
     #[serde(skip)]
     pub preferred_version: Option<String>,
+    /// This placeholder belongs to a title added before its files arrived.
+    #[serde(skip)]
+    pub wanted: bool,
     #[serde(skip)]
     pub watched: bool,
     #[serde(skip)]
@@ -273,6 +276,7 @@ impl Default for MediaItem {
             file_video_height: Default::default(),
             extra: Default::default(),
             preferred_version: None,
+            wanted: false,
             watched: Default::default(),
             rewatch_finished: Default::default(),
             position_ms: Default::default(),

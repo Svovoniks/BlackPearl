@@ -157,7 +157,7 @@ impl Shell {
                     let Some(mut item) = self
                         .item(&id)
                         .cloned()
-                        .filter(|m| m.available && !m.is_virtual && !m.is_music())
+                        .filter(|m| m.available && !m.is_virtual && !m.path.is_empty())
                     else {
                         continue;
                     };

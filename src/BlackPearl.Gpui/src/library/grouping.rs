@@ -179,13 +179,7 @@ fn deduplicate(db: &Connection, group: &[&MediaItem], target: &str) -> Result<us
 pub(crate) fn settle(db: &Connection, combine: bool, scanning: bool) -> Result<usize> {
     let catalog = store::read_catalog(db)?;
     let mut groups = BTreeMap::<String, Vec<&MediaItem>>::new();
-    let mut wanted = HashSet::new();
-    for key in db
-        .prepare("SELECT substr(key,8) FROM settings WHERE key GLOB 'wanted:*'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-    {
-        wanted.insert(key?);
-    }
+    let wanted = store::wanted_ids(db)?;
     for item in catalog.iter().filter(|i| groupable(i)) {
         groups.entry(item.show_key()).or_default().push(item);
     }

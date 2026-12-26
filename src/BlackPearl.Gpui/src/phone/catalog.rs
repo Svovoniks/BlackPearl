@@ -111,9 +111,20 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
             items.retain(|m| !m.is_extra && !m.is_virtual && !m.is_music());
             Catalog::new(items)
         } else {
-            let missing = msg["missing"] == true;
+            let playable_shows = (msg["missing"] == true).then(|| {
+                items
+                    .iter()
+                    .filter(|m| ready(m) && m.series.is_some())
+                    .map(MediaItem::show_key)
+                    .collect::<std::collections::HashSet<_>>()
+            });
             Catalog::for_listing(items, |m| {
-                !m.is_extra && (ready(m) || (missing && m.is_virtual))
+                !m.is_extra
+                    && (ready(m)
+                        || (m.is_virtual
+                            && playable_shows
+                                .as_ref()
+                                .is_some_and(|shows| m.wanted || shows.contains(&m.show_key()))))
             })
         }
     } else {
@@ -135,7 +146,7 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
         return Ok(Some(missing()));
     };
     let item = &db.items[index];
-    if item.is_music() && kind != "watch" {
+    if item.is_music() && !matches!(kind, "watch" | "play") {
         return Ok(Some(missing()));
     }
     let result = match kind {
@@ -644,7 +655,11 @@ impl Listing<'_> {
                     "Leave the room on the PC to play this there.",
                 ));
             }
-            let position_ms = msg["positionMs"].as_i64().unwrap_or(m.position_ms).max(0);
+            let position_ms = if m.is_music() {
+                0
+            } else {
+                msg["positionMs"].as_i64().unwrap_or(m.position_ms).max(0)
+            };
             let queue = queue.map(|(saved, places, cursor)| (saved.id.clone(), places[cursor].0));
             if self.host.background && !self.host.reserve_open() {
                 return Ok(error(

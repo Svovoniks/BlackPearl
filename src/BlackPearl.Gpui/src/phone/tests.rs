@@ -62,6 +62,79 @@ impl Fixture {
 }
 
 #[test]
+fn phone_browse_music_can_start_on_pc_without_writing_video_progress() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.save("song", Some(1), "")?;
+    let mut song = f.host.db.all()?.remove(0);
+    song.kind = "Music".into();
+    f.host.db.save(&song)?;
+    let album = f.ask(json!({"type":"browse","category":6}));
+    assert_eq!(album["entries"][0]["id"], "song");
+    let tracks = f.ask(json!({"type":"browse","parentId":"song","category":6,"season":1}));
+    assert_eq!(tracks["entries"][0]["playable"], true);
+    let play = json!({"type":"play","id":"song","positionMs":19000});
+    assert_eq!(f.ask(play.clone())["type"], "done");
+    assert!(matches!(f.events.try_recv(), Ok(PhoneEvent::Play {
+        id, position_ms: 0, queue: None
+    }) if id == "song"));
+    assert_eq!(
+        f.ask(json!({"type":"mark-watched","id":"song","level":"movie","watched":true}))["code"],
+        "gone"
+    );
+    assert!(f.host.db.setting("position:song")?.is_none());
+    assert!(f.host.db.setting("watched:song")?.is_none());
+    f.host.can_start = false;
+    assert_eq!(f.ask(play)["code"], "not-allowed");
+    assert!(f.events.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn phone_browse_missing_requires_a_playable_show_or_a_wanted_title() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    f.save("offline", Some(1), "")?;
+    let mut episode = db.all()?.remove(0);
+    episode.available = false;
+    db.save(&episode)?;
+    let key = episode.show_key();
+    db.save(&MediaItem {
+        id: "future".into(),
+        path: "virtual:future".into(),
+        episode: Some(2),
+        is_virtual: true,
+        ..episode.clone()
+    })?;
+    let missing = || f.ask(json!({"type":"browse","missing":true,"category":2}));
+    assert_eq!(missing()["total"], 0);
+    assert_eq!(
+        f.ask(json!({"type":"browse","missing":true,"parentId":"future"}))["type"],
+        "error"
+    );
+    db.set_setting(&format!("wanted:{key}"), &json!({"id":key,"type":"tv","title":"Night Signal","kind":"Show","provider":"tmdb","providerId":42}).to_string())?;
+    let page = missing();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["entries"][0]["id"], "future");
+    assert_eq!(page["entries"][0]["placeholder"], true);
+    assert_eq!(page["entries"][0]["playable"], false);
+    assert_eq!(f.ask(json!({"type":"browse"}))["total"], 0);
+    db.save(&MediaItem {
+        id: "wanted-film".into(),
+        path: "virtual:wanted-film".into(),
+        title: "Film".into(),
+        kind: "Movie".into(),
+        is_virtual: true,
+        available: false,
+        ..Default::default()
+    })?;
+    let movies = || f.ask(json!({"type":"browse","missing":true,"category":1}));
+    assert_eq!(movies()["total"], 0);
+    db.set_setting("wanted:wanted-film", r#"{"id":"wanted-film","type":"movie","kind":"Movie","title":"Film","provider":"tmdb","providerId":42}"#)?;
+    assert_eq!(movies()["entries"][0]["id"], "wanted-film");
+    Ok(())
+}
+
+#[test]
 fn phone_hidden_resume_does_not_return_a_finished_film_to_unwatched() -> Result<()> {
     let f = Fixture::new()?;
     f.save_film_copies()?;
