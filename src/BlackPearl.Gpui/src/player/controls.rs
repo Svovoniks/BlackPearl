@@ -1358,6 +1358,7 @@ impl Player {
             .child(
                 div()
                     .text_size(px(if pip { 15. } else { 30. }))
+                    .line_height(px(if pip { 20. } else { 40. }))
                     .max_w(relative(0.85))
                     .truncate()
                     .font_weight(FontWeight::BOLD)
@@ -1367,6 +1368,7 @@ impl Player {
                 el.child(
                     div()
                         .text_size(px(17.))
+                        .line_height(px(23.))
                         .mt(px(8.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(self.theme.accent)
@@ -1377,6 +1379,7 @@ impl Player {
                 .child(
                     div()
                         .text_size(px(15.))
+                        .line_height(px(20.))
                         .mt(px(4.))
                         .text_color(rgb(0xa9abb8))
                         .max_w(relative(0.85))

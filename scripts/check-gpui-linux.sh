@@ -280,6 +280,36 @@ PY
 done
 unset BLACKPEARL_GPUI_GUEST_FIXTURE
 
+# The player's 30 DIP song title used to inherit the compact controls'
+# line height. Check actual ink from ascenders through descenders.
+for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
+    export GPUI_X11_SCALE_FACTOR
+    data="$GPUI_CHECK_DIR/music-$GPUI_X11_SCALE_FACTOR"
+    mkdir "$data"
+    song="$data/Jumping.flac"
+    ffmpeg -v error -f lavfi -i anullsrc=r=48000:cl=stereo -t 30 \
+        -metadata title=Jumping -metadata artist=Example -metadata album=Spring "$song"
+    launch -Arguments "$song"
+    focus_app
+    move 128 400
+    capture music
+    launch -Stop
+    python3 - "$data" "$GPUI_X11_SCALE_FACTOR" <<'PY'
+import pathlib, subprocess, sys
+root, scale = pathlib.Path(sys.argv[1]), float(sys.argv[2])
+# Only the centered white title, below the cover and above the artist.
+w, h = round(420 * scale), round(60 * scale)
+crop = f'crop={w}:{h}:{round(430*scale)}:{round(500*scale)}'
+rgb = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(root / 'music.png'),
+                               '-vf', crop, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+rows = [i // (3*w) for i in range(0, len(rgb), 3) if min(rgb[i:i+3]) > 180]
+assert rows, f'Missing music title in {root}'
+height = (max(rows) - min(rows) + 1) / scale
+print('Music title ink height in DIP', height)
+assert height >= 24, (root, height)
+PY
+done
+
 # A real file with no audio, and two quick seeks while paused. A throttled
 # position update used to leave SQLite one seek behind the visible frame.
 export GPUI_X11_SCALE_FACTOR=1
