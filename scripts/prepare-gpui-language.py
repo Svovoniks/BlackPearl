@@ -3,11 +3,14 @@
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import struct
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -30,10 +33,26 @@ def write(path, data):
     os.replace(tmp.name, path)
 
 
+def download(url, name):
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+                if error.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 4:
+                raise
+            delay = 2 ** (attempt + 1)
+            print(f"Retrying {name} in {delay}s after {error}", flush=True)
+            time.sleep(delay)
+
+
 def fetch(path, url, digest):
     if not path.is_file():
-        with urllib.request.urlopen(url, timeout=120) as response:
-            data = response.read()
+        data = download(url, path.name)
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Unexpected SHA-256 for {path.name}")
         write(path, data)
@@ -129,7 +148,7 @@ def stage(cache, media, windows):
         write(media / "tessdata" / file, strip_word_list(data))
         print(f"Verified and prepared {file}", flush=True)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(model, PROJECT.findall(".//TextModel")))
 
 
