@@ -216,8 +216,28 @@ fn progress(host: &Host, phone: &str, msg: &Value) -> Result<()> {
     if duration > 0 {
         store::put(&tx, &format!("duration:{id}"), &duration.to_string())?
     }
+    let watched = watched || ended;
+    let rewatch = if watched {
+        store::setting(&tx, &format!("rewatch:{id}"))?
+    } else {
+        None
+    };
+    let progress = PhoneProgress {
+        id: id.to_owned(),
+        watched,
+        rewatch_finished: rewatch.as_deref() == Some("0"),
+        position_ms: rewatch
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(resume)
+            .max(0),
+        duration_ms: duration,
+        last_played: store::setting(&tx, &format!("played:{id}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_default()
+            .max(0),
+    };
     tx.commit()?;
-    host.event(PhoneEvent::Reload);
+    host.event(PhoneEvent::Progress(progress));
     Ok(())
 }
 

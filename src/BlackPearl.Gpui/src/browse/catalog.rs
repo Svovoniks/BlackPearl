@@ -513,6 +513,21 @@ impl Catalog {
         }
         db
     }
+    /// A progress tick changes neither title membership nor sort order.
+    /// Return the old card so the view can detect changes to filtered lists.
+    pub fn update_progress(
+        &mut self,
+        progress: &crate::phone::PhoneProgress,
+    ) -> Option<(usize, Card)> {
+        let index = *self.by_id.get(&progress.id)?;
+        if !progress.apply(&mut self.items[index]) {
+            return None;
+        }
+        let title = *self.title_for.get(&index)?;
+        let card = self.card(self.titles[title].members.clone(), Level::Title);
+        Some((index, std::mem::replace(&mut self.titles[title], card)))
+    }
+
     pub fn title(&self, id: &str) -> Option<&Card> {
         self.by_id
             .get(id)
@@ -901,7 +916,7 @@ impl Catalog {
             })
             .collect()
     }
-    fn search(&self, card: &Card, search: &Search, query: &str) -> Option<Card> {
+    pub(super) fn search(&self, card: &Card, search: &Search, query: &str) -> Option<Card> {
         let m = &self.items[card.main];
         if search.category == Category::All && m.is_music()
             || search.category != Category::All && search.category != Category::for_kind(&m.kind)

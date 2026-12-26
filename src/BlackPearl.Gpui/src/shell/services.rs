@@ -114,6 +114,16 @@ impl Shell {
                     self.phone_status(cx);
                 }
                 PhoneEvent::Rescan => self.folder_watch.request_scan(),
+                PhoneEvent::Progress(progress) => {
+                    self.pending_progress.record(&progress);
+                    if let Some(item) = self.items.iter_mut().find(|m| m.id == progress.id) {
+                        progress.apply(item);
+                    }
+                    self.browse
+                        .update(cx, |b, cx| b.update_progress(&progress, cx));
+                    self.queues
+                        .update(cx, |q, cx| q.update_progress(&progress, cx));
+                }
                 PhoneEvent::TitleKey(reply) => {
                     // Provider credentials never enter the phone protocol.
                     // Resolve on the platform keychain outside the UI tick.
@@ -124,6 +134,9 @@ impl Shell {
                     .detach();
                 }
                 PhoneEvent::Reload => {
+                    if self.player.read(cx).paused() {
+                        self.save_playback(false, cx);
+                    }
                     self.reload(false, None, window, cx);
                     self.queues.update(cx, |q, cx| q.refresh(cx));
                 }

@@ -120,6 +120,7 @@ pub struct Browse {
     input: Entity<TextInput>,
     focus: FocusHandle,
     home: Home,
+    home_dirty: bool,
     owner: guest::Owner,
     width: f32,
     category_thread: ThreadBar,
@@ -277,6 +278,7 @@ impl Browse {
             input,
             focus: cx.focus_handle(),
             home: Home::default(),
+            home_dirty: false,
             owner: guest::Owner::default(),
             width: 900.,
             category_thread: Default::default(),
@@ -321,8 +323,53 @@ impl Browse {
     pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
         self.inspector.invalidate();
         self.db = Catalog::new(items);
+        self.home_dirty = false;
         self.home.rebuild(&self.db, cx);
         self.refresh(cx);
+    }
+
+    pub fn update_progress(
+        &mut self,
+        progress: &crate::phone::PhoneProgress,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, old)) = self.db.update_progress(progress) else {
+            return;
+        };
+        let title_index = self.db.title_for[&index];
+        let title = &self.db.titles[title_index];
+        self.home_dirty |= old.started != title.started
+            || old.watched != title.watched
+            || old.hidden != title.hidden
+            || old.next.is_some() != title.next.is_some();
+        if !self.home_dirty && title.last_played > old.last_played {
+            self.home.promote(&self.db, title_index);
+        }
+        let loc = &self.route.location;
+        if loc.page == BrowsePage::Search && loc.series.is_none() && loc.detail.is_none() {
+            let query = loc.search.query.trim().to_lowercase();
+            let updated = self.db.search(title, &loc.search, &query);
+            let row = self.cards.iter_mut().find(|card| card.main == title.main);
+            match (row, updated) {
+                (Some(row), Some(updated)) => *row = updated,
+                (None, None) => (),
+                // The active watch-state filter gained or lost a result.
+                // Invalidate selection and menu indices only in this case.
+                _ => self.refresh(cx),
+            }
+        } else {
+            for row in self.cards.iter_mut().filter(|c| c.members.contains(&index)) {
+                // A mirrored guest card can target a specific version.
+                let main = row.main;
+                *row = if row.level == Level::Title {
+                    title.clone()
+                } else {
+                    self.db.card(row.members.clone(), row.level)
+                };
+                row.main = main;
+            }
+        }
+        cx.notify();
     }
     pub fn navigate(&mut self, page: BrowsePage, window: &mut Window, cx: &mut Context<Self>) {
         self.artwork.editor = None;
@@ -562,6 +609,9 @@ impl Render for Browse {
         } else if self.route.location.page == BrowsePage::Home
             && self.route.location.series.is_none()
         {
+            if std::mem::take(&mut self.home_dirty) {
+                self.home.rebuild(&self.db, cx);
+            }
             self.home_view(window, cx)
         } else {
             self.grid(window, cx)

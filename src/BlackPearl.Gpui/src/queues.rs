@@ -77,6 +77,7 @@ pub struct Queues {
     results_scroll: UniformListScrollHandle,
     search_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
+    pending_progress: crate::phone::PendingProgress,
     check_task: Option<Task<()>>,
     on_disk: Option<HashSet<usize>>,
     artwork: artwork::Artwork,
@@ -231,6 +232,7 @@ impl Queues {
             results_scroll: UniformListScrollHandle::new(),
             search_task: None,
             refresh_task: None,
+            pending_progress: Default::default(),
             check_task: None,
             on_disk: None,
             artwork: Default::default(),
@@ -247,8 +249,22 @@ impl Queues {
         cx.notify();
     }
 
-    pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
+    pub fn update_progress(
+        &mut self,
+        progress: &crate::phone::PhoneProgress,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_progress.record(progress);
+        if let Some(index) = self.catalog.index(&progress.id)
+            && progress.apply(&mut Arc::make_mut(&mut self.catalog).items[index])
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn set_items(&mut self, mut items: Vec<MediaItem>, cx: &mut Context<Self>) {
         self.refresh_task = None;
+        self.pending_progress.finish(&mut items);
         self.catalog = Arc::new(Catalog::new(items));
         self.revision += 1;
         self.recheck(cx);
@@ -283,11 +299,15 @@ impl Queues {
         }
         // Playback progress, watched marks, and the catalog come from one snapshot.
         let library = self.library.clone();
+        self.pending_progress.start();
         self.refresh_task = Some(cx.spawn(async move |view, cx| {
             let loaded = cx.background_spawn(async move { library.all() }).await;
             let _ = view.update(cx, |s, cx| match loaded {
                 Ok(items) => s.set_items(items, cx),
-                Err(e) => status(cx, format!("Could not refresh the library. {e}")),
+                Err(e) => {
+                    s.pending_progress.finish(&mut []);
+                    status(cx, format!("Could not refresh the library. {e}"));
+                }
             });
         }));
         cx.notify();

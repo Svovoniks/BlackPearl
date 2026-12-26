@@ -30,6 +30,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.load_revision += 1;
+        self.pending_progress.start();
         let revision = self.load_revision;
         let db = self.library.clone();
         let load = cx.background_executor().spawn(async move {
@@ -60,7 +61,8 @@ impl Shell {
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
                     match snapshot {
-                        Ok((items, folders, rooms, missing, startup_refresh)) => {
+                        Ok((mut items, folders, rooms, missing, startup_refresh)) => {
+                            s.pending_progress.finish(&mut items);
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
                             let welcome = folders.is_empty()
@@ -100,13 +102,17 @@ impl Shell {
                                 .update(cx, |b, cx| b.set_items(s.items.clone(), cx));
                             s.queues
                                 .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
+                            s.refresh_playing_item(cx);
                             if (!welcome && s.page == Page::Welcome)
                                 || (s.page == Page::Browse(BrowsePage::Music) && !s.music)
                             {
                                 s.navigate(Page::Browse(BrowsePage::Home), window, cx);
                             }
                         }
-                        Err(e) => s.status = format!("Could not read library. {e}"),
+                        Err(e) => {
+                            s.pending_progress.finish(&mut []);
+                            s.status = format!("Could not read library. {e}");
+                        }
                     }
                     cx.notify();
                 }

@@ -119,6 +119,29 @@ impl MysteryArt {
 }
 
 impl Home {
+    /// Only recency changed. Keep the existing shelves, focus handles and
+    /// mystery pick while moving a resumed title up the 20-card strip.
+    pub fn promote(&mut self, db: &Catalog, index: usize) {
+        let title = &db.titles[index];
+        let item = &db.items[title.main];
+        if self.continuing.first() == Some(&index)
+            || !title.started
+            || title.hidden
+            || title.next.is_none()
+            || !item.available
+            || item.is_music()
+            || item.is_virtual
+        {
+            return;
+        }
+        self.continuing.retain(|&i| i != index);
+        let at = self
+            .continuing
+            .partition_point(|&i| db.titles[i].last_played > title.last_played);
+        self.continuing.insert(at, index);
+        self.continuing.truncate(20);
+    }
+
     pub fn rebuild(&mut self, db: &Catalog, cx: &gpui::App) {
         self.continuing.clear();
         self.seen.clear();

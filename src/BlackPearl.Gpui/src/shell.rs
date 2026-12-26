@@ -84,6 +84,7 @@ pub struct Shell {
     folder_watch: FolderWatch,
     scan_pending: bool,
     load_revision: u64,
+    pending_progress: crate::phone::PendingProgress,
 }
 
 fn setting(db: &Library, key: &str) -> String {
@@ -248,6 +249,7 @@ impl Shell {
             folder_watch,
             scan_pending: false,
             load_revision: 0,
+            pending_progress: Default::default(),
         };
         dev::listen(window, cx);
         if let Some(receiver) = handoff {

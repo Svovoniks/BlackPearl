@@ -41,6 +41,7 @@ pub enum PhoneEvent {
     Rescan,
     Changed,
     Reload,
+    Progress(PhoneProgress),
     Command {
         action: String,
         value: Option<i64>,
@@ -54,6 +55,61 @@ pub enum PhoneEvent {
     TakeOver {
         id: String,
     },
+}
+
+/// Only the fields committed by a phone progress report. Keep the desktop
+/// decoder's original resume point separate from this library projection.
+#[derive(Clone, Debug)]
+pub(crate) struct PhoneProgress {
+    pub id: String,
+    position_ms: i64,
+    duration_ms: i64,
+    last_played: i64,
+    watched: bool,
+    rewatch_finished: bool,
+}
+
+impl PhoneProgress {
+    pub fn apply(&self, item: &mut MediaItem) -> bool {
+        if item.id != self.id || item.last_played > self.last_played {
+            return false;
+        }
+        item.watched = self.watched;
+        item.rewatch_finished = self.rewatch_finished;
+        item.position_ms = self.position_ms;
+        item.last_played = self.last_played;
+        if self.duration_ms > 0 {
+            item.duration_ms = self.duration_ms;
+        }
+        true
+    }
+}
+
+/// A snapshot already being read in the background may predate an event.
+/// Overlay just those events when the snapshot arrives.
+#[derive(Default)]
+pub(crate) struct PendingProgress(Option<std::collections::HashMap<String, PhoneProgress>>);
+
+impl PendingProgress {
+    pub fn start(&mut self) {
+        self.0 = Some(Default::default());
+    }
+
+    pub fn record(&mut self, progress: &PhoneProgress) {
+        if let Some(changes) = &mut self.0 {
+            changes.insert(progress.id.clone(), progress.clone());
+        }
+    }
+
+    pub fn finish(&mut self, items: &mut [MediaItem]) {
+        if let Some(changes) = self.0.take().filter(|map| !map.is_empty()) {
+            for item in items {
+                if let Some(progress) = changes.get(&item.id) {
+                    progress.apply(item);
+                }
+            }
+        }
+    }
 }
 
 pub struct Phone {

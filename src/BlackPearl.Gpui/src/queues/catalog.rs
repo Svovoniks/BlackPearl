@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Catalog {
     pub items: Vec<MediaItem>,
     by_id: HashMap<String, usize>,

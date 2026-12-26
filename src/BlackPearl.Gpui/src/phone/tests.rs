@@ -38,6 +38,77 @@ impl Fixture {
     }
 }
 
+#[test]
+fn progress_reports_do_not_trigger_library_or_queue_reloads() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("phone", None, "")?;
+    let mut db = f.host.db.connect()?;
+    let tx = db.transaction()?;
+    for i in 1..2000 {
+        store::write(
+            &tx,
+            MediaItem {
+                id: format!("other-{i}"),
+                path: format!("movie-{i}.mkv"),
+                title: format!("Movie {i}"),
+                kind: "Movie".into(),
+                ..Default::default()
+            },
+            None,
+        )?;
+    }
+    tx.commit()?;
+    let mut loading = f.host.db.all()?;
+    assert_eq!(loading.len(), 2000);
+    let mut pending = PendingProgress::default();
+    pending.start();
+    let mut catalog = crate::browse::catalog::Catalog::new(loading.clone());
+    assert_eq!(catalog.titles.len(), 2000);
+    let phone_index = catalog.by_id["phone"];
+    f.host
+        .state
+        .send_replace(json!({"mediaId":"other","playing":true}));
+    for i in 1..=10 {
+        f.ask(json!({"type":"progress","id":"phone","positionMs":i*12000,"durationMs":240000}));
+    }
+    let reports = f.events.try_iter().collect::<Vec<_>>();
+    assert_eq!(reports.len(), 10);
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|event| matches!(event, PhoneEvent::Reload))
+            .count(),
+        0
+    );
+    for report in reports {
+        let PhoneEvent::Progress(update) = report else {
+            panic!("expected a progress update")
+        };
+        pending.record(&update);
+        catalog.update_progress(&update).unwrap();
+    }
+    pending.finish(&mut loading);
+    assert_eq!(loading[phone_index].position_ms, 120000);
+    assert_eq!(loading.iter().filter(|m| m.position_ms > 0).count(), 1);
+    let title = catalog.title("phone").unwrap();
+    assert_eq!(title.progress, 0.5);
+    assert_eq!(catalog.items[title.next.unwrap()].position_ms, 120000);
+    f.ask(json!({"type":"progress","id":"phone","positionMs":240000,"durationMs":240000,"ended":true}));
+    let PhoneEvent::Progress(finished) = f.events.try_recv()? else {
+        panic!("expected completion")
+    };
+    catalog.update_progress(&finished).unwrap();
+    let title = catalog.title("phone").unwrap();
+    assert!(title.watched && title.next.is_none());
+    let stored = f.host.db.all()?.remove(phone_index);
+    let item = &catalog.items[title.main];
+    assert_eq!(item.last_played, stored.last_played);
+    assert_eq!(item.position_ms, stored.position_ms);
+    assert_eq!(item.duration_ms, stored.duration_ms);
+    assert_eq!(item.rewatch_finished, stored.rewatch_finished);
+    Ok(())
+}
+
 #[cfg(feature = "desktop-interop")]
 #[test]
 #[ignore = "run scripts/check-gpui-interop.py with .NET 10"]
