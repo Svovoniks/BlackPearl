@@ -15,8 +15,16 @@ use ::windows::{
 };
 use std::os::windows::process::CommandExt;
 
-const APP: &str = "Svovoniks.BlackPearl.GpuiPreview.Downloads";
-const TASK: &str = "BlackPearl GPUI episode check";
+const APP: &str = if cfg!(feature = "stable-desktop") {
+    "Svovoniks.BlackPearl.Downloads"
+} else {
+    "Svovoniks.BlackPearl.GpuiPreview.Downloads"
+};
+const TASK: &str = if cfg!(feature = "stable-desktop") {
+    "BlackPearl episode check"
+} else {
+    "BlackPearl GPUI episode check"
+};
 pub(super) const EXT: &str = "lnk";
 
 pub(super) fn desktop() -> Result<PathBuf> {
@@ -127,7 +135,7 @@ pub(super) fn schedule(enable: bool, exe: &Path) -> Result<()> {
             &scheme,
             "/ve",
             "/d",
-            "URL:BlackPearl GPUI downloads",
+            "URL:BlackPearl downloads",
             "/f",
         ],
     )?;

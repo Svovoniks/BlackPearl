@@ -1,4 +1,9 @@
-//! StatusNotifierItem and the preview's own XDG sign-in entry.
+//! StatusNotifierItem and XDG sign-in entry.
+const AUTOSTART: &str = if cfg!(feature = "stable-desktop") {
+    "blackpearl-phone.desktop"
+} else {
+    "blackpearl-gpui-phone.desktop"
+};
 use super::{Action, Path, Result, env, fs, ui};
 use std::collections::HashMap;
 use zbus::{
@@ -16,7 +21,7 @@ pub(super) fn register(exe: &Path, wanted: bool) -> Result<()> {
 }
 fn write_entry(dir: &Path, exe: &Path, wanted: bool) -> Result<()> {
     use std::io::Write;
-    let entry = dir.join("blackpearl-gpui-phone.desktop");
+    let entry = dir.join(AUTOSTART);
     if wanted {
         let s = exe
             .to_str()
@@ -87,7 +92,11 @@ impl Item {
     }
     #[zbus(property)]
     fn id(&self) -> &str {
-        "BlackPearl-GPUI"
+        if cfg!(feature = "stable-desktop") {
+            "BlackPearl"
+        } else {
+            "BlackPearl-GPUI"
+        }
     }
     #[zbus(property)]
     fn title(&self) -> &str {
@@ -191,7 +200,7 @@ mod tests {
     fn isolated_registration() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let exe = Path::new("/tmp/A 10% $demo/BlackPearl");
-        let target = scratch.path().join("blackpearl-gpui-phone.desktop");
+        let target = scratch.path().join(AUTOSTART);
         let unrelated = scratch.path().join("unrelated.desktop");
         fs::write(&unrelated, b"unchanged")?;
         write_entry(scratch.path(), exe, true)?;

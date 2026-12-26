@@ -300,7 +300,11 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
             let Some(event) = phone.poll() else { break };
             match event {
                 PhoneEvent::TitleKey(reply) => {
-                    let _ = reply.try_send(String::new());
+                    #[cfg(windows)]
+                    let key = crate::settings::host_tmdb_key(root);
+                    #[cfg(not(windows))]
+                    let key = String::new();
+                    let _ = reply.try_send(key);
                 }
                 PhoneEvent::Rescan => rescan.store(true, Ordering::Release),
                 PhoneEvent::Play {

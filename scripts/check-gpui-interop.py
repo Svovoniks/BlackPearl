@@ -15,7 +15,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ["cargo", "test", "--manifest-path", "src/BlackPearl.Gpui/Cargo.toml",
-         "--locked", "--features", "desktop-interop"]
+         "--locked", "--features", "desktop-interop,stable-desktop"]
 
 
 def build(project, destination, source, env):

@@ -1,1 +1,26 @@
 1 ICON "../BlackPearl.Desktop/Assets/BlackPearl.ico"
+
+#define AS_TEXT_(v) #v
+#define AS_TEXT(v) AS_TEXT_(v)
+1 VERSIONINFO
+ FILEVERSION BP_MAJOR,BP_MINOR,BP_PATCH,0
+ PRODUCTVERSION BP_MAJOR,BP_MINOR,BP_PATCH,0
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "BlackPearl\0"
+            VALUE "FileVersion", AS_TEXT(BP_VERSION) "\0"
+            VALUE "OriginalFilename", "BlackPearl.exe\0"
+            VALUE "ProductName", "BlackPearl\0"
+            VALUE "ProductVersion", AS_TEXT(BP_VERSION) "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

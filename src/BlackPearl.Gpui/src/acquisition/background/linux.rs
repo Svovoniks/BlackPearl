@@ -5,7 +5,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-const NAME: &str = "blackpearl-gpui-episodes";
+const NAME: &str = if cfg!(feature = "stable-desktop") {
+    "blackpearl-episodes"
+} else {
+    "blackpearl-gpui-episodes"
+};
 pub(super) const EXT: &str = "desktop";
 const HEADER: &str = "# Managed by BlackPearl GPUI episode following\n";
 
@@ -314,8 +318,8 @@ mod tests {
             schedule(false, &exe)?;
             assert!(!timer.exists() && !unit.exists());
             let calls = fs::read_to_string(root.join("calls"))?;
-            assert!(calls.contains("--user enable --now blackpearl-gpui-episodes.timer"));
-            assert!(calls.contains("--user disable --now blackpearl-gpui-episodes.timer"));
+            assert!(calls.contains(&format!("--user enable --now {NAME}.timer")));
+            assert!(calls.contains(&format!("--user disable --now {NAME}.timer")));
             fs::write(&timer, "foreign file")?;
             assert!(schedule(true, &exe).is_err());
             assert!(schedule(false, &exe).is_err());
@@ -345,7 +349,7 @@ mod tests {
         assert!(service.contains("ExecStart=\"/opt/Test 5%%/$$USER/blackpearl\" --check-episodes"));
         assert!(timer.contains("OnCalendar=hourly"));
         assert!(units(Path::new("/bad\nExecStart=cmd")).is_err());
-        let bytes = shortcut(exe, "blackpearl-gpui-downloads:open", "Episode\nExec=no")?;
+        let bytes = shortcut(exe, &format!("{SCHEME}:open"), "Episode\nExec=no")?;
         let file = String::from_utf8(bytes)?;
         assert_eq!(file.lines().filter(|l| l.starts_with("Exec=")).count(), 1);
         Ok(())

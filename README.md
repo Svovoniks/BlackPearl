@@ -1,12 +1,16 @@
 # BlackPearl
 
-A Windows desktop preview for watching local movies together. C# / WPF, LibVLCSharp, SQLite and native libdatachannel. Only whoever plays a video for a room needs its file.
+BlackPearl is a desktop media player for Windows and Linux x64. Its Rust and GPUI app uses SQLite and libmpv. Only the person sharing a video in a room needs the file.
 
-The [Rust and GPUI development preview](src/BlackPearl.Gpui/README.md) targets Windows and Linux. It has a separate data directory and build instructions. The rest of this guide covers the Windows WPF app.
+## Install or update
+
+- **Windows** — Use the update offered by BlackPearl or the full `BlackPearl-Setup-VERSION-win-x64.exe` installer from [Releases](https://github.com/Svovoniks/BlackPearl/releases). The upgrade keeps the existing library, settings and artwork. On the first transition from WPF it saves a verified `library-before-rust-v1.db` snapshot beside the original database.
+- **Ubuntu 24.04 or newer, x64** — Download the Debian package, open the download folder in a terminal and run `sudo apt install ./blackpearl_VERSION_amd64.deb` with the downloaded filename. Repeat with the next package to update.
+- **Linux per-user installation** — Run `bash ./BlackPearl-Setup-VERSION-linux-x64.run` with the downloaded filename. This method can update itself. Choose one Linux installation method.
+
+See [desktop setup, migration and development](src/BlackPearl.Gpui/README.md) for build requirements and details on copying a library between computers.
 
 ## Run the app
-
-Open `artifacts/BlackPearl/BlackPearl.exe` after publishing, or build from source below. The self-contained publish includes the .NET runtime, libVLC, and app-local Microsoft Visual C++ x64 runtime dependencies; installing VLC or copying runtime DLLs separately is unnecessary.
 
 1. On first launch, choose **Add my videos** to set up folders and scan your library, or **Join a friend** to enter an invitation. Only whoever plays a video needs its file.
 2. Browse the poster grid, open a series, then a season, then an episode. On Windows, selecting a movie or episode opens its own information page with artwork, metadata, and **Play locally** / **Watch together** actions. **Back to library** restores the same season, or the same search and filters.
@@ -47,6 +51,10 @@ Acquisition plugins can get missing and upcoming episodes, seasons and films. **
 
 ## Build and test
 
+For the Rust desktop, see the [build and test guide](src/BlackPearl.Gpui/README.md). The room service and compatibility checks use .NET 10.
+
+### Original Windows reference and compatibility tests
+
 Requires the .NET 10 SDK on Windows x64. This workspace has a local SDK in `.tools/dotnet`.
 
 Publishing downloads and verifies Microsoft's signed Visual C++ runtime and restores a pinned WiX extraction tool into `.tools`. The payload hash is pinned in `scripts/copy-native-runtime.ps1`; if Microsoft's download changes, verify and update the hash deliberately. The extracted runtime is included in both portable and installer builds. `native-runtime.json` records its version and source.
@@ -64,7 +72,7 @@ The smoke executable validates SQLite scans, byte ranges and authorization, real
 
 Desktop checks exercise media keyboard/app commands and room permissions with generated video. They run on a separate hidden Windows desktop so their windows never appear on yours; set `BLACKPEARL_TEST_VISIBLE=1` to watch them. On an interactive Windows desktop, run `dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --system-media-controls` to also verify play, pause, and toggle through the Windows media service while the test app is minimized.
 
-## Playback diagnostics
+### Original WPF playback diagnostics
 
 Set `BLACKPEARL_DIAGNOSTICS` to an isolated directory before starting the app to write `diagnostics.jsonl`. Logging is off by default and disk writes run off the UI/native callback threads. Events include playback revisions, raw and briefly interpolated positions, rate-setting results, seeks and settling completion, buffering, range-read latency, clock correction, and dropped-log counts. Separate directories are required for separate app instances.
 
@@ -72,7 +80,7 @@ Both synchronization policies read the player's position the same way. Between V
 
 Room AVI playback selects VLC's `avformat` demuxer because its native AVI demuxer exposes coarse read-ahead time over HTTP.
 
-## Current implementation boundaries
+### Original WPF implementation boundaries
 
 - Original-file streaming and remote seeking work in automated same-machine tests. A Windows host/VM public-room H.264/AAC run met the experimental 500 ms p95 pair-position target. Silent AVI still fails that target; forced-TURN and wider multi-machine/media coverage remain unvalidated.
 - External `.srt`, `.ass`, and `.ssa` sidecars matching the video filename are shared with the room. Embedded subtitles, audio tracks and fonts are delivered as part of the original file. Full HEVC/AV1/ASS/PGS compatibility still needs a representative media corpus.
@@ -87,4 +95,4 @@ Library/settings: `%LOCALAPPDATA%/BlackPearl`, or `BLACKPEARL_DATA` when set. On
 
 Saved rooms keep their invitation until every member forgets them; a room holds up to eight people at once. Relay bandwidth and the streamer's upload increase with each viewer. When video between two members leaves the local network, it travels over four connections at once instead of one, because one connection slows down a lot on a long or lossy route such as a VPN. A member on an older version keeps one connection. A public server and a tested relay are necessary for dependable internet use.
 
-See [third-party notices](THIRD-PARTY-NOTICES.md) and [deployment steps](deploy/README.md).
+See the [Windows](packaging/BlackPearl-Windows-NOTICES.md), [Linux](packaging/BlackPearl-Linux-NOTICES.md) and [original WPF](THIRD-PARTY-NOTICES.md) third-party notices and [deployment steps](deploy/README.md).

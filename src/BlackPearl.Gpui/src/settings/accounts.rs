@@ -40,18 +40,54 @@ fn target(root: &Path, service: &str) -> String {
             .collect::<String>()
     )
 }
+#[cfg(windows)]
+mod windows;
+
+fn read_account(root: &Path, service: &str, cx: &App) -> Task<Result<Option<Vec<u8>>>> {
+    let id = target(root, service);
+    #[cfg(windows)]
+    if crate::profile::STABLE {
+        return cx
+            .background_executor()
+            .spawn(async move { Ok(windows::load(&id)?.map(String::into_bytes)) });
+    }
+    let read = cx.read_credentials(&id);
+    cx.spawn(async move |_| Ok(read.await?.map(|(_, bytes)| bytes)))
+}
+
+fn save_account(id: String, payload: Option<Vec<u8>>, cx: &App) -> Task<Result<()>> {
+    #[cfg(windows)]
+    if crate::profile::STABLE {
+        return cx
+            .background_executor()
+            .spawn(async move { windows::save(&id, payload) });
+    }
+    match payload {
+        Some(bytes) => cx.write_credentials(&id, "BlackPearl", &bytes),
+        None => cx.delete_credentials(&id),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn host_tmdb_key(root: &Path) -> String {
+    if !crate::profile::STABLE {
+        return String::new();
+    }
+    windows::load(&target(root, "TMDB"))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 pub fn tmdb_key(root: &Path, cx: &App) -> Task<Result<String>> {
-    let read = cx.read_credentials(&target(root, "TMDB"));
-    cx.spawn(async move |_| match read.await? {
-        Some((_, bytes)) => Ok(String::from_utf8(bytes)?),
-        None => Ok(String::new()),
-    })
+    let read = read_account(root, "TMDB", cx);
+    cx.spawn(async move |_| Ok(String::from_utf8(read.await?.unwrap_or_default())?))
 }
 pub fn subtitle_account(root: &Path, cx: &App) -> Task<Result<SubtitleAccount>> {
-    let read = cx.read_credentials(&target(root, "OpenSubtitles"));
+    let read = read_account(root, "OpenSubtitles", cx);
     cx.spawn(async move |_| match read.await? {
-        Some((_, bytes)) => Ok(serde_json::from_slice(&bytes)?),
-        None => Ok(SubtitleAccount::default()),
+        Some(bytes) if !bytes.is_empty() => Ok(serde_json::from_slice(&bytes)?),
+        _ => Ok(SubtitleAccount::default()),
     })
 }
 fn normalize(value: &str) -> Result<&str> {
@@ -206,11 +242,11 @@ impl Settings {
         let id = target(root, "TMDB");
         self.accounts.saving_tmdb = true;
         self.accounts.tmdb_state = "Saving…".into();
-        let task = if value.is_empty() {
-            cx.delete_credentials(&id)
-        } else {
-            cx.write_credentials(&id, "BlackPearl", value.as_bytes())
-        };
+        let task = save_account(
+            id,
+            (!value.is_empty()).then(|| value.as_bytes().to_vec()),
+            cx,
+        );
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |s, cx| {
@@ -302,13 +338,7 @@ impl Settings {
             let result = match login.await {
                 Err(e) => Err(e),
                 Ok(()) => cx
-                    .update(|cx| {
-                        if remove {
-                            cx.delete_credentials(&id)
-                        } else {
-                            cx.write_credentials(&id, "BlackPearl", &payload)
-                        }
-                    })
+                    .update(|cx| save_account(id, (!remove).then_some(payload), cx))
                     .await
                     .map_err(|_| {
                         anyhow!("Couldn't save the OpenSubtitles account to the system keychain.")

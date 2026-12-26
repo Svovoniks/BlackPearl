@@ -1,5 +1,5 @@
-//! Only the user-installed GPUI build can install updates. The WPF setup
-//! executable and its differential installers belong to a different product.
+//! Only an installed build can update itself. The stable Windows setup uses
+//! the original BlackPearl AppId, including installations in a legacy folder.
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -24,17 +24,99 @@ pub fn installed() -> bool {
     {
         return false;
     }
-    let path = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|b| PathBuf::from(b).join("Programs/BlackPearl-GPUI/blackpearl.exe"))
-    } else if cfg!(target_os = "linux") {
-        std::env::var_os("HOME")
-            .map(|b| PathBuf::from(b).join(".local/opt/BlackPearl-GPUI/blackpearl"))
-    } else {
-        None
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
     };
-    let Some(path) = path else { return false };
-    std::env::current_exe().is_ok_and(|exe| exe == path)
+    installed_path().is_some_and(|path| {
+        let Ok(expected) = path.canonicalize() else {
+            return false;
+        };
+        exe.canonicalize().is_ok_and(|actual| actual == expected)
+    })
+}
+
+#[cfg(windows)]
+fn installed_path() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{
+        Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+        core::w,
+    };
+    let key = if cfg!(feature = "stable-desktop") {
+        w!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{90B3BA58-BBC8-4993-A0EA-25C68D8B1DA6}_is1"
+        )
+    } else {
+        w!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{7689C511-6EAB-413B-904D-BD88E8872C81}_is1"
+        )
+    };
+    let mut buf = vec![0u16; 32768];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: the mutable UTF-16 buffer is valid for the supplied byte count.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+        .ok()
+        .ok()?;
+    }
+    let end = buf.iter().position(|&c| c == 0)?;
+    let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..end]));
+    dir.is_absolute().then(|| dir.join("BlackPearl.exe"))
+}
+
+#[cfg(not(windows))]
+fn installed_path() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    // System-wide .deb installations are managed by APT.
+    let dir = if cfg!(feature = "stable-desktop") {
+        "BlackPearl"
+    } else {
+        "BlackPearl-GPUI"
+    };
+    Some(
+        PathBuf::from(std::env::var_os("HOME")?)
+            .join(".local/opt")
+            .join(dir)
+            .join("blackpearl"),
+    )
+}
+
+// Exercise the packaged executable and the actual decoder ABI without opening a
+// profile, registering tasks, contacting a provider or needing a graphics session.
+pub(crate) fn check_install_requested() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--check-install")])
+}
+
+pub(crate) fn check_install() -> Result<()> {
+    ensure!(
+        cfg!(feature = "stable-desktop") && !cfg!(debug_assertions),
+        "This is a development build."
+    );
+    crate::player::check_player()?;
+    for tool in ["ffmpeg", "ffprobe"] {
+        ensure!(
+            crate::media_tools::command(tool)
+                .arg("-version")
+                .output()?
+                .status
+                .success(),
+            "{tool} failed to start."
+        );
+    }
+    println!("BlackPearl {VERSION}");
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,7 +161,12 @@ fn package(version: &str) -> String {
     } else {
         "linux-x64.run"
     };
-    format!("BlackPearl-GPUI-Setup-{version}-{target}")
+    let name = if cfg!(feature = "stable-desktop") {
+        "BlackPearl"
+    } else {
+        "BlackPearl-GPUI"
+    };
+    format!("{name}-Setup-{version}-{target}")
 }
 fn offer(release: Release, installed: &str) -> Result<Option<Update>> {
     let tag = release.tag_name;
@@ -97,7 +184,7 @@ fn offer(release: Release, installed: &str) -> Result<Option<Update>> {
         .into_iter()
         .find(|a| a.name == name && a.state == "uploaded")
     else {
-        // WPF-only releases are not applicable to this build.
+        // No full installer for this platform and channel.
         return Ok(None);
     };
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
@@ -277,6 +364,16 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "stable-desktop")]
+    fn stable_update_filenames_match_the_release() {
+        let expected = if cfg!(windows) {
+            "BlackPearl-Setup-0.10.0-win-x64.exe"
+        } else {
+            "BlackPearl-Setup-0.10.0-linux-x64.run"
+        };
+        assert_eq!(package("0.10.0"), expected);
+    }
+    #[test]
     fn rejects_other_products_and_unverifiable_installers() -> Result<()> {
         assert!(offer(release(), "0.9.9")?.is_some());
         for installed in ["0.10.0", "1.0.0"] {
@@ -286,7 +383,11 @@ mod tests {
         v.prerelease = true;
         assert!(offer(v, "0.9.9")?.is_none());
         let mut v = release();
-        v.assets[0].name = "BlackPearl-Setup-0.10.0-win-x64.exe".into();
+        v.assets[0].name = if cfg!(feature = "stable-desktop") {
+            package("0.10.0").replacen("BlackPearl-", "BlackPearl-GPUI-", 1)
+        } else {
+            package("0.10.0").replacen("BlackPearl-GPUI-", "BlackPearl-", 1)
+        };
         assert!(offer(v, "0.9.9")?.is_none());
         let mut v = release();
         v.assets[0].digest = None;

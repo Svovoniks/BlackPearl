@@ -1,4 +1,4 @@
-//! Background episode checks and notification actions for the preview profile.
+//! Background episode checks and notification actions for the active profile.
 //! Development launches and library copies never register a task or shortcut.
 //! Actions resolve the displayed token again in SQLite before claiming releases.
 use super::{Action, Engine, EpisodeRef, Outcome, Stop, follow, plugin};
@@ -22,7 +22,17 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-const SCHEME: &str = "blackpearl-gpui-downloads";
+const SCHEME: &str = if cfg!(feature = "stable-desktop") {
+    "blackpearl-downloads"
+} else {
+    "blackpearl-gpui-downloads"
+};
+
+pub(crate) fn is_link(text: &str) -> bool {
+    text.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(SCHEME))
+}
+
 const SHORTCUT: &str = "gpui-follow-desktop";
 const VERSION: &str = "gpui-follow-revision";
 
@@ -250,8 +260,13 @@ fn fingerprint(path: &Path) -> Result<String> {
 fn sync_shortcut(lib: &Library, list: &[Pending], folder: &Path, exe: &Path) -> Result<()> {
     let name = |n: usize| {
         folder.join(format!(
-            "{n} new episode{} - BlackPearl GPUI.{}",
+            "{n} new episode{} - {}.{}",
             if n == 1 { "" } else { "s" },
+            if cfg!(feature = "stable-desktop") {
+                "BlackPearl"
+            } else {
+                "BlackPearl GPUI"
+            },
             platform::EXT
         ))
     };
@@ -461,7 +476,7 @@ impl Engine {
 pub(crate) fn dispatch(root: &Path, command: Invocation) -> Result<bool> {
     ensure!(
         supported(root),
-        "Background episode handling requires the default preview profile."
+        "Background episode handling requires the default profile."
     );
     let lib = Library::open(root)?;
     let engine = Engine {
@@ -537,7 +552,14 @@ mod tests {
     }
 
     #[test]
-    fn deep_links_are_scoped_to_the_preview_profile_and_one_batch() {
+    fn deep_links_are_scoped_to_the_active_profile_and_one_batch() {
+        let other = if cfg!(feature = "stable-desktop") {
+            "blackpearl-gpui-downloads"
+        } else {
+            "blackpearl-downloads"
+        };
+        assert!(is_link(&format!("{SCHEME}:open")));
+        assert!(!is_link(&format!("{other}:open")));
         assert_eq!(
             parse(&format!("{SCHEME}://approve/?token={A}")),
             Some(Invocation::Approve(A.into()))
@@ -548,7 +570,7 @@ mod tests {
         );
         for url in [
             format!("{SCHEME}:approve"),
-            format!("blackpearl-downloads:skip?token={A}"),
+            format!("{other}:skip?token={A}"),
             format!("{SCHEME}:skip?token={A}&token={B}"),
             format!("{SCHEME}:approve?token={A}z"),
             format!("{SCHEME}:desktop?token=bogus"),

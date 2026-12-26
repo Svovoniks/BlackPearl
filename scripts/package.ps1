@@ -1,17 +1,25 @@
 # -Step Files stages the app folder and -Step Installer compiles the full installer from it, so CI can build that
 # installer while scripts/package-updates.ps1 builds the update installers from the same folder.
-param([switch]$SkipPublish, [string]$Version = '', [ValidateSet('All', 'Files', 'Installer')][string]$Step = 'All')
+param([switch]$SkipPublish, [switch]$RustDesktop, [string]$Version = '', [ValidateSet('All', 'Files', 'Installer')][string]$Step = 'All')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     if (!$Version) { $Version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version }
+    if ($RustDesktop -and !$SkipPublish) { throw 'Stage the Rust desktop payload before packaging with -RustDesktop -SkipPublish.' }
     if (!$SkipPublish -and $Step -ne 'Installer') { & ./build.ps1 -Publish }
     $output = Join-Path $root 'artifacts/BlackPearl'
     if (!(Test-Path (Join-Path $output 'BlackPearl.exe'))) { throw 'Publish the app first' }
-    $publishedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $output 'BlackPearl.dll')).ProductVersion.Split('+')[0]
+    $entry = if ($RustDesktop) { 'BlackPearl.exe' } else { 'BlackPearl.dll' }
+    $publishedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $output $entry)).ProductVersion.Split('+')[0]
     if ($publishedVersion -ne $Version) { throw "Published app version $publishedVersion does not match installer version $Version. Publish the correct app first." }
-    if ($Step -ne 'Installer') {
+    if ($RustDesktop) {
+        if (Test-Path (Join-Path $output 'BlackPearl.dll')) { throw 'The Rust stage contains an old WPF build.' }
+        if ($Step -ne 'Installer') {
+            . (Join-Path $PSScriptRoot 'check-stable-install.ps1')
+            Assert-StableInstall $output $Version
+        }
+    } elseif ($Step -ne 'Installer') {
         & ./scripts/copy-native-runtime.ps1 -Destination $output
         Copy-Item 'README.md','THIRD-PARTY-NOTICES.md' $output
         $licenses = Join-Path $output 'licenses'

@@ -68,10 +68,12 @@ Description: $description
  Browse a local media library, play movies and episodes, manage queues
  and watch together in synchronized rooms.
 EOF
-# The original preview used the stable desktop file name. APT should
-# allow an upgrade without requiring the user to remove the preview first.
-if [[ $name == blackpearl ]]; then echo 'Replaces: blackpearl-gpui' >>"$root/DEBIAN/control"; fi
 package="${name}_${version}_amd64.deb"
+# The first local preview used BlackPearl.desktop too. Permit APT to transfer
+# ownership of only that overlapping file, leaving the separate preview intact.
+if [[ $name == blackpearl ]]; then
+    echo 'Replaces: blackpearl-gpui (<= 0.3.194)' >> "$root/DEBIAN/control"
+fi
 dpkg-deb --root-owner-group -Zxz -z3 --build "$root" "$work/$package"
 mv -- "$work/$package" "$out/$package"
 sha256sum "$out/$package"

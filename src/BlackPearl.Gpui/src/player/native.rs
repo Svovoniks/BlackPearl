@@ -327,6 +327,9 @@ fn path_string(path: &Path) -> Result<CString> {
     #[cfg(not(unix))]
     cstring(path.to_str().ok_or("Invalid media path.")?)
 }
+pub(crate) fn check_player() -> anyhow::Result<()> {
+    Api::load().map(drop).map_err(anyhow::Error::msg)
+}
 impl Client {
     fn init(o: &Options) -> Result<Self> {
         static API: OnceLock<Result<Api>> = OnceLock::new();

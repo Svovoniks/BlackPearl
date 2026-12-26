@@ -81,8 +81,17 @@ fn main() {
         check_windows_shaders();
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=../BlackPearl.Desktop/Assets/BlackPearl.ico");
-        embed_resource::compile("app.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("Embed the original BlackPearl icon");
+        let parts = version.split('.').collect::<Vec<_>>();
+        embed_resource::compile(
+            "app.rc",
+            [
+                format!("BP_VERSION={version}"),
+                format!("BP_MAJOR={}", parts[0]),
+                format!("BP_MINOR={}", parts[1]),
+                format!("BP_PATCH={}", parts[2]),
+            ],
+        )
+        .manifest_required()
+        .expect("Embed the original BlackPearl icon");
     }
 }

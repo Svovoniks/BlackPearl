@@ -30,6 +30,7 @@ deb="$work/blackpearl_${version}_amd64.deb"
 
 # Check the system package's dependencies and symlink without root access.
 [[ $(dpkg-deb -f "$deb" Package) == blackpearl && $(dpkg-deb -f "$deb" Version) == "$version" ]]
+[[ $(dpkg-deb -f "$deb" Replaces) == 'blackpearl-gpui (<= 0.3.194)' ]]
 apt-get -s --no-install-recommends install "$deb" >"$work/apt.log" || { cat "$work/apt.log"; exit 1; }
 dpkg-deb -x "$deb" "$work/debian"
 desktop-file-validate "$work/debian/usr/share/applications/BlackPearl.desktop"

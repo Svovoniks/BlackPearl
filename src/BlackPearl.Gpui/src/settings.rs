@@ -28,6 +28,8 @@ mod preferences;
 mod system;
 pub(crate) mod thread;
 mod voice;
+#[cfg(windows)]
+pub(crate) use accounts::host_tmdb_key;
 pub use accounts::{SubtitleAccount, subtitle_account, tmdb_key};
 use controls::*;
 use playback::Rule;

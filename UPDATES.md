@@ -265,10 +265,11 @@ $release | Select-Object tag_name,draft,prerelease
 $release.assets | Select-Object name,size,digest,browser_download_url
 ```
 
-For a local installer build, publish first using the source version, then call
-`./scripts/package.ps1 -SkipPublish`. Both the workflow and package script derive
-the version from `Directory.Build.props`; the package script refuses to package an
-app whose embedded version does not match. Do not call Inno Setup directly.
+For a local installer build, follow the [Rust packaging instructions](src/BlackPearl.Gpui/README.md#building-stable-packages).
+The stable Windows stage uses `./scripts/package.ps1 -SkipPublish -RustDesktop`.
+Both the workflow and package script use `Directory.Build.props`. The package
+script verifies the executable version and runs the media checks before packaging.
+Do not call Inno Setup directly.
 
 If a run fails before publication, inspect its logs and fix the failure. A draft
 release is not shipped. If a failure leaves a draft behind, finish that draft only
@@ -423,35 +424,35 @@ The logger keeps four files of up to 5 MiB each and writes asynchronously.
 
 ## Build and updater behavior
 
-GitHub Actions runs the checks on pull requests, split across three runners: the
-desktop suites, and the two halves of the full smoke suite (`--part 1` and
-`--part 2`), the first with the shipping script checks (`scripts/ship-checks.ps1`).
-Both the workflow and `ship.ps1` take the list from `scripts/release-checks.ps1`. A pull request from this repository whose version is above the latest
-release also builds the Windows x64 app and installers on a fourth runner, from the
-head commit. Its artifact, `BlackPearl-windows-VERSION-after-LATEST`, names the
-latest release its update installers were built against and is kept for 14 days.
-A version tag publishes that artifact when a passing pull request run has the
-tag's tree and the same latest release; otherwise it builds the installers itself,
-and runs the checks too unless a pull request run already passed them on the same
-tree. Manual runs always package, and check unless a pull request run already
-passed on the same tree. Pushes to `master` only restore and build
-whatever the build caches lack, since pull requests can read master's caches but
-not each other's.
+The three .NET compatibility lanes run the desktop and smoke suites in
+`scripts/release-checks.ps1`. The Linux job also runs Rust tests, exercises
+libmpv and tests the original room service and desktop interoperability.
+A release pull request builds both platforms from the head commit. The Windows
+job tests Rust, stages the native media components and uses the original Inno
+Setup identity for full and differential updates. An upgrade from the latest
+stable release must reproduce the staged files and pass the media checks.
+The Linux job verifies the Debian and per-user installers in temporary folders.
+
+The artifacts `BlackPearl-desktop-VERSION-after-LATEST` and its `-linux` companion
+are retained for 14 days. A tag uses both artifacts from a passing pull request
+with the same tree and previous release, or rebuilds them together.
 
 Push a version tag such as `v0.2.1` to publish a GitHub Release. Tags must use
 `vMAJOR.MINOR.PATCH`; the same version is embedded in the application and installer.
 The workflow uploads `BlackPearl-Setup-VERSION-win-x64.exe`, the file list
 `BlackPearl-files-VERSION-win-x64.txt` (SHA-256, size and path of every installed
 file), update installers `BlackPearl-Update-FROM-to-VERSION-win-x64.exe` from
-each of the 20 previous stable releases, the room service build
+each of the 20 previous stable releases, the Linux desktop packages
+`blackpearl_VERSION_amd64.deb` and `BlackPearl-Setup-VERSION-linux-x64.run`, the room service build
 `BlackPearl-Server-VERSION-linux-x64.tar.gz` that room servers update themselves
 from (deploy/README.md, "Automatic updates"), and `SHA256SUMS.txt` covering all of
 them. Only tagged builds publish releases. Do not replace an existing release
 with different bytes; publish a new version instead.
 
 An update installer holds only the files that differ from release FROM, plus
-deletions of files the new version dropped, so an update usually downloads a few
-megabytes instead of the whole app with its .NET runtime, VLC and models.
+deletions of files the new version dropped. The transition from WPF to Rust
+replaces the playback engine and most binaries. Expect a larger download
+than a typical patch.
 `scripts/package-updates.ps1` builds them on CI from the earlier releases'
 published file lists. The most recent release, and up to three releases from
 before file lists were published, are instead installed from their published
@@ -468,7 +469,19 @@ folder under `artifacts/`: file lists, a direct update started while the app
 is still closing, refusals, a two-step chain run the way the app runs it, and
 uninstalling.
 
-The Windows app checks GitHub's latest stable release 15 seconds after startup
+## Installed desktop updates
+
+The Rust desktop uses the full installer for subsequent updates. It verifies
+the download size and SHA-256 digest before launching it. On Windows, the
+app must match the registered installation. On Linux, the per-user installer
+updates the program under `~/.local/opt/BlackPearl`. APT manages Debian
+package installations. Windows and per-user Linux installations check
+GitHub 15 seconds after launch and every six hours when automatic checks are
+enabled. Development and custom-profile launches disable self-updates.
+
+### Updating from the original Windows app
+
+The WPF app checks GitHub's latest stable release 15 seconds after startup
 and every six hours. Settings offers **Check for updates** and a saved preference
 to disable automatic checks. Checks do not install anything. A newer release
 shows an update card; **Later** hides that version until a manual check or a

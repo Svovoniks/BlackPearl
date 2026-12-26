@@ -3,9 +3,13 @@ use super::{Action, Command, Path, Result, env};
 use std::{cell::Cell, os::windows::process::CommandExt, ptr};
 
 pub(super) fn register(exe: &Path, wanted: bool) -> Result<()> {
-    // Separate from the installed WPF app, even on a PC running both.
+    // Preserve the sign-in registration owned by the BlackPearl installer.
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    let name = "BlackPearl GPUI phone access";
+    let name = if cfg!(feature = "stable-desktop") {
+        "BlackPearl phone access"
+    } else {
+        "BlackPearl GPUI phone access"
+    };
     let windows =
         env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("No Windows directory"))?;
     let program = Path::new(&windows).join(r"System32\reg.exe");
@@ -216,7 +220,12 @@ impl Tray {
         // top-level window receives session-end and Explorer restart messages.
         unsafe {
             let module = GetModuleHandleW(ptr::null());
-            let name = wide("BlackPearl-GPUI-PhoneHost");
+            // Inno Setup requests shutdown by window title before replacing the executable.
+            let name = wide(if cfg!(feature = "stable-desktop") {
+                "BlackPearl phone access"
+            } else {
+                "BlackPearl-GPUI-PhoneHost"
+            });
             let class = Class {
                 style: 0,
                 procedure: callback,
