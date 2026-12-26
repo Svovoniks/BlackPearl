@@ -453,7 +453,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Confirmation, Library, Link, Path, Removal, Result};
 
     #[test]
     fn bulk_removal_spells_out_tracking_and_offline_scope_and_defaults_to_cancel() {
