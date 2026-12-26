@@ -16,7 +16,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
-use tempfile::NamedTempFile;
 use url::Url;
 
 pub(super) fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -689,7 +688,8 @@ fn save(
                 return Ok(file);
             }
         }
-        let mut temp = NamedTempFile::new_in(dir)?;
+        // Keep the temporary side of the rename out of the media scan too.
+        let mut temp = tempfile::Builder::new().suffix(".tmp").tempfile_in(dir)?;
         temp.write_all(data)?;
         for number in 1..=10000 {
             let count = if number == 1 {

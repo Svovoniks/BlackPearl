@@ -138,6 +138,35 @@ fn recursive_events_debounce_and_follow_new_folder_settings() -> Result<()> {
 }
 
 #[test]
+fn exporting_and_replacing_a_sidecar_does_not_rescan_the_library() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Library::open(&dir.path().join("profile"))?;
+    let media = dir.path().join("media");
+    fs::create_dir(&media)?;
+    let video = media.join("Harbor.mkv");
+    fs::write(&video, [])?;
+    db.set_folders(&[folder(&media)])?;
+    let (watch, requests) =
+        FolderWatch::spawn(db, Duration::from_millis(100), Duration::from_secs(30));
+    watch.request_scan();
+    received(&requests);
+    let mut item = MediaItem {
+        path: video.display().to_string(),
+        title: "Harbor".into(),
+        ..Default::default()
+    };
+    item.export_nfo()?;
+    quiet(&requests);
+    item.title.push_str(" 2");
+    item.export_nfo()?;
+    quiet(&requests);
+    assert!(fs::read_to_string(video.with_extension("nfo"))?.contains("Harbor 2"));
+    fs::rename(video, media.join("Harbor 2.mkv"))?;
+    received(&requests);
+    Ok(())
+}
+
+#[test]
 fn returning_root_catches_up_then_resumes_native_notifications() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Library::open(&dir.path().join("profile"))?;

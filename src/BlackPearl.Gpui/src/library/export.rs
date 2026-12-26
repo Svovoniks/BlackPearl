@@ -7,7 +7,6 @@ use std::{
     fs,
     io::{Read, Write},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Default)]
 struct Fields {
@@ -140,7 +139,11 @@ impl Fields {
         if previous == xml {
             return Ok(());
         }
-        let mut pending = NamedTempFile::new_in(path.parent().context("Missing video directory")?)?;
+        // A rename from a path of unknown type looks like a moved directory
+        // to the folder watcher. Both sides of this rename are sidecars.
+        let mut pending = tempfile::Builder::new()
+            .suffix(".tmp")
+            .tempfile_in(path.parent().context("Missing video directory")?)?;
         pending.write_all(xml.as_bytes())?;
         pending.as_file().sync_all()?;
         if exists {
