@@ -1063,3 +1063,37 @@ fn anime_alias_recovers_an_unmatched_show_without_changing_other_libraries() -> 
     assert_eq!(title.id, 9);
     Ok(())
 }
+
+#[test]
+fn manual_movie_match_keeps_watched_placeholder() -> Result<()> {
+    let f = Fixture::new()?;
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["tmdb"]}"#)?;
+    let mut p = Providers::new(&f.library, Stop::default(), String::new(), false)?;
+    p.net.offline(
+        true,
+        [(
+            "/3/movie/12",
+            json!({"id":12,"title":"Test film","release_date":"2024-02-01","overview":"New plot."}),
+        )],
+    );
+    let title = Title {
+        name: "Test film".into(),
+        id: 12,
+        provider: "tmdb",
+        ..Default::default()
+    };
+    let mut add = Add::new(title.clone(), None, p.options.clone());
+    add.seen = true;
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    let before = f.library.all()?.remove(0);
+    assert!(before.is_virtual && before.watched);
+    let group = Snapshot::all(&f.library, &p.options, Some(&before), false)?.remove(0);
+    fix(&p, &f.library, &group, &title)?;
+    let (items, tracked) = f.library.all_with_tracking()?;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].watched && items[0].is_virtual);
+    assert_eq!(items[0].overview.as_deref(), Some("New plot."));
+    assert!(tracked.contains_key(&before.id));
+    Ok(())
+}

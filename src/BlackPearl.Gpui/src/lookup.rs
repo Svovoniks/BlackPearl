@@ -394,7 +394,19 @@ impl Lookup {
     }
 
     fn key(&self, cx: &Context<Self>) -> Task<Result<String>> {
-        settings::tmdb_key(&self.root, cx)
+        let library = self.library.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            // Public providers don't need a keychain service. Keep errors
+            // visible when TMDB is enabled so we never silently switch keys.
+            let options = cx
+                .background_spawn(async move { providers::Options::load(&library) })
+                .await?;
+            if !options.order().contains(&"tmdb") {
+                return Ok(String::new());
+            }
+            cx.update(|cx| settings::tmdb_key(&root, cx)).await
+        })
     }
     fn search(&mut self, debounce: bool, cx: &mut Context<Self>) {
         if self.pending == Pending::Save {

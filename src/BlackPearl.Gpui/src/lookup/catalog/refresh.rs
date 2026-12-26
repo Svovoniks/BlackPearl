@@ -123,7 +123,9 @@ pub(in crate::lookup) fn fix(
         }
         let mut updated=Vec::new();
         for entry in &group.entries {
-            if entry.is_virtual && !t.tv && !entry.metadata_locked {
+            // Only a show changing to a film loses episode placeholders.
+            // A tracked movie is itself virtual and carries its watch history.
+            if entry.is_virtual && entry.series.is_some() && !t.tv && !entry.metadata_locked {
                 store::remove(tx,&entry.id,true)?;
                 continue;
             }
