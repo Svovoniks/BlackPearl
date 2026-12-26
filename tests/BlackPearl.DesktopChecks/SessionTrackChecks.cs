@@ -60,10 +60,13 @@ static class SessionTrackChecks
 
     static int TrackId(Media media, TrackType type, string language) => media.Tracks.Single(t => t.TrackType == type && t.Language == language).Id;
 
+    // Dummy output alone still selects D3D11VA. Rapid episode switches can
+    // unload D3D11 while the decoder is using it. Set software decoding on
+    // each player because an engine option alone leaves that decoder active.
     static async Task Local(string video)
     {
         using var engine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-        using var player = new MediaPlayer(engine);
+        using var player = new MediaPlayer(engine) { EnableHardwareDecoding = false };
         var window = new MainWindow();
         try
         {
@@ -150,7 +153,8 @@ static class SessionTrackChecks
             host.Send(new("admit", Target: guest.Identity!.Peer)); await guest.DirectControlsReady.WaitAsync(TimeSpan.FromSeconds(25));
             using var hostEngine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
             using var guestEngine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-            using var hostPlayer = new MediaPlayer(hostEngine); using var guestPlayer = new MediaPlayer(guestEngine);
+            using var hostPlayer = new MediaPlayer(hostEngine) { EnableHardwareDecoding = false };
+            using var guestPlayer = new MediaPlayer(guestEngine) { EnableHardwareDecoding = false };
             var hostWindow = new MainWindow(); var guestWindow = new MainWindow();
             try
             {
