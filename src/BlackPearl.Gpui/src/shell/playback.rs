@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     library::store::PlaybackProgress,
-    player::{QueueData, QueueRequest, QueueRow},
+    player::{Autoplay, EndActions, QueueData, QueueRequest, QueueRow},
     queues::{self, QueueSelection},
 };
 use std::collections::HashMap;
@@ -37,13 +37,15 @@ pub(super) struct Playback {
     pub ids: Vec<String>,
     pub index: Option<usize>,
     pub queue: bool,
+    play_all: bool,
     pub current: Option<MediaItem>,
     pub title: Option<String>,
     pub room: bool,
     shuffle: bool,
     loop_all: bool,
     pub(super) order: ShuffleOrder,
-    progress: PlaybackProgress,
+    show_order: ShuffleOrder,
+    pub(super) progress: PlaybackProgress,
 }
 
 fn playable(item: &MediaItem) -> bool {
@@ -106,6 +108,29 @@ fn season_queue(item: &MediaItem, items: &[MediaItem]) -> Option<QueueSelection>
 }
 
 impl Playback {
+    fn refresh_current(&mut self, items: &[MediaItem]) {
+        let Some(playing) = &mut self.current else {
+            return;
+        };
+        if let Some(row) = items.iter().find(|m| m.id == playing.id) {
+            // A file opened externally can be matched to a different library
+            // path. Preserve the decoder's source and original resume point.
+            *playing = MediaItem {
+                path: playing.path.clone(),
+                available: playing.available,
+                is_virtual: playing.is_virtual,
+                watched: playing.watched,
+                position_ms: playing.position_ms,
+                last_played: playing.last_played,
+                ..row.clone()
+            };
+        }
+        if !self.queue && !self.play_all {
+            self.ids = siblings(playing, items);
+            self.index = self.ids.iter().position(|id| id == &playing.id);
+        }
+    }
+
     fn destination(&self) -> Destination {
         if self.room {
             Destination::Room
@@ -114,16 +139,50 @@ impl Playback {
         }
     }
 
+    fn queue_loaded(&self) -> bool {
+        self.queue || self.play_all
+    }
+
+    fn current_row(&self) -> Option<usize> {
+        let playing = self.current.as_ref()?;
+        self.index.filter(|&i| self.ids.get(i) == Some(&playing.id))
+    }
+
     fn neighbor(&mut self, direction: i32, by_id: &HashMap<&str, &MediaItem>) -> Option<usize> {
+        self.step(direction, by_id, None, self.loop_all)
+    }
+
+    // A saved queue and a show's own episodes have independent cursors and
+    // shuffle histories. Looking up Finish must not consume a queue pick.
+    fn step(
+        &mut self,
+        direction: i32,
+        by_id: &HashMap<&str, &MediaItem>,
+        episodes: Option<&[String]>,
+        wrap: bool,
+    ) -> Option<usize> {
+        let queue = self.queue_loaded() && episodes.is_none();
+        let ids = episodes.unwrap_or(&self.ids);
+        let index = if let Some(episodes) = episodes {
+            let playing = self.current.as_ref()?;
+            Some(episodes.iter().position(|id| id == &playing.id)?)
+        } else {
+            self.index
+        };
         let available = |id: &str| by_id.get(id).is_some_and(|m| playable(m));
-        let regular = |id: &str| available(id) && (self.queue || by_id[id].season != Some(0));
+        let regular = |id: &str| available(id) && (queue || by_id[id].season != Some(0));
         if self.shuffle
             && let Some(item) = &self.current
         {
-            let scope = if self.queue { "queue" } else { "show" };
+            let (scope, order) = if queue {
+                ("queue".to_owned(), &mut self.order)
+            } else {
+                (item.show_key(), &mut self.show_order)
+            };
+            let current = index.and_then(|i| ids.get(i)).map_or("", String::as_str);
             // Specials remain selectable in the episode list. A random round
             // uses regular episodes from all seasons whenever any are available.
-            let have_regular = !self.queue && self.ids.iter().any(|id| regular(id));
+            let have_regular = !queue && ids.iter().any(|id| id != current && regular(id));
             let eligible = |id: &str| {
                 if have_regular {
                     regular(id)
@@ -132,28 +191,91 @@ impl Playback {
                 }
             };
             let id = if direction == 1 {
-                self.order
-                    .next(scope, &item.id, &self.ids, self.loop_all, eligible)
+                order.next(&scope, current, ids, wrap, eligible)
             } else {
-                self.order.previous(scope, &item.id, &self.ids, eligible)
+                order.previous(&scope, current, ids, eligible)
             }?;
-            return self.ids.iter().position(|s| s == &id);
+            return ids.iter().position(|s| s == &id);
         }
-        queues::step(&self.ids, self.index, direction, available).or_else(|| {
-            if !self.loop_all {
+        queues::step(ids, index, direction, available).or_else(|| {
+            if !wrap {
                 return None;
             }
-            let start = if direction > 0 {
-                None
-            } else {
-                Some(self.ids.len())
-            };
+            let start = if direction > 0 { None } else { Some(ids.len()) };
             // Loop all with a single video replays immediately. It must not
             // offer itself on an up-next card or enable a redundant Next.
-            queues::step(&self.ids, start, direction, regular)
-                .or_else(|| queues::step(&self.ids, start, direction, available))
-                .filter(|&i| Some(i) != self.index)
+            queues::step(ids, start, direction, regular)
+                .or_else(|| queues::step(ids, start, direction, available))
+                .filter(|&i| Some(i) != index)
         })
+    }
+
+    fn controls(
+        &mut self,
+        items: &[MediaItem],
+        by_id: &HashMap<&str, &MediaItem>,
+        host: bool,
+    ) -> (bool, bool, EndActions) {
+        if self.room && !host {
+            return Default::default();
+        }
+        let previous = self.neighbor(-1, by_id).is_some();
+        let next = self.neighbor(1, by_id);
+        (
+            previous,
+            next.is_some(),
+            self.end_actions(items, by_id, next),
+        )
+    }
+
+    fn end_actions(
+        &mut self,
+        items: &[MediaItem],
+        by_id: &HashMap<&str, &MediaItem>,
+        next: Option<usize>,
+    ) -> EndActions {
+        let Some(playing) = &self.current else {
+            return EndActions::default();
+        };
+        let from_queue = self.queue_loaded() && self.current_row().is_some();
+        let episodes = self.queue_loaded().then(|| siblings(playing, items));
+        if !self.queue_loaded() && self.current_row().is_none() {
+            return EndActions::default();
+        }
+        // An explicit Finish never wraps to the first episode. Shuffle with
+        // Loop all starts a fresh round, just as it does for a manual Next.
+        let following = self.step(1, by_id, episodes.as_deref(), self.shuffle && self.loop_all);
+        let next_episode = following.map(|i| episodes.as_deref().unwrap_or(&self.ids)[i].clone());
+        let autoplay = if from_queue && next.is_some() {
+            Autoplay::Queue
+        } else if from_queue && self.loop_all && !self.shuffle {
+            // The only playable row in a looping queue replays immediately.
+            Autoplay::Stop
+        } else {
+            let upcoming = if following.is_none() && self.loop_all && !self.shuffle {
+                self.step(1, by_id, episodes.as_deref(), true)
+            } else {
+                following
+            };
+            let ids = episodes.as_deref().unwrap_or(&self.ids);
+            match upcoming.and_then(|i| by_id.get(ids[i].as_str())) {
+                Some(m) => Autoplay::Episode {
+                    id: m.id.clone(),
+                    title: m.shown_title().to_owned(),
+                    episode: if let Some(season) = m.season {
+                        format!("Season {season} · {}", m.episode_display_title())
+                    } else {
+                        m.episode_display_title()
+                    },
+                    art: m.artwork().map(PathBuf::from),
+                },
+                None => Autoplay::Stop,
+            }
+        };
+        EndActions {
+            next_episode,
+            autoplay,
+        }
     }
 }
 
@@ -371,16 +493,21 @@ impl Shell {
         {
             self.rooms.update(cx, |r, cx| r.leave(cx));
         }
+        self.playback.play_all = matches!(list, Some((_, _, false)));
         if let Some((ids, index, queue)) = list {
             self.playback.ids = ids;
             self.playback.index = Some(index);
             self.playback.queue = queue;
+        } else if self.playback.queue {
+            // A library selection leaves a loaded queue available to Next,
+            // but only playing a row lets it take over at the end of a file.
+            self.playback.index = None;
         } else {
             self.playback.ids = siblings(&m, &self.items);
             self.playback.index = self.playback.ids.iter().position(|i| i == &id);
-            self.playback.queue = false;
         }
         self.playback.order.reset();
+        self.playback.show_order.reset();
         self.start_item(m, restart, destination, window, cx);
     }
 
@@ -390,6 +517,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.playback.play_all = false;
+        self.playback.show_order.reset();
         self.start_item(item, false, Destination::Local, window, cx);
     }
 
@@ -482,31 +611,19 @@ impl Shell {
         self.update_controls(cx);
     }
 
+    pub(super) fn refresh_playing_item(&mut self, cx: &mut Context<Self>) {
+        if self.playback.current.is_some() {
+            self.playback.refresh_current(&self.items);
+            self.update_controls(cx);
+        }
+    }
+
     pub(super) fn update_controls(&mut self, cx: &mut Context<Self>) {
         let room = self.playback.room;
         let control = !room || self.rooms.read(cx).can_control();
         let host = room && self.rooms.read(cx).is_host();
-        let can_step = !room || self.rooms.read(cx).streaming();
         let by_id: HashMap<_, _> = self.items.iter().map(|m| (m.id.as_str(), m)).collect();
-        let previous = can_step && self.playback.neighbor(-1, &by_id).is_some();
-        let next = if can_step {
-            self.playback.neighbor(1, &by_id)
-        } else {
-            None
-        };
-        let upcoming = next
-            .and_then(|i| self.item(&self.playback.ids[i]))
-            .map(|m| {
-                (
-                    m.shown_title().to_owned(),
-                    if let Some(season) = m.season {
-                        format!("Season {season} · {}", m.episode_display_title())
-                    } else {
-                        m.episode_display_title()
-                    },
-                    m.artwork().map(PathBuf::from),
-                )
-            });
+        let (previous, next, end_actions) = self.playback.controls(&self.items, &by_id, host);
         let state = &self.playback;
         let series = state
             .current
@@ -517,9 +634,7 @@ impl Shell {
                     && (m.is_music() || (m.episode.is_some() && m.season.is_some()))
             })
             .and_then(|m| m.series.clone());
-        let current = state
-            .index
-            .filter(|&i| state.ids.get(i) == state.current.as_ref().map(|m| &m.id));
+        let current = state.current_row();
         let rows: Vec<QueueRow> = state
             .ids
             .iter()
@@ -590,9 +705,9 @@ impl Shell {
                     .is_some_and(|m| !m.is_extra && !m.is_virtual && !m.is_music()),
                 cx,
             );
-            p.set_playback_context(previous, next.is_some(), room, cx);
+            p.set_playback_context(previous, next, room, cx);
             p.set_room_permissions(control, host, cx);
-            p.set_up_next(upcoming, cx);
+            p.set_end_actions(end_actions, cx);
         });
         self.room_status(cx);
         self.queues.update(cx, |q, cx| {
@@ -672,7 +787,11 @@ impl Shell {
             return false;
         };
         if self.playback.shuffle && direction < 0 {
-            self.playback.order.going_back(&item.id);
+            if self.playback.queue_loaded() {
+                self.playback.order.going_back(&item.id);
+            } else {
+                self.playback.show_order.going_back(&item.id);
+            }
         }
         self.playback.index = Some(index);
         self.start_item(item, true, self.playback.destination(), window, cx);
@@ -782,6 +901,7 @@ impl Shell {
                 };
                 let state = &mut self.playback;
                 state.queue = !off;
+                state.play_all = false;
                 state.ids = ids;
                 state.index = index;
                 state.order.reset();
@@ -814,8 +934,28 @@ impl Shell {
                 window.remove_window();
             }
             Completed => self.save_playback(true, cx),
+            RoomEnded(duration) => {
+                if self.playback.room {
+                    self.rooms
+                        .update(cx, |r, cx| r.playback_ended(*duration, cx));
+                }
+            }
             Ended => {
-                self.advance(1, window, cx);
+                if self.playback.queue_loaded() && self.playback.current_row().is_some() {
+                    self.advance(1, window, cx);
+                }
+            }
+            FollowEpisode(id) => {
+                if (!self.playback.room || self.rooms.read(cx).streaming())
+                    && let Some(item) = self.item(id).filter(|m| playable(m)).cloned()
+                {
+                    // The saved queue remains loaded at its previous position.
+                    // Only stepping or playing a row moves that cursor.
+                    if !self.playback.queue_loaded() {
+                        self.playback.index = self.playback.ids.iter().position(|i| i == id);
+                    }
+                    self.start_item(item, false, self.playback.destination(), window, cx);
+                }
             }
             QueueRequest(request) => self.queue_request(request, window, cx),
             RoomLibrary => {
@@ -866,6 +1006,7 @@ impl Shell {
             Shuffle(value) => {
                 self.playback.shuffle = *value;
                 self.playback.order.reset();
+                self.playback.show_order.reset();
                 self.update_controls(cx);
             }
             Loop(mode) => {
@@ -973,10 +1114,18 @@ impl Shell {
                     return;
                 }
                 let local = self.items.iter().find(|m| m.path == *source).cloned();
-                if local.is_none() {
+                if let Some(item) = &local {
+                    // The host may also resume a saved room session or play
+                    // an item requested from their shared library.
+                    if !self.playback.queue_loaded() {
+                        self.playback.ids = siblings(item, &self.items);
+                        self.playback.index = self.playback.ids.iter().position(|i| i == &item.id);
+                    }
+                } else {
                     self.playback.ids.clear();
                     self.playback.index = None;
                     self.playback.queue = false;
+                    self.playback.play_all = false;
                 }
                 self.start_player(
                     source.clone(),
@@ -1013,7 +1162,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        Destination, MediaItem, Playback, QueueSelection, Selection, season_queue, siblings,
+        Autoplay, Destination, MediaItem, Playback, QueueSelection, Selection, season_queue,
+        siblings,
     };
 
     #[test]
@@ -1067,6 +1217,151 @@ mod tests {
             available: true,
             ..Default::default()
         }
+    }
+
+    fn movie(id: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            path: format!("{id}.mkv"),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finish_and_queue_stepping_have_independent_targets_locally_and_in_rooms() {
+        let items = [episode("e1", 1), episode("e2", 2), movie("a"), movie("b")];
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        for room in [false, true] {
+            let mut playback = Playback {
+                queue: true,
+                ids: vec!["a".into(), "b".into()],
+                current: Some(items[2].clone()),
+                index: Some(0),
+                room,
+                ..Default::default()
+            };
+            // Finish marks the movie watched while manual Next and EOF
+            // still continue to the second movie.
+            let (_, next, actions) = playback.controls(&items, &by_id, room);
+            assert!(next);
+            assert_eq!(actions.next_episode, None);
+            assert!(matches!(actions.autoplay, Autoplay::Queue));
+
+            // Switching queues doesn't start one. Next can start row zero.
+            playback.current = Some(items[0].clone());
+            for cursor in [None, Some(0)] {
+                playback.index = cursor;
+                let (_, next, actions) = playback.controls(&items, &by_id, room);
+                assert!(next);
+                assert_eq!(actions.next_episode.as_deref(), Some("e2"));
+                assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "e2"));
+            }
+
+            playback.ids[0] = "e1".into();
+            let (_, next, actions) = playback.controls(&items, &by_id, room);
+            assert!(next);
+            assert_eq!(actions.next_episode.as_deref(), Some("e2"));
+            assert!(matches!(actions.autoplay, Autoplay::Queue));
+
+            // An unavailable tail is the end of the queue. The countdown
+            // and Play now must identify an episode outside it.
+            playback.ids[1] = "missing".into();
+            let (_, next, actions) = playback.controls(&items, &by_id, room);
+            assert!(!next);
+            assert_eq!(actions.next_episode.as_deref(), Some("e2"));
+            assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "e2"));
+            if room {
+                assert_eq!(playback.destination(), Destination::Room);
+                let (previous, next, actions) = playback.controls(&items, &by_id, false);
+                assert!(!previous && !next);
+                assert_eq!(actions.next_episode, None);
+                assert!(matches!(actions.autoplay, Autoplay::Stop));
+            }
+        }
+    }
+
+    #[test]
+    fn a_detached_movie_never_starts_the_queue_even_when_shuffled() {
+        let items = [movie("a"), movie("b")];
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut playback = Playback {
+            queue: true,
+            ids: vec!["b".into()],
+            current: Some(items[0].clone()),
+            ..Default::default()
+        };
+        for shuffle in [false, true] {
+            playback.shuffle = shuffle;
+            let (_, next, actions) = playback.controls(&items, &by_id, false);
+            assert!(next);
+            assert_eq!(playback.neighbor(1, &by_id), Some(0));
+            assert_eq!(actions.next_episode, None);
+            assert!(matches!(actions.autoplay, Autoplay::Stop));
+        }
+    }
+
+    #[test]
+    fn queue_and_episode_shuffle_keep_their_own_history_and_loop_scope() {
+        let items = [episode("e1", 1), episode("e2", 2), movie("film")];
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut playback = Playback {
+            queue: true,
+            ids: vec!["film".into(), "e1".into()],
+            current: Some(items[2].clone()),
+            index: Some(0),
+            shuffle: true,
+            ..Default::default()
+        };
+        let (_, next, actions) = playback.controls(&items, &by_id, false);
+        assert!(next && actions.next_episode.is_none());
+        playback.current = Some(items[0].clone());
+        playback.index = Some(1);
+        for _ in 0..2 {
+            let (previous, next, actions) = playback.controls(&items, &by_id, false);
+            assert!(previous && !next);
+            assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "e2"));
+        }
+        playback.loop_all = true;
+        let (_, next, actions) = playback.controls(&items, &by_id, false);
+        assert!(next && matches!(actions.autoplay, Autoplay::Queue));
+        assert_eq!(actions.next_episode.as_deref(), Some("e2"));
+        playback.queue = false;
+        playback.shuffle = false;
+        playback.current = Some(items[1].clone());
+        playback.refresh_current(&items);
+        let (_, _, actions) = playback.controls(&items, &by_id, false);
+        assert_eq!(actions.next_episode, None);
+        assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "e1"));
+    }
+
+    #[test]
+    fn metadata_refresh_matches_the_show_without_changing_the_source_or_progress_checkpoint() {
+        let mut items = [episode("e1", 1), episode("e2", 2)];
+        for item in &mut items {
+            item.show_id = Some("matched".into());
+            item.watched = true;
+        }
+        let mut playback = Playback {
+            current: Some(MediaItem {
+                position_ms: 15000,
+                last_played: 10,
+                path: "other-copy.mp4".into(),
+                ..movie("e1")
+            }),
+            ..Default::default()
+        };
+        playback.refresh_current(&items);
+        let current = playback.current.as_ref().unwrap();
+        assert_eq!(current.show_id.as_deref(), Some("matched"));
+        assert_eq!(current.path, "other-copy.mp4");
+        assert_eq!(
+            (current.watched, current.position_ms, current.last_played),
+            (false, 15000, 10)
+        );
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let (_, _, actions) = playback.controls(&items, &by_id, false);
+        assert_eq!(actions.next_episode.as_deref(), Some("e2"));
     }
 
     #[test]

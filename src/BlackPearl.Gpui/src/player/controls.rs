@@ -169,7 +169,7 @@ impl Player {
             Action::Menu(Menu::More) => "More",
             Action::CancelNext => "Stay on this episode (Esc)",
             Action::PlayNow => "Play the next episode now",
-            Action::Finish if self.has_next => "Next episode",
+            Action::Finish if self.end_actions.next_episode.is_some() => "Next episode",
             Action::Finish if self.queue.data.series.is_some() => "Mark this episode as watched",
             Action::Finish => "Mark this movie as watched",
             Action::Copy => "Copy room code",
@@ -586,7 +586,7 @@ impl Player {
                             self.button(Action::Finish, cx)
                                 .px(px(9.))
                                 .bg(rgba(LINE))
-                                .child(if self.has_next {
+                                .child(if self.end_actions.next_episode.is_some() {
                                     "Next episode →"
                                 } else {
                                     "Finish ✓"
@@ -1165,7 +1165,15 @@ impl Player {
     }
 
     fn up_next(&self, layout: Layout, pip: bool, cx: &Context<Self>) -> Div {
-        let (Some(start), Some((title, episode, art))) = (self.countdown, self.next.as_ref())
+        let (
+            Some(start),
+            Autoplay::Episode {
+                title,
+                episode,
+                art,
+                ..
+            },
+        ) = (self.countdown, &self.end_actions.autoplay)
         else {
             return div();
         };

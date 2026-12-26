@@ -49,6 +49,8 @@ pub enum PlayerEvent {
     CloseWindow,
     Stopped,
     Ended,
+    FollowEpisode(String),
+    RoomEnded(i64),
     Completed,
     QueueRequest(QueueRequest),
     RoomLibrary,
@@ -89,6 +91,28 @@ pub enum PlayerEvent {
     LeaveRoom,
     CopyInvite,
     SharedControls(bool),
+}
+
+// The Finish button and automatic playback can lead to different files.
+// A countdown carries the precise episode shown on its card, even when the
+// queue menu contains a different list.
+#[derive(Default)]
+pub(crate) struct EndActions {
+    pub next_episode: Option<String>,
+    pub autoplay: Autoplay,
+}
+
+#[derive(Default)]
+pub(crate) enum Autoplay {
+    #[default]
+    Stop,
+    Queue,
+    Episode {
+        id: String,
+        title: String,
+        episode: String,
+        art: Option<PathBuf>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -219,7 +243,7 @@ pub struct Player {
     can_control: bool,
     is_host: bool,
     shared_controls: bool,
-    next: Option<(String, String, Option<PathBuf>)>,
+    end_actions: EndActions,
     countdown: Option<Instant>,
     handled_end: bool,
     menu: Option<Menu>,
@@ -329,7 +353,7 @@ impl Player {
             can_control: true,
             is_host: true,
             shared_controls: false,
-            next: None,
+            end_actions: EndActions::default(),
             countdown: None,
             handled_end: false,
             menu: None,
@@ -467,6 +491,7 @@ impl Player {
         self.music = None;
         self.queue = Default::default();
         self.episode_action = false;
+        self.end_actions = EndActions::default();
         self.show_key = None;
         self.room = Default::default();
         self.menu = None;
@@ -485,7 +510,6 @@ impl Player {
         self.clear_session(cx);
         self.media.clear();
         self.close_pip(cx);
-        self.next = None;
         self.repeat = Repeat::Off;
         self.shuffle = false;
         cx.notify();
@@ -537,17 +561,28 @@ impl Player {
         }
         cx.notify();
     }
-    pub fn set_up_next(
-        &mut self,
-        next: Option<(String, String, Option<PathBuf>)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.next = next;
-        if self.next.is_none() {
+    pub(crate) fn set_end_actions(&mut self, actions: EndActions, cx: &mut Context<Self>) {
+        if !matches!(
+            (&self.end_actions.autoplay, &actions.autoplay),
+            (Autoplay::Episode { id: old, .. }, Autoplay::Episode { id, .. }) if old == id
+        ) {
             self.countdown = None;
+            self.countdown_paused = false;
         }
+        self.end_actions = actions;
         cx.notify();
     }
+
+    fn play_up_next(&mut self, cx: &mut Context<Self>) {
+        if self.countdown.take().is_some()
+            && self.is_host
+            && let Autoplay::Episode { id, .. } = &self.end_actions.autoplay
+        {
+            self.countdown_paused = false;
+            cx.emit(PlayerEvent::FollowEpisode(id.clone()));
+        }
+    }
+
     pub fn set_show_key(&mut self, key: Option<String>, _: &mut Context<Self>) {
         self.show_key = key;
     }
@@ -866,22 +901,29 @@ impl Player {
                 self.handled_end = true;
                 if self.is_host {
                     cx.emit(PlayerEvent::Completed);
+                    let autoplay = &self.end_actions.autoplay;
                     if self.repeat == Repeat::One
-                        || (self.repeat == Repeat::All && self.next.is_none())
+                        || (self.repeat == Repeat::All && matches!(autoplay, Autoplay::Stop))
                     {
                         self.set_paused(false, cx);
                         self.user_playback(true, cx);
-                    } else if self.next.is_some()
-                        && self.queue.data.active.is_none()
-                        && self.music.is_none()
-                        && !self.state.audio_only
-                    {
-                        self.countdown = Some(Instant::now());
-                        self.countdown_paused = false;
-                    } else if self.next.is_some() {
-                        cx.emit(PlayerEvent::Ended);
-                    } else if self.in_room {
-                        self.user_playback(true, cx);
+                    } else {
+                        if self.in_room {
+                            cx.emit(PlayerEvent::RoomEnded(self.duration_ms()));
+                        }
+                        match autoplay {
+                            Autoplay::Queue => cx.emit(PlayerEvent::Ended),
+                            Autoplay::Episode { id, .. }
+                                if self.music.is_some() || self.state.audio_only =>
+                            {
+                                cx.emit(PlayerEvent::FollowEpisode(id.clone()));
+                            }
+                            Autoplay::Episode { .. } => {
+                                self.countdown = Some(Instant::now());
+                                self.countdown_paused = false;
+                            }
+                            Autoplay::Stop => {}
+                        }
                     }
                 }
             } else if !self.state.ended {
@@ -922,8 +964,7 @@ impl Player {
             && !self.countdown_paused
         {
             if started.elapsed() >= COUNTDOWN {
-                self.countdown = None;
-                cx.emit(PlayerEvent::Ended);
+                self.play_up_next(cx);
             }
             redraw = true;
         }
@@ -1193,12 +1234,11 @@ impl Player {
                 self.countdown_paused = false;
                 self.update_media_controls();
             }
-            Action::PlayNow | Action::Finish => {
-                if self.countdown.take().is_none() {
-                    cx.emit(PlayerEvent::Completed);
-                }
-                if self.next.is_some() {
-                    cx.emit(PlayerEvent::Ended);
+            Action::PlayNow => self.play_up_next(cx),
+            Action::Finish => {
+                cx.emit(PlayerEvent::Completed);
+                if let Some(id) = &self.end_actions.next_episode {
+                    cx.emit(PlayerEvent::FollowEpisode(id.clone()));
                 }
             }
             Action::Menu(_)

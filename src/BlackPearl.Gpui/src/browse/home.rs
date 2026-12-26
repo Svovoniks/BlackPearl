@@ -353,21 +353,18 @@ impl Browse {
         facts.join(" · ")
     }
     pub(super) fn play_pick(&self, c: &Card) -> BrowseEvent {
-        let files = self.db.playable(c);
-        if self.db.items[c.main].series.is_some() {
-            let start = c
-                .next
-                .and_then(|next| files.iter().position(|&i| i == next))
-                .unwrap_or(0);
-            BrowseEvent::PlayAll(
-                files[start..]
-                    .iter()
-                    .map(|&i| self.db.items[i].id.clone())
-                    .collect(),
-            )
+        // Start the chosen episode with normal show controls and countdown.
+        // Only explicit Play all selections create a temporary queue.
+        let pick = if self.db.items[c.main].series.is_some() {
+            let files = self.db.playable(c);
+            c.next
+                .filter(|i| files.contains(i))
+                .or_else(|| files.first().copied())
+                .unwrap_or(c.main)
         } else {
-            BrowseEvent::Play(self.db.items[c.main].id.clone())
-        }
+            c.main
+        };
+        BrowseEvent::Play(self.db.items[pick].id.clone())
     }
     pub(super) fn continue_card(&self, slot: usize) -> Option<(&Card, &MediaItem)> {
         let c = self.db.titles.get(*self.home.continuing.get(slot)?)?;
