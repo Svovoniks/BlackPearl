@@ -5,7 +5,7 @@ use crate::{
     player::{Autoplay, EndActions, QueueData, QueueRequest, QueueRow},
     queues::{self, QueueSelection},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
@@ -44,8 +44,25 @@ impl Selection {
     }
 }
 
+enum PlaybackAction {
+    Step(i32),
+    Follow(String),
+}
+
+#[derive(Clone)]
+struct EpisodeOffer {
+    playing: String,
+    show: String,
+    target: String,
+    wrap: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Playback {
+    // Replacing or stopping playback drops the pending UI callback, so a
+    // slow drive can never redirect a newer selection when it wakes up.
+    pending: Option<Task<()>>,
+    offer: Option<EpisodeOffer>,
     pub ids: Vec<String>,
     pub index: Option<usize>,
     pub queue: bool,
@@ -64,7 +81,19 @@ fn playable(item: &MediaItem) -> bool {
     item.available && !item.is_virtual && !item.path.is_empty()
 }
 
+fn on_disk(item: &MediaItem) -> bool {
+    Path::new(&item.path).is_file()
+}
+
 fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
+    siblings_with(item, items, on_disk)
+}
+
+fn siblings_with(
+    item: &MediaItem,
+    items: &[MediaItem],
+    mut exists: impl FnMut(&MediaItem) -> bool,
+) -> Vec<String> {
     if item.series.is_none()
         || item.is_extra
         || item.is_bonus
@@ -96,7 +125,19 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
     // Continue in the release the viewer actually opened, including when
     // it differs from the pinned version shown on the series page. Compare
     // offline copies too for version labels, then exclude them from playback.
-    playback_order(items, playback_candidates(items, &members, item))
+    let mut candidates = playback_candidates(items, &members, item);
+    // A missing E2–3 must not cover a playable E2. Probe in release order,
+    // stopping at the first file we could play next. Later files are checked
+    // when their turn comes, even if the library has not been rescanned.
+    if let Some(at) = candidates.iter().position(|&i| items[i].id == item.id) {
+        let start = at + 1;
+        let missing = candidates[start..]
+            .iter()
+            .take_while(|&&i| !exists(&items[i]))
+            .count();
+        candidates.drain(start..start + missing);
+    }
+    playback_order(items, candidates)
         .into_iter()
         .map(|i| items[i].id.clone())
         .collect()
@@ -109,7 +150,8 @@ fn season_queue(item: &MediaItem, items: &[MediaItem]) -> Option<QueueSelection>
         format!("{} · Season {}", item.series.as_ref()?, item.season?)
     };
     let by_id: HashMap<_, _> = items.iter().map(|m| (m.id.as_str(), m)).collect();
-    let ids = siblings(item, items)
+    // Creating the list uses the catalog. Actual steps check disk off-thread.
+    let ids = siblings_with(item, items, |_| true)
         .into_iter()
         .filter(|id| {
             item.is_music()
@@ -122,6 +164,67 @@ fn season_queue(item: &MediaItem, items: &[MediaItem]) -> Option<QueueSelection>
 }
 
 impl Playback {
+    // The worker needs the current show's releases and the paths of explicit
+    // queue rows. Leave unrelated titles, decoder progress and UI tasks here.
+    fn snapshot(&self, items: &[MediaItem]) -> (Self, Vec<MediaItem>) {
+        let state = Self {
+            ids: self.ids.clone(),
+            index: self.index,
+            current: self.current.clone(),
+            offer: self.offer.clone(),
+            queue: self.queue,
+            play_all: self.play_all,
+            room: self.room,
+            shuffle: self.shuffle,
+            loop_all: self.loop_all,
+            order: self.order.clone(),
+            show_order: self.show_order.clone(),
+            ..Default::default()
+        };
+        let queued: HashSet<_> = if self.queue_loaded() {
+            self.ids.iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let key = self
+            .current
+            .as_ref()
+            .filter(|m| m.series.is_some())
+            .map(MediaItem::show_key);
+        let rows = items
+            .iter()
+            .filter_map(|m| {
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.id == m.id)
+                    || key
+                        .as_ref()
+                        .is_some_and(|key| m.series.is_some() && *key == m.show_key())
+                {
+                    return Some(m.clone());
+                }
+                queued.contains(&m.id).then(|| MediaItem {
+                    id: m.id.clone(),
+                    path: m.path.clone(),
+                    season: m.season,
+                    available: m.available,
+                    is_virtual: m.is_virtual,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        (state, rows)
+    }
+
+    fn apply_order(&mut self, checked: Self) {
+        self.offer = checked.offer;
+        self.ids = checked.ids;
+        self.index = checked.index;
+        self.order = checked.order;
+        self.show_order = checked.show_order;
+    }
+
     fn refresh_current(&mut self, items: &[MediaItem]) {
         let Some(playing) = &mut self.current else {
             return;
@@ -138,10 +241,6 @@ impl Playback {
                 last_played: playing.last_played,
                 ..row.clone()
             };
-        }
-        if !self.queue && !self.play_all {
-            self.ids = siblings(playing, items);
-            self.index = self.ids.iter().position(|id| id == &playing.id);
         }
     }
 
@@ -183,8 +282,17 @@ impl Playback {
         } else {
             self.index
         };
-        let available = |id: &str| by_id.get(id).is_some_and(|m| playable(m));
-        let regular = |id: &str| available(id) && (queue || by_id[id].season != Some(0));
+        // The straight-ahead episode was already checked before collapsing
+        // alternate files. Queue and shuffle steps choose their own targets.
+        let check_disk = queue || self.shuffle || direction < 0;
+        let available = |id: &str| {
+            by_id
+                .get(id)
+                .is_some_and(|m| playable(m) && (!check_disk || on_disk(m)))
+        };
+        let regular = |id: &str| {
+            (queue || by_id.get(id).is_some_and(|m| m.season != Some(0))) && available(id)
+        };
         if self.shuffle
             && let Some(item) = &self.current
         {
@@ -218,10 +326,47 @@ impl Playback {
             let start = if direction > 0 { None } else { Some(ids.len()) };
             // Loop all with a single video replays immediately. It must not
             // offer itself on an up-next card or enable a redundant Next.
-            queues::step(ids, start, direction, regular)
-                .or_else(|| queues::step(ids, start, direction, available))
-                .filter(|&i| Some(i) != index)
+            let wraps = |id: &str| by_id.get(id).is_some_and(|m| playable(m) && on_disk(m));
+            queues::step(ids, start, direction, |id| {
+                wraps(id) && (queue || by_id[id].season != Some(0))
+            })
+            .or_else(|| queues::step(ids, start, direction, wraps))
+            .filter(|&i| Some(i) != index)
         })
+    }
+
+    fn episode_rows(&mut self, items: &[MediaItem]) {
+        if !self.queue_loaded()
+            && let Some(playing) = &self.current
+        {
+            self.ids = siblings(playing, items);
+            self.index = self.ids.iter().position(|id| id == &playing.id);
+        }
+    }
+
+    fn resolve(&mut self, action: PlaybackAction, items: &[MediaItem]) -> Option<String> {
+        let direction = match action {
+            PlaybackAction::Follow(id) => {
+                return self.follow_target(&id, items).map(|m| m.id.clone());
+            }
+            PlaybackAction::Step(direction) => direction,
+        };
+        // Clicking Next rechecks the files even if the list has not changed.
+        if direction > 0 && !self.shuffle {
+            self.episode_rows(items);
+        }
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let index = self.neighbor(direction, &by_id)?;
+        let id = self.ids[index].clone();
+        if self.shuffle && direction < 0 {
+            if self.queue_loaded() {
+                self.order.going_back(&id);
+            } else {
+                self.show_order.going_back(&id);
+            }
+        }
+        self.index = Some(index);
+        Some(id)
     }
 
     fn controls(
@@ -230,16 +375,54 @@ impl Playback {
         by_id: &HashMap<&str, &MediaItem>,
         host: bool,
     ) -> (bool, bool, EndActions) {
+        self.offer = None;
         if self.room && !host {
             return Default::default();
         }
+        // This runs on a new item, library refresh or controls change, never
+        // on the player's progress tick. Rebuild from the actual playing copy.
+        self.episode_rows(items);
         let previous = self.neighbor(-1, by_id).is_some();
         let next = self.neighbor(1, by_id);
-        (
-            previous,
-            next.is_some(),
-            self.end_actions(items, by_id, next),
-        )
+        let actions = self.end_actions(items, by_id, next);
+        // A rescan can remove the offered row entirely. Keep enough identity
+        // to retry the same show's next episode, never a later playback's.
+        self.offer = self.current.as_ref().and_then(|playing| {
+            let (target, wrap) = match (&actions.next_episode, &actions.autoplay) {
+                (Some(id), _) => (id, self.shuffle && self.loop_all),
+                (None, Autoplay::Episode { id, .. }) => (id, true),
+                _ => return None,
+            };
+            Some(EpisodeOffer {
+                playing: playing.id.clone(),
+                show: playing.show_key(),
+                target: target.clone(),
+                wrap,
+            })
+        });
+        (previous, next.is_some(), actions)
+    }
+
+    // Finish and the countdown can outlive the file they offered.
+    // Honor a still-playable choice. Otherwise retry the show's candidates
+    // without disturbing a saved queue's cursor or taking a queue shuffle pick.
+    fn follow_target<'a>(&mut self, id: &str, items: &'a [MediaItem]) -> Option<&'a MediaItem> {
+        let playing = self.current.as_ref()?;
+        let offer = self.offer.as_ref()?;
+        if offer.target != id || offer.playing != playing.id || offer.show != playing.show_key() {
+            return None;
+        }
+        if let Some(target) = items.iter().find(|m| m.id == id)
+            && target.show_key() == offer.show
+            && playable(target)
+            && on_disk(target)
+        {
+            return Some(target);
+        }
+        let episodes = siblings_with(playing, items, |m| m.id != id && on_disk(m));
+        let by_id: HashMap<_, _> = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let index = self.step(1, &by_id, Some(&episodes), offer.wrap)?;
+        by_id.get(episodes[index].as_str()).copied()
     }
 
     fn end_actions(
@@ -516,9 +699,6 @@ impl Shell {
             // A library selection leaves a loaded queue available to Next,
             // but only playing a row lets it take over at the end of a file.
             self.playback.index = None;
-        } else {
-            self.playback.ids = siblings(&m, &self.items);
-            self.playback.index = self.playback.ids.iter().position(|i| i == &id);
         }
         self.playback.order.reset();
         self.playback.show_order.reset();
@@ -548,6 +728,7 @@ impl Shell {
             cx.notify();
             return;
         }
+        self.playback.pending = None;
         let start = destination.start_ms(&item);
         if destination == Destination::Room {
             self.rooms.update(cx, |r, cx| {
@@ -589,6 +770,7 @@ impl Shell {
     ) {
         self.save_playback(false, cx);
         self.playback.current = item;
+        self.playback.offer = None;
         self.playback.room = room;
         self.playback.title = Some(title.clone());
         self.playback.progress = PlaybackProgress::default();
@@ -635,8 +817,43 @@ impl Shell {
         let room = self.playback.room;
         let control = !room || self.rooms.read(cx).can_control();
         let host = room && self.rooms.read(cx).is_host();
+        self.playback.pending = None;
+        if (room && !host) || self.playback.current.is_none() {
+            self.present_controls(Default::default(), cx);
+            return;
+        }
+        // Permissions must apply before the first player event, even when
+        // the next episode lives on a sleeping drive.
+        self.player.update(cx, |p, cx| {
+            p.set_playback_context(false, false, room, cx);
+            p.set_room_permissions(control, host, cx);
+        });
+        let (mut state, items) = self.playback.snapshot(&self.items);
+        let check = cx.background_executor().spawn(async move {
+            let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+            let controls = state.controls(&items, &by_id, host);
+            (state, controls)
+        });
+        self.playback.pending = Some(cx.spawn(async move |this, cx| {
+            let (checked, controls) = check.await;
+            let _ = this.update(cx, |s, cx| {
+                if !s.playback.room || s.rooms.read(cx).is_host() {
+                    s.playback.apply_order(checked);
+                    s.present_controls(controls, cx);
+                }
+            });
+        }));
+    }
+
+    fn present_controls(
+        &mut self,
+        (previous, next, end_actions): (bool, bool, EndActions),
+        cx: &mut Context<Self>,
+    ) {
+        let room = self.playback.room;
+        let control = !room || self.rooms.read(cx).can_control();
+        let host = room && self.rooms.read(cx).is_host();
         let by_id: HashMap<_, _> = self.items.iter().map(|m| (m.id.as_str(), m)).collect();
-        let (previous, next, end_actions) = self.playback.controls(&self.items, &by_id, host);
         let state = &self.playback;
         let series = state
             .current
@@ -788,27 +1005,29 @@ impl Shell {
         });
     }
 
-    fn advance(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn advance(&mut self, action: PlaybackAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.playback.room && !self.rooms.read(cx).streaming() {
-            return false;
+            return;
         }
-        let by_id: HashMap<_, _> = self.items.iter().map(|m| (m.id.as_str(), m)).collect();
-        let Some(index) = self.playback.neighbor(direction, &by_id) else {
-            return false;
-        };
-        let Some(item) = self.item(&self.playback.ids[index]).cloned() else {
-            return false;
-        };
-        if self.playback.shuffle && direction < 0 {
-            if self.playback.queue_loaded() {
-                self.playback.order.going_back(&item.id);
-            } else {
-                self.playback.show_order.going_back(&item.id);
-            }
-        }
-        self.playback.index = Some(index);
-        self.start_item(item, self.playback.destination(), window, cx);
-        true
+        let (mut state, items) = self.playback.snapshot(&self.items);
+        let check = cx.background_executor().spawn(async move {
+            let target = state.resolve(action, &items);
+            (state, target)
+        });
+        self.playback.pending = Some(cx.spawn_in(window, async move |this, cx| {
+            let (checked, target) = check.await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                if s.playback.room && !s.rooms.read(cx).streaming() {
+                    return;
+                }
+                if let Some(item) = target.as_deref().and_then(|id| s.item(id)).cloned() {
+                    s.playback.apply_order(checked);
+                    s.start_item(item, s.playback.destination(), window, cx);
+                } else {
+                    s.update_controls(cx);
+                }
+            });
+        }));
     }
 
     pub(super) fn save_playback(&mut self, ended: bool, cx: &mut Context<Self>) {
@@ -905,13 +1124,6 @@ impl Shell {
         });
         match switched {
             Ok(Some((ids, index))) => {
-                let (ids, index) = if off {
-                    let ids = siblings(playing, &self.items);
-                    let index = ids.iter().position(|id| id == &playing.id);
-                    (ids, index)
-                } else {
-                    (ids, index)
-                };
                 let state = &mut self.playback;
                 state.queue = !off;
                 state.play_all = false;
@@ -955,21 +1167,10 @@ impl Shell {
             }
             Ended => {
                 if self.playback.queue_loaded() && self.playback.current_row().is_some() {
-                    self.advance(1, window, cx);
+                    self.advance(PlaybackAction::Step(1), window, cx);
                 }
             }
-            FollowEpisode(id) => {
-                if (!self.playback.room || self.rooms.read(cx).streaming())
-                    && let Some(item) = self.item(id).filter(|m| playable(m)).cloned()
-                {
-                    // The saved queue remains loaded at its previous position.
-                    // Only stepping or playing a row moves that cursor.
-                    if !self.playback.queue_loaded() {
-                        self.playback.index = self.playback.ids.iter().position(|i| i == id);
-                    }
-                    self.start_item(item, self.playback.destination(), window, cx);
-                }
-            }
+            FollowEpisode(id) => self.advance(PlaybackAction::Follow(id.clone()), window, cx),
             QueueRequest(request) => self.queue_request(request, window, cx),
             RoomLibrary => {
                 self.navigate(Page::Rooms, window, cx);
@@ -990,7 +1191,8 @@ impl Shell {
                 }
             }
             Previous | Next => {
-                self.advance(if matches!(event, Next) { 1 } else { -1 }, window, cx);
+                let direction = if matches!(event, Next) { 1 } else { -1 };
+                self.advance(PlaybackAction::Step(direction), window, cx);
             }
             Queue => self.navigate(Page::Queues, window, cx),
             Participants => {
@@ -1127,14 +1329,7 @@ impl Shell {
                     return;
                 }
                 let local = self.items.iter().find(|m| m.path == *source).cloned();
-                if let Some(item) = &local {
-                    // The host may also resume a saved room session or play
-                    // an item requested from their shared library.
-                    if !self.playback.queue_loaded() {
-                        self.playback.ids = siblings(item, &self.items);
-                        self.playback.index = self.playback.ids.iter().position(|i| i == &item.id);
-                    }
-                } else {
+                if local.is_none() {
                     self.playback.ids.clear();
                     self.playback.index = None;
                     self.playback.queue = false;
@@ -1175,8 +1370,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        Autoplay, Destination, MediaItem, Playback, QueueSelection, Selection, season_queue,
-        siblings,
+        Autoplay, Destination, MediaItem, Playback, PlaybackAction, QueueSelection, Selection,
+        season_queue, siblings,
     };
 
     #[test]
@@ -1201,7 +1396,7 @@ mod tests {
 
     #[test]
     fn queue_steps_resume_local_videos_and_rewatches_but_fresh_streams_start_at_zero() {
-        let items = [
+        let mut items = [
             MediaItem {
                 watched: true,
                 position_ms: 44_000,
@@ -1212,6 +1407,7 @@ mod tests {
                 ..episode("e2", 2)
             },
         ];
+        let _root = local_files(&mut items);
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         let ids: Vec<_> = items.iter().map(|m| m.id.clone()).collect();
         for room in [false, true] {
@@ -1243,12 +1439,13 @@ mod tests {
 
     #[test]
     fn shared_album_advances_in_track_order_and_stays_in_room() {
-        let tracks = [2, 1, 3].map(|n| MediaItem {
+        let mut tracks = [2, 1, 3].map(|n| MediaItem {
             kind: "Music".into(),
             series: Some("Test album".into()),
             artist: Some("Test artist".into()),
             ..episode(&n.to_string(), n)
         });
+        let _root = local_files(&mut tracks);
         let by_id = tracks.iter().map(|item| (item.id.as_str(), item)).collect();
         let mut player = Playback {
             ids: siblings(&tracks[1], &tracks),
@@ -1262,7 +1459,6 @@ mod tests {
         assert_eq!(player.destination(), Destination::Room);
         // Track numbers can repeat. Opening a later track must not move it
         // ahead of an earlier one with the same number.
-        let mut tracks = tracks;
         tracks[0].episode = Some(1);
         assert_eq!(siblings(&tracks[0], &tracks), ["1", "2", "3"]);
     }
@@ -1290,7 +1486,8 @@ mod tests {
 
     #[test]
     fn finish_and_queue_stepping_have_independent_targets_locally_and_in_rooms() {
-        let items = [episode("e1", 1), episode("e2", 2), movie("a"), movie("b")];
+        let mut items = [episode("e1", 1), episode("e2", 2), movie("a"), movie("b")];
+        let _root = local_files(&mut items);
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         for room in [false, true] {
             let mut playback = Playback {
@@ -1343,7 +1540,8 @@ mod tests {
 
     #[test]
     fn a_detached_movie_never_starts_the_queue_even_when_shuffled() {
-        let items = [movie("a"), movie("b")];
+        let mut items = [movie("a"), movie("b")];
+        let _root = local_files(&mut items);
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut playback = Playback {
             queue: true,
@@ -1363,7 +1561,8 @@ mod tests {
 
     #[test]
     fn queue_and_episode_shuffle_keep_their_own_history_and_loop_scope() {
-        let items = [episode("e1", 1), episode("e2", 2), movie("film")];
+        let mut items = [episode("e1", 1), episode("e2", 2), movie("film")];
+        let _root = local_files(&mut items);
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut playback = Playback {
             queue: true,
@@ -1398,6 +1597,7 @@ mod tests {
     #[test]
     fn metadata_refresh_matches_the_show_without_changing_the_source_or_progress_checkpoint() {
         let mut items = [episode("e1", 1), episode("e2", 2)];
+        let _root = local_files(&mut items);
         for item in &mut items {
             item.show_id = Some("matched".into());
             item.watched = true;
@@ -1435,26 +1635,185 @@ mod tests {
                 files.push(item);
             }
         }
+        let _root = local_files(&mut files);
         assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
         let mut combined = episode("combined", 1);
         combined.episode_end = Some(2);
         files.push(combined);
         files[0].available = false;
         assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
+        let mut playback = Playback {
+            current: Some(files[1].clone()),
+            ..Default::default()
+        };
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        playback.controls(&files, &by_id, false);
+        std::fs::remove_file(&files[3].path).unwrap();
+        assert_eq!(siblings(&files[1], &files), ["Color-1", "BW-2"]);
+        assert_eq!(
+            playback
+                .resolve(PlaybackAction::Follow("Color-2".into()), &files)
+                .as_deref(),
+            Some("BW-2")
+        );
         files[3].available = false;
         assert_eq!(siblings(&files[1], &files), ["Color-1", "BW-2"]);
+    }
+
+    fn local_files(items: &mut [MediaItem]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for item in items {
+            let path = root.path().join(&item.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, []).unwrap();
+            item.path = path.to_string_lossy().into_owned();
+        }
+        root
+    }
+
+    #[test]
+    fn desktop_next_skips_a_vanished_combined_episode_before_collapsing_ranges() {
+        let mut files = [
+            episode("one", 1),
+            episode("two", 2),
+            episode("three", 3),
+            episode("double", 2),
+        ];
+        files[3].episode_end = Some(3);
+        let _root = local_files(&mut files);
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut playback = Playback {
+            current: Some(files[0].clone()),
+            ..Default::default()
+        };
+        playback.refresh_current(&files);
+        let (_, _, actions) = playback.controls(&files, &by_id, false);
+        assert_eq!(actions.next_episode.as_deref(), Some("double"));
+        std::fs::remove_file(&files[3].path).unwrap();
+        // No refresh between the offer and a click / countdown expiry.
+        let offered = actions.next_episode.as_deref().unwrap();
+        for action in [
+            PlaybackAction::Step(1),
+            PlaybackAction::Follow(offered.into()),
+        ] {
+            let (mut state, items) = playback.snapshot(&files);
+            assert_eq!(state.resolve(action, &items).as_deref(), Some("two"));
+        }
+        let mut checked = Vec::new();
+        let order = super::siblings_with(&files[0], &files, |m| {
+            checked.push(m.id.clone());
+            super::on_disk(m)
+        });
+        assert_eq!(checked, ["double", "two"]);
+        assert_eq!(order, ["one", "two", "three"]);
+
+        for room in [false, true] {
+            playback.room = room;
+            let (_, enabled, actions) = playback.controls(&files, &by_id, room);
+            assert!(enabled);
+            assert_eq!(actions.next_episode.as_deref(), Some("two"));
+            assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "two"));
+            let next = playback.neighbor(1, &by_id).unwrap();
+            assert_eq!(playback.ids[next], "two");
+            assert_eq!(playback.ids, ["one", "two", "three"]);
+        }
+        std::fs::remove_file(&files[1].path).unwrap();
+        assert_eq!(siblings(&files[0], &files), ["one", "three"]);
+        std::fs::remove_file(&files[2].path).unwrap();
+        assert_eq!(siblings(&files[0], &files), ["one"]);
+    }
+
+    #[test]
+    fn countdown_target_removed_from_the_catalog_only_falls_back_for_the_same_playback() {
+        let mut files = [
+            episode("one", 1),
+            episode("two", 2),
+            episode("alternate", 2),
+            episode("other-one", 1),
+            episode("other-two", 2),
+        ];
+        for item in &mut files[3..] {
+            item.series = Some("Other show".into());
+        }
+        let _root = local_files(&mut files);
+        let mut state = Playback {
+            current: Some(files[0].clone()),
+            ..Default::default()
+        };
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        let (_, _, actions) = state.controls(&files, &by_id, false);
+        let Autoplay::Episode { id, .. } = actions.autoplay else {
+            panic!("missing countdown")
+        };
+        assert_eq!(id, "alternate");
+        // A rescan removes the entire row between the offer and the action.
+        let mut rescanned = files.to_vec();
+        rescanned.remove(2);
+        let (mut checked, items) = state.snapshot(&rescanned);
+        assert_eq!(
+            checked
+                .resolve(PlaybackAction::Follow(id.clone()), &items)
+                .as_deref(),
+            Some("two")
+        );
+
+        state.current = Some(files[3].clone());
+        let (mut switched, items) = state.snapshot(&rescanned);
+        assert_eq!(
+            switched.resolve(PlaybackAction::Follow(id.clone()), &items),
+            None
+        );
+        assert_eq!(switched.resolve(PlaybackAction::Follow(id), &files), None);
+    }
+
+    #[test]
+    fn explicit_queue_skips_a_vanished_row_without_changing_the_episode_target() {
+        let mut files = [
+            episode("one", 1),
+            episode("two", 2),
+            movie("gone"),
+            movie("after"),
+            movie("other"),
+        ];
+        let _root = local_files(&mut files);
+        let mut playback = Playback {
+            current: Some(files[0].clone()),
+            queue: true,
+            index: Some(0),
+            ids: vec!["one".into(), "gone".into(), "after".into()],
+            ..Default::default()
+        };
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        playback.controls(&files, &by_id, false);
+        assert_eq!(playback.neighbor(1, &by_id), Some(1));
+        std::fs::remove_file(&files[2].path).unwrap();
+        let (mut state, items) = playback.snapshot(&files);
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            state.resolve(PlaybackAction::Step(1), &items).as_deref(),
+            Some("after")
+        );
+        assert_eq!(state.index, Some(2));
+        let (_, next, actions) = playback.controls(&files, &by_id, false);
+        assert!(next && matches!(actions.autoplay, Autoplay::Queue));
+        assert_eq!(actions.next_episode.as_deref(), Some("two"));
+        std::fs::remove_file(&files[3].path).unwrap();
+        let (_, next, actions) = playback.controls(&files, &by_id, false);
+        assert!(!next);
+        assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "two"));
     }
 
     #[test]
     fn next_after_a_single_episode_ignores_overlapping_releases_unless_queued() {
         let mut double = episode("double", 1);
         double.episode_end = Some(2);
-        let files = [
+        let mut files = [
             episode("one", 1),
             episode("two", 2),
             episode("three", 3),
             double,
         ];
+        let _root = local_files(&mut files);
         let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
         for room in [false, true] {
             let mut state = Playback {
@@ -1485,7 +1844,6 @@ mod tests {
         }
         assert_eq!(siblings(&files[1], &files), ["one", "two", "three"]);
         assert_eq!(siblings(&files[3], &files), ["double", "three"]);
-        let mut files = files;
         files[1].available = false;
         assert_eq!(siblings(&files[0], &files), ["one", "three"]);
     }
@@ -1500,7 +1858,7 @@ mod tests {
         bonus.is_bonus = true;
         let mut missing = episode("missing", 6);
         missing.available = false;
-        let files = [
+        let mut files = [
             episode("first", 1),
             episode("second", 2),
             episode("third", 3),
@@ -1510,10 +1868,12 @@ mod tests {
             missing,
             overlapping,
         ];
+        let _root = local_files(&mut files);
         assert_eq!(siblings(&files[0], &files), ["first", "double", "fourth"]);
         assert_eq!(siblings(&files[3], &files), ["first", "double", "fourth"]);
         assert_eq!(siblings(&files[5], &files), ["extra"]);
-        let variants = [episode("alt", 1), episode("default", 1), episode("next", 2)];
+        let mut variants = [episode("alt", 1), episode("default", 1), episode("next", 2)];
+        let _copies = local_files(&mut variants);
         assert_eq!(siblings(&variants[1], &variants), ["default", "next"]);
     }
 
@@ -1523,7 +1883,8 @@ mod tests {
         second.season = Some(2);
         let mut unknown = episode("conflict", 3);
         unknown.numbering_conflict = Some("uncertain".into());
-        let items = [episode("first", 1), episode("second", 2), second, unknown];
+        let mut items = [episode("first", 1), episode("second", 2), second, unknown];
+        let _root = local_files(&mut items);
         assert_eq!(siblings(&items[0], &items), ["first", "second", "season2"]);
         let Some(QueueSelection::Season { name, ids }) = season_queue(&items[0], &items) else {
             panic!("missing season")
@@ -1538,7 +1899,8 @@ mod tests {
         special.season = Some(0);
         let mut later = episode("later", 1);
         later.season = Some(2);
-        let items = [special, episode("first", 1), later];
+        let mut items = [special, episode("first", 1), later];
+        let _root = local_files(&mut items);
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut state = Playback {
             ids: items.iter().map(|m| m.id.clone()).collect(),

@@ -23,7 +23,7 @@ pub fn step(
     None
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ShuffleOrder {
     scope: String,
     history: Vec<String>,
