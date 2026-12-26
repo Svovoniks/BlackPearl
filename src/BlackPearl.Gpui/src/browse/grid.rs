@@ -555,11 +555,7 @@ impl Browse {
             });
         if !m.is_music() && (episode || !c.progress_label.is_empty()) {
             let height = if episode { 40. } else { 55. };
-            let progress = if episode || m.series.is_none() {
-                file_progress(m)
-            } else {
-                c.progress
-            };
+            let progress = c.progress;
             if !episode {
                 poster = poster.child(
                     div()
@@ -637,7 +633,7 @@ impl Browse {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let ids = this.ids(index);
+                        let ids = this.watch_ids(&this.cards[index], state);
                         if !ids.is_empty() {
                             cx.emit(BrowseEvent::SetWatched(ids, state));
                         }
@@ -753,6 +749,14 @@ impl Browse {
         }
         frame
     }
+    fn watch_ids(&self, card: &Card, watched: bool) -> Vec<String> {
+        self.db
+            .marked(card.main, card.level, watched)
+            .into_iter()
+            .filter(|&i| !self.db.items[i].is_virtual)
+            .map(|i| self.db.items[i].id.clone())
+            .collect()
+    }
     pub(super) fn ids(&self, index: usize) -> Vec<String> {
         self.db
             .playable(&self.cards[index])
@@ -789,24 +793,25 @@ impl Browse {
         let can_reset = watchable
             .clone()
             .any(|card| card.watched || card.progress > 0.);
-        let watch_ids: Vec<_> = watchable
-            .flat_map(|c| c.files.iter())
-            .filter_map(|&i| {
-                let m = &self.db.items[i];
-                (!m.is_virtual).then(|| m.id.clone())
-            })
-            .collect();
+        let watch_ids = |watched| {
+            watchable
+                .clone()
+                .flat_map(|card| self.watch_ids(card, watched))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
         [
             ("Play all", BrowseEvent::PlayAll(ids.clone()), playable),
             ("Add to queue", BrowseEvent::QueueMany(ids), playable),
             (
                 "Mark as watched",
-                BrowseEvent::SetWatched(watch_ids.clone(), true),
+                BrowseEvent::SetWatched(watch_ids(true), true),
                 can_watch,
             ),
             (
                 "Mark as unwatched",
-                BrowseEvent::SetWatched(watch_ids, false),
+                BrowseEvent::SetWatched(watch_ids(false), false),
                 can_reset,
             ),
             (

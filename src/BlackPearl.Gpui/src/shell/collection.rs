@@ -345,10 +345,10 @@ impl Shell {
     ) {
         use BrowseEvent::*;
         let edit = match event {
-            ToggleWatched(id) => self
-                .item(id)
-                .map(|m| self.library.mark_watched(id, !m.watched)),
             HideContinue { id, .. } => Some(self.library.hide_continue(id, true)),
+            SetWatched(ids, watched) if ids.len() == 1 => {
+                Some(self.library.mark_watched(&ids[0], *watched))
+            }
             SetWatched(ids, watched) => Some(
                 self.library
                     .mark_many_watched(ids.iter().map(String::as_str), *watched),
@@ -358,9 +358,7 @@ impl Shell {
         if let Some(result) = edit {
             match result {
                 Ok(()) => {
-                    if matches!(event, ToggleWatched(_) | SetWatched(_, _))
-                        && self.player.read(cx).paused()
-                    {
+                    if matches!(event, SetWatched(_, _)) && self.player.read(cx).paused() {
                         self.save_playback(false, cx);
                     }
                     if let HideContinue { title, .. } = event {
@@ -452,7 +450,7 @@ impl Shell {
                     self.lookup.update(cx, |l, cx| l.fix_match(m, window, cx));
                 }
             }
-            ToggleWatched(_) | HideContinue { .. } | SetWatched(_, _) => {}
+            HideContinue { .. } | SetWatched(_, _) => {}
         }
         cx.notify();
     }

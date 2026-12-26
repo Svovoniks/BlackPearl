@@ -9,6 +9,7 @@ mod home;
 mod inspector;
 mod metadata;
 mod search;
+mod watch;
 pub(crate) use metadata::MetadataEdit;
 
 use crate::{
@@ -55,7 +56,6 @@ pub enum BrowseEvent {
     OpenFolders,
     Rescan,
     PageChanged(BrowsePage),
-    ToggleWatched(String),
     OpenFolder(String),
     JoinRoom,
     AddTitle(String),
@@ -363,7 +363,11 @@ impl Browse {
                 _ => self.refresh(cx),
             }
         } else {
-            for row in self.cards.iter_mut().filter(|c| c.members.contains(&index)) {
+            for row in self.cards.iter_mut().filter(|c| {
+                c.members.contains(&index)
+                    || (c.level == Level::File
+                        && watch::episode_overlap(&self.db.items[c.main], &self.db.items[index]))
+            }) {
                 // A mirrored guest card can target a specific version.
                 let main = row.main;
                 *row = if row.level == Level::Title {

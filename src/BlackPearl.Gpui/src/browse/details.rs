@@ -329,7 +329,19 @@ impl Browse {
                             } else {
                                 "Mark as watched"
                             })
-                            .on_click(self.emit(BrowseEvent::ToggleWatched(m.id.clone()), cx)),
+                            .on_click(
+                                self.emit(
+                                    BrowseEvent::SetWatched(
+                                        self.db
+                                            .marked(i, Level::File, !m.watched)
+                                            .into_iter()
+                                            .map(|index| self.db.items[index].id.clone())
+                                            .collect(),
+                                        !m.watched,
+                                    ),
+                                    cx,
+                                ),
+                            ),
                     )
                 },
             )

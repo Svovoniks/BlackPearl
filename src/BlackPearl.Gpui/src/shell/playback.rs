@@ -79,7 +79,8 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
         .iter()
         .enumerate()
         .filter(|(_, m)| {
-            playable(m)
+            !m.is_virtual
+                && !m.path.is_empty()
                 && !m.is_extra
                 && !m.is_bonus
                 && (m.is_music()
@@ -91,10 +92,12 @@ fn siblings(item: &MediaItem, items: &[MediaItem]) -> Vec<String> {
         })
         .map(|(i, _)| i)
         .collect();
-    // Use the same version preference and multi-episode coverage as the
-    // series page. An explicitly opened alternate version wins its own slot.
+    // Continue in the release the viewer actually opened, including when
+    // it differs from the pinned version shown on the series page. Compare
+    // offline copies too for version labels, then exclude them from playback.
     crate::browse::catalog::preferred_for_playback(items, &members, Some(&item.id))
         .into_iter()
+        .filter(|&i| playable(&items[i]))
         .map(|i| items[i].id.clone())
         .collect()
 }
@@ -1414,6 +1417,24 @@ mod tests {
         let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
         let (_, _, actions) = playback.controls(&items, &by_id, false);
         assert_eq!(actions.next_episode.as_deref(), Some("e2"));
+    }
+
+    #[test]
+    fn autoplay_keeps_the_playing_release_and_falls_back_if_unavailable() {
+        let mut files = Vec::new();
+        for n in 1..=2 {
+            for version in ["BW", "Color"] {
+                let mut item = episode(&format!("{version}-{n}"), n);
+                item.preferred_version = Some("BW".into());
+                item.path = format!("Show/{version}/S01E{n:02}.mkv");
+                files.push(item);
+            }
+        }
+        assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
+        files[0].available = false;
+        assert_eq!(siblings(&files[1], &files), ["Color-1", "Color-2"]);
+        files[3].available = false;
+        assert_eq!(siblings(&files[1], &files), ["Color-1", "BW-2"]);
     }
 
     #[test]
