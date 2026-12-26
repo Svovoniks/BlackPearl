@@ -317,37 +317,111 @@ pub(super) struct Visitor {
     pub offers: Arc<Offers>,
 }
 
+// Home groups versions, unlike ordinary guest browsing. Resolve watch history
+// and the preferred copy before stripping private identities and paths. Only
+// ranking and playback facts survive, indexed into the public catalog.
+struct HomeTitle {
+    key: String,
+    main: usize,
+    started: bool,
+}
+
+#[derive(Default)]
+struct Home {
+    titles: Vec<HomeTitle>,
+    // File indices for Continue, title indices for the full Unwatched list.
+    continuing: Vec<usize>,
+    unwatched: Vec<usize>,
+}
+
+fn home_titles(items: Vec<MediaItem>) -> (Home, Vec<MediaItem>) {
+    use std::cmp::Reverse;
+
+    let db = catalog::Catalog::new(items);
+    // Offline versions contribute watched marks and play times, but can never
+    // be offered, selected, or used for their artwork. Map only online files
+    // to the indices they will have after retain() below.
+    let mut indices = vec![None; db.items.len()];
+    let online = db.items.iter().enumerate().filter(|(_, m)| m.available);
+    for (index, (original, _)) in online.enumerate() {
+        indices[original] = Some(index);
+    }
+
+    let mut home = Home::default();
+    let mut continuing = Vec::new();
+    let mut newest = Vec::new();
+    for c in &db.titles {
+        let Some(main) = indices[c.main] else {
+            continue;
+        };
+        let m = &db.items[c.main];
+        let title = home.titles.len();
+        home.titles.push(HomeTitle {
+            key: m.title_key(),
+            main,
+            started: c.started,
+        });
+        if !c.started {
+            newest.push((title, c.added));
+        } else if let Some(next) = c.next.and_then(|i| indices[i]) {
+            if !c.hidden {
+                continuing.push((next, c.last_played));
+            } else {
+                // Hiding a rewatch never returns a finished film to Unwatched.
+                let finished = if m.series.is_none() {
+                    c.members.iter().any(|&i| db.items[i].watched)
+                } else {
+                    c.watched
+                };
+                if !finished {
+                    newest.push((title, c.added));
+                }
+            }
+        }
+    }
+    // The offer is immutable. Sort once so browsing further pages of the
+    // full Unwatched list only materializes the requested cards.
+    continuing.sort_by_key(|&(_, played)| Reverse(played));
+    home.continuing = continuing
+        .into_iter()
+        .take(20)
+        .map(|(next, _)| next)
+        .collect();
+    newest.sort_by_key(|&(title, added)| (Reverse(added), &home.titles[title].key));
+    home.unwatched = newest.into_iter().map(|(title, _)| title).collect();
+
+    // Move the media into the ordinary catalog without cloning the library
+    // or retaining a second copy of the owner's metadata.
+    let mut items = db.items;
+    items.retain(|m| m.available);
+    (home, items)
+}
+
 pub(super) struct Offers {
     db: catalog::Catalog,
+    home: Home,
     paths: HashMap<String, String>,
 }
 impl Offers {
-    pub fn new(items: Vec<MediaItem>) -> Arc<Self> {
+    pub fn new(mut items: Vec<MediaItem>) -> Arc<Self> {
+        items.retain(|m| {
+            !m.is_virtual && !m.is_extra && m.extra_of.is_none() && !m.is_music() && valid_id(&m.id)
+        });
+        let (home, mut items) = home_titles(items);
         let mut paths = HashMap::new();
-        let items = items
-            .into_iter()
-            .filter(|m| {
-                m.available
-                    && !m.is_virtual
-                    && !m.is_extra
-                    && m.extra_of.is_none()
-                    && !m.is_music()
-                    && valid_id(&m.id)
-            })
-            .map(|mut m| {
-                paths.insert(m.id.clone(), std::mem::take(&mut m.path));
-                // Keep series identities while listing film copies separately.
-                m.show_id = Some(m.show_key());
-                m.metadata_id = None;
-                m.provider_ids.clear();
-                m.provider_title = None;
-                m.preferred_version = None;
-                m.airs_after_season = None;
-                m
-            })
-            .collect();
+        for m in &mut items {
+            paths.insert(m.id.clone(), std::mem::take(&mut m.path));
+            // Keep series identities while listing film copies separately.
+            m.show_id = Some(m.show_key());
+            m.metadata_id = None;
+            m.provider_ids.clear();
+            m.provider_title = None;
+            m.preferred_version = None;
+            m.airs_after_season = None;
+        }
         Arc::new(Self {
             db: catalog::Catalog::new(items),
+            home,
             paths,
         })
     }
@@ -455,21 +529,23 @@ impl Offers {
         let mut pick = None;
         let mut current = None;
         let mut rank = None;
-        for (i, c) in self.db.titles.iter().enumerate() {
-            if c.started {
+        for title in &self.home.titles {
+            if title.started {
                 continue;
             }
             unseen += 1;
+            let i = self.db.title_for[&title.main];
             if !self.db.matches_pick(i, choices) {
                 continue;
             }
             matches += 1;
+            let c = &self.db.titles[i];
             let item = &self.db.items[c.main];
             if request.current.as_deref() == Some(&item.id) {
                 current = Some(c);
                 continue;
             }
-            let key = Sha256::digest(format!("{}:draw:{}", request.seed, item.title_key()));
+            let key = Sha256::digest(format!("{}:draw:{}", request.seed, title.key));
             if rank.is_none_or(|old| key < old) {
                 rank = Some(key);
                 pick = Some(c);
@@ -507,114 +583,86 @@ impl Offers {
     }
     fn cards(&self, b: Browse, local: Option<usize>) -> Result<Page> {
         let location = self.location(&b)?;
+        if b.home || b.unwatched {
+            return Ok(self.home_page(&b, location, local));
+        }
         let q = b.query.trim().to_lowercase();
         let kind = ["", "Movie", "Show", "Anime"][b.category as usize];
         let children = b.parent_id.as_ref().map(|id| self.children(id, b.season));
         let source = children.as_ref().unwrap_or(&self.db.titles);
-        let mut cards = Vec::new();
-        if b.home || b.unwatched {
-            let mut newest: Vec<_> = source
-                .iter()
-                .filter(|c| !c.started || (c.hidden && !c.watched))
-                .collect();
-            newest.sort_by_key(|c| {
-                (
-                    std::cmp::Reverse(c.added),
-                    self.db.items[c.main].title_key(),
-                )
-            });
-            if b.home {
-                let mut continuing: Vec<_> = source
-                    .iter()
-                    .filter(|c| c.started && !c.hidden && c.next.is_some())
-                    .collect();
-                continuing.sort_by_key(|c| std::cmp::Reverse(c.last_played));
-                cards.extend(
-                    continuing
-                        .into_iter()
-                        .take(20)
-                        .map(|c| (c, Some("continue"))),
-                );
-                use sha2::{Digest, Sha256};
-                let rank = |c: &catalog::Card, section: &str| {
-                    Sha256::digest(format!(
-                        "{}:{section}:{}",
-                        b.seed,
-                        self.db.items[c.main].title_key()
-                    ))
-                };
-                for kind in ["Anime", "Show", "Movie"] {
-                    let mut suggestions: Vec<_> = newest
-                        .iter()
-                        .copied()
-                        .filter(|c| !c.started && self.db.items[c.main].kind == kind)
-                        .collect();
-                    suggestions.sort_by_cached_key(|c| rank(c, "suggestions"));
-                    cards.extend(
-                        suggestions
-                            .into_iter()
-                            .take(7)
-                            .map(|c| (c, Some("suggestions"))),
-                    );
-                }
-                if let Some(c) = source.iter().min_by_key(|c| rank(c, "mystery")) {
-                    cards.push((c, Some("mystery")));
-                }
-                let mut unseen = 0;
-                newest.retain(|c| {
-                    c.started || {
-                        unseen += 1;
-                        unseen <= 30
-                    }
-                });
-            }
-            cards.extend(newest.into_iter().map(|c| (c, Some("unwatched"))));
-        } else {
-            cards.extend(
-                source
-                    .iter()
-                    .filter(|c| {
-                        let m = &self.db.items[c.main];
-                        (kind.is_empty() || kind == m.kind)
-                            && (q.is_empty()
-                                || [&c.title, &c.caption, &m.title]
-                                    .iter()
-                                    .any(|s| s.to_lowercase().contains(&q)))
-                    })
-                    .map(|c| (c, None)),
-            );
-        }
-        let page = if local.is_some() {
-            0
-        } else {
-            b.page.min(cards.len().saturating_sub(1) / 8)
-        };
-        let entries = cards
+        let cards: Vec<_> = source
             .iter()
-            .skip(page * 8)
-            .take(local.unwrap_or(8))
-            .map(|&(card, section)| {
-                if section == Some("continue")
-                    && let Some(next) = card.next
-                {
-                    let m = &self.db.items[next];
-                    if let Some(series) = &m.series {
-                        // A rewatch can point to a different release than
-                        // the preferred copy shown on the season page.
-                        let episode = self.db.card(vec![next], Level::File);
-                        let mut entry = self.entry(&episode, section, local.is_some());
-                        entry.title = limit(&format!("{series} · {}", entry.title), 180);
-                        return entry;
-                    }
-                }
-                self.entry(card, section, local.is_some())
+            .filter(|c| {
+                let m = &self.db.items[c.main];
+                (kind.is_empty() || kind == m.kind)
+                    && (q.is_empty()
+                        || [&c.title, &c.caption, &m.title]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&q)))
             })
             .collect();
-        Ok(Page {
-            entries,
-            total: cards.len(),
-            page,
-            location,
+        Ok(page_of(&b, location, local, &cards, |card| {
+            self.entry(card, None, local.is_some())
+        }))
+    }
+
+    fn home_page(&self, b: &Browse, location: String, local: Option<usize>) -> Page {
+        use sha2::{Digest, Sha256};
+        let home = &self.home;
+        let title = |i: usize| &self.db.titles[self.db.title_for[&i]];
+        if b.unwatched {
+            return page_of(b, location, local, &home.unwatched, |&i| {
+                self.entry(
+                    title(home.titles[i].main),
+                    Some("unwatched"),
+                    local.is_some(),
+                )
+            });
+        }
+        let rank = |c: &HomeTitle, section: &str| {
+            Sha256::digest(format!("{}:{section}:{}", b.seed, c.key))
+        };
+        let mut cards: Vec<_> = home.continuing.iter().map(|&i| (i, "continue")).collect();
+        for kind in ["Anime", "Show", "Movie"] {
+            let mut suggestions: Vec<_> = home
+                .titles
+                .iter()
+                .filter(|c| !c.started && self.db.items[c.main].kind == kind)
+                .collect();
+            suggestions.sort_by_cached_key(|c| rank(c, "suggestions"));
+            cards.extend(
+                suggestions
+                    .into_iter()
+                    .take(7)
+                    .map(|c| (c.main, "suggestions")),
+            );
+        }
+        if let Some(c) = home.titles.iter().min_by_key(|c| rank(c, "mystery")) {
+            cards.push((c.main, "mystery"));
+        }
+        let mut unseen = 0;
+        for &i in &home.unwatched {
+            let c = &home.titles[i];
+            if !c.started {
+                unseen += 1;
+                if unseen > 30 {
+                    continue;
+                }
+            }
+            cards.push((c.main, "unwatched"));
+        }
+        page_of(b, location, local, &cards, |&(index, section)| {
+            // Always resolve the complete public card for the exact file. A
+            // resume target may differ from the preferred film or episode.
+            if section == "continue"
+                && let Some(series) = &self.db.items[index].series
+            {
+                let episode = self.db.card(vec![index], Level::File);
+                let mut entry = self.entry(&episode, Some(section), local.is_some());
+                entry.title = limit(&format!("{series} · {}", entry.title), 180);
+                return entry;
+            }
+            self.entry(title(index), Some(section), local.is_some())
         })
     }
     fn artwork(&self, a: Artwork, number: i64) -> Vec<Wire> {
@@ -655,6 +703,32 @@ impl Offers {
             m.queue_title(),
             if resume { m.position_ms.max(0) } else { 0 },
         ))
+    }
+}
+
+fn page_of<T>(
+    b: &Browse,
+    location: String,
+    local: Option<usize>,
+    cards: &[T],
+    entry: impl Fn(&T) -> Card,
+) -> Page {
+    let page = if local.is_some() {
+        0
+    } else {
+        b.page.min(cards.len().saturating_sub(1) / 8)
+    };
+    let entries = cards
+        .iter()
+        .skip(page * 8)
+        .take(local.unwrap_or(8))
+        .map(entry)
+        .collect();
+    Page {
+        entries,
+        total: cards.len(),
+        page,
+        location,
     }
 }
 
@@ -1244,6 +1318,281 @@ mod tests {
                 .iter()
                 .all(|c| c.position_ms == 0)
         );
+    }
+
+    fn version(id: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            title: format!("Example {id}"),
+            path: format!("/private/Film {id}.mkv"),
+            overview: Some(format!("{id} description")),
+            provider_ids: HashMap::from([("tmdb".into(), "987612345".into())]),
+            local_poster_url: Some("https://example.invalid/private-token".into()),
+            preferred_version: Some("HD".into()),
+            ..Default::default()
+        }
+    }
+
+    fn home(offers: &Offers) -> Page {
+        offers
+            .page(Browse {
+                home: true,
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    fn unwatched(offers: &Offers) -> Page {
+        offers
+            .page(Browse {
+                unwatched: true,
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn room_home_resumes_one_exact_film_copy_even_when_another_is_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hd = version("HD");
+        hd.position_ms = 24_000;
+        hd.last_played = 2;
+        hd.year = Some(2001);
+        hd.runtime_minutes = Some(95);
+        let mut uhd = version("UHD");
+        uhd.position_ms = 42_000;
+        uhd.last_played = 4;
+        uhd.year = Some(2002);
+        uhd.runtime_minutes = Some(105);
+        for (file, color) in [(&mut hd, [190, 0, 0]), (&mut uhd, [0, 0, 190])] {
+            let path = dir.path().join(format!("private-{}.png", file.id));
+            image::RgbImage::from_pixel(80, 120, image::Rgb(color))
+                .save(&path)
+                .unwrap();
+            file.poster = Some(path.to_string_lossy().into_owned());
+        }
+        let art = uhd.poster.clone().unwrap();
+        for pinned in [false, true] {
+            let offers = Offers::new(
+                [hd.clone(), uhd.clone()]
+                    .into_iter()
+                    .map(|mut file| {
+                        if !pinned {
+                            file.preferred_version = None;
+                        }
+                        file
+                    })
+                    .collect(),
+            );
+            let ordinary = offers.page(Browse::default()).unwrap();
+            assert_eq!(ordinary.total, 2);
+            assert!(ordinary.entries.iter().all(|c| c.position_ms == 0));
+            let page = home(&offers);
+            let rows: Vec<_> = page
+                .entries
+                .iter()
+                .filter(|c| c.home_section.as_deref() == Some("continue"))
+                .collect();
+            assert_eq!(rows.len(), 1);
+            let resume = rows[0];
+            assert_eq!((resume.id.as_str(), resume.position_ms), ("UHD", 42_000));
+            assert_eq!(resume.title, "Example UHD");
+            assert_eq!(resume.overview, "UHD description");
+            assert!(resume.caption.contains("2002"));
+            assert_eq!(
+                (resume.year, resume.runtime_minutes),
+                (Some(2002), Some(105))
+            );
+            assert_eq!(resume.thumbnail, jpeg(&art, Resolution::Thumbnail));
+            assert_ne!(resume.thumbnail, ordinary.entries[0].thumbnail);
+            let preview = offers
+                .mirror(&View {
+                    browse: Browse {
+                        home: true,
+                        ..Default::default()
+                    },
+                    loaded_count: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                preview.entries[0].local_art.as_deref(),
+                Some(std::path::Path::new(&art))
+            );
+            let chunks = offers.artwork(
+                Artwork {
+                    id: resume.id.clone(),
+                    level: "movie".into(),
+                    season: None,
+                    full_hd: true,
+                },
+                -1,
+            );
+            let full: String = chunks
+                .iter()
+                .map(|c| {
+                    c.read::<serde_json::Value>().unwrap()["data"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(Some(full), jpeg(&art, Resolution::FullHd));
+            assert!(
+                matches!(offers.start(&resume.id,true),Some(Command::Start(path,_,42_000)) if path==uhd.path)
+            );
+            assert!(
+                matches!(offers.start(&resume.id,false),Some(Command::Start(path,_,0)) if path==uhd.path)
+            );
+            let pick = page
+                .entries
+                .iter()
+                .find(|c| c.home_section.as_deref() == Some("mystery"))
+                .unwrap();
+            assert_eq!(pick.id, if pinned { "HD" } else { "UHD" });
+            assert_eq!(pick.position_ms, 0);
+            assert!(unwatched(&offers).entries.is_empty());
+            assert_eq!(offers.draw(Default::default()).unwrap().unseen, 0);
+            for page in [page, ordinary, preview] {
+                let packet = page.wire(1).encode().unwrap();
+                assert!(
+                    !packet.contains("private")
+                        && !packet.contains("987612345")
+                        && !packet.contains("tmdb")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn room_home_and_draw_count_titles_while_guest_browsing_keeps_copies() {
+        let hd = version("HD");
+        let mut uhd = version("UHD");
+        uhd.added_at = 30;
+        let offers = Offers::new(vec![
+            hd.clone(),
+            uhd.clone(),
+            MediaItem {
+                added_at: 20,
+                ..film(8)
+            },
+        ]);
+        assert_eq!(offers.page(Browse::default()).unwrap().total, 3);
+        let page = unwatched(&offers);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries[0].id, "HD");
+        let draw = offers
+            .draw(DrawRequest {
+                current: Some("HD".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((draw.unseen, draw.matches), (2, 2));
+        assert_eq!(draw.entry.unwrap().id, "HD");
+        let page = home(&offers);
+        for section in ["suggestions", "unwatched"] {
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .filter(|c| c.home_section.as_deref() == Some(section))
+                    .count(),
+                2
+            );
+        }
+        assert!(page.entries.iter().all(|c| c.id != "UHD"));
+        // Parts have the same provider ID but remain separate titles. Group
+        // before hiding paths so that the filename part numbers still count.
+        let parts = Offers::new(vec![version("CD1"), version("CD2")]);
+        assert_eq!(unwatched(&parts).total, 2);
+        assert_eq!(parts.draw(Default::default()).unwrap().unseen, 2);
+    }
+
+    #[test]
+    fn grouped_unwatched_paging_keeps_hidden_titles_beyond_the_home_limit() {
+        let mut files = vec![];
+        for n in 1..=33 {
+            for suffix in ["HD", "UHD"] {
+                let mut file = version(&format!("{n}-{suffix}"));
+                file.preferred_version = Some(format!("{n}-HD"));
+                file.provider_ids.insert("tmdb".into(), n.to_string());
+                if suffix == "UHD" {
+                    file.added_at = n;
+                    if n == 1 {
+                        file.position_ms = 42_000;
+                        file.hidden_at = 9;
+                    }
+                }
+                files.push(file);
+            }
+        }
+        let offers = Offers::new(files);
+        assert_eq!(offers.page(Default::default()).unwrap().total, 66);
+        let first = unwatched(&offers);
+        assert_eq!(first.total, 33);
+        assert_eq!(first.entries[0].id, "33-HD");
+        let last = offers
+            .page(Browse {
+                unwatched: true,
+                page: 99,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((last.page, last.entries.len()), (4, 1));
+        assert_eq!(last.entries[0].id, "1-HD");
+        let all = offers
+            .mirror(&View {
+                browse: Browse {
+                    home: true,
+                    ..Default::default()
+                },
+                loaded_count: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids = all
+            .entries
+            .iter()
+            .filter(|e| e.home_section.as_deref() == Some("unwatched"))
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 31);
+        assert_eq!(&ids[29..], &["4-HD", "1-HD"]);
+        assert_eq!(offers.draw(Default::default()).unwrap().unseen, 32);
+    }
+
+    #[test]
+    fn hidden_and_offline_versions_contribute_history_but_never_supply_a_missing_file() {
+        let mut hd = version("HD");
+        let mut uhd = version("UHD");
+        uhd.position_ms = 42_000;
+        uhd.last_played = 7;
+        hd.hidden_at = 8;
+        let hidden = Offers::new(vec![hd.clone(), uhd.clone()]);
+        assert_eq!(unwatched(&hidden).entries[0].id, "HD");
+        assert!(
+            home(&hidden)
+                .entries
+                .iter()
+                .all(|c| c.home_section.as_deref() != Some("continue"))
+        );
+        assert_eq!(hidden.draw(Default::default()).unwrap().unseen, 0);
+        hd.watched = true;
+        let finished = Offers::new(vec![hd.clone(), uhd.clone()]);
+        assert!(unwatched(&finished).entries.is_empty());
+        // A disconnected copy's resume point must not start another copy.
+        uhd.available = false;
+        let offline = Offers::new(vec![uhd, version("HD"), film(9)]);
+        assert!(offline.start("UHD", true).is_none());
+        assert_eq!(offline.page(Browse::default()).unwrap().total, 2);
+        assert_eq!(unwatched(&offline).total, 1);
+        let page = home(&offline);
+        assert!(
+            page.entries
+                .iter()
+                .all(|c| c.home_section.as_deref() != Some("continue"))
+        );
+        assert!(!page.wire(1).encode().unwrap().contains("UHD"));
+        assert_eq!(offline.draw(Default::default()).unwrap().unseen, 1);
     }
 
     #[test]
