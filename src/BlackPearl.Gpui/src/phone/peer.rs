@@ -222,6 +222,7 @@ impl Session {
         let mut state = self.host.state.borrow().clone();
         if let Some(map) = state.as_object_mut() {
             map.remove("shown");
+            map.remove("desktopRewatch");
         }
         if state["media"] != true {
             state = json!({"type":"state","media":false,"room":state["room"],"volume":state["volume"],"phoneSound":state["phoneSound"]});

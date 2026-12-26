@@ -207,13 +207,15 @@ impl Shell {
         } else {
             serde_json::Value::Null
         };
-        state["mediaId"] = json!(
-            self.playback
-                .current
-                .as_ref()
-                .filter(|m| !self.playback.room && !m.is_music())
-                .map(|m| &m.id)
-        );
+        let local = self
+            .playback
+            .current
+            .as_ref()
+            .filter(|m| !self.playback.room && !m.is_music());
+        state["mediaId"] = json!(local.map(|m| &m.id));
+        // Keep this with the position in the same snapshot. The library's
+        // current watched mark can change during a first viewing.
+        state["desktopRewatch"] = json!(local.map(|m| self.playback.progress.rewatching(m)));
         let room = self.rooms.read(cx);
         state["room"] = if room.connected() {
             json!({"name":"Watch room","people":room.members().len()})

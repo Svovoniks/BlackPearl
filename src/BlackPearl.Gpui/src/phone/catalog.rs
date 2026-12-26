@@ -648,6 +648,7 @@ impl Listing<'_> {
             .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
             .map(|s| format!(".{}", s.to_lowercase()));
         let mut position = m.position_ms;
+        let mut desktop_rewatch = None;
         if msg["takeOver"] == true {
             let state = self.host.state.borrow();
             if state["mediaId"] == m.id
@@ -655,6 +656,7 @@ impl Listing<'_> {
                 && state["media"] == true
                 && self.host.event(PhoneEvent::TakeOver { id: m.id.clone() })
             {
+                desktop_rewatch = state["desktopRewatch"].as_bool();
                 position = state["positionMs"]
                     .as_i64()
                     .filter(|n| *n > 0)
@@ -679,7 +681,9 @@ impl Listing<'_> {
             "convertible":false,"previous":previous,"next":next,"first":first,"tracks":tracks,"queue":queue,
             "width":if sized{m.file_video_width}else{None},"height":if sized{m.file_video_height}else{None}});
         let conversion = convert::Conversion::plan(m, metadata.len(), msg, &mut reply);
-        self.host.media.start(phone, m, file, conversion);
+        self.host
+            .media
+            .start(phone, m, file, conversion, desktop_rewatch);
         Ok(reply)
     }
 }

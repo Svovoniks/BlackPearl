@@ -53,12 +53,17 @@ impl Resources {
         item: &MediaItem,
         file: File,
         conversion: Option<convert::Conversion>,
+        desktop_rewatch: Option<bool>,
     ) {
         let mut streams = self.streams.lock().unwrap();
-        let rewatch = streams
-            .get(id)
-            .filter(|s| s.id == item.id)
-            .map_or(item.watched, |s| s.rewatch);
+        // Takeover continues the PC's viewing. A quality change or reconnect
+        // continues the phone's viewing. Only a new viewing uses today's mark.
+        let rewatch = desktop_rewatch.unwrap_or_else(|| {
+            streams
+                .get(id)
+                .filter(|s| s.id == item.id)
+                .map_or(item.watched, |s| s.rewatch)
+        });
         streams.insert(
             id.into(),
             Stream {

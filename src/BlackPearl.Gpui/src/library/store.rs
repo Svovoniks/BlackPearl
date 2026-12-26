@@ -60,10 +60,18 @@ pub(crate) struct PlaybackProgress {
 }
 
 impl PlaybackProgress {
+    fn finished(&self) -> bool {
+        self.last_save.is_some() && !self.reported && !self.seeking
+    }
+
+    pub fn rewatching(&self, original: &MediaItem) -> bool {
+        original.watched && !self.finished()
+    }
+
     pub fn report(&mut self, position_ms: i64, paused: bool) -> bool {
         // Finish can leave the credits running. Ignore them until an
         // explicit seek or replay begins a new viewing.
-        if self.last_save.is_some() && !self.reported && !self.seeking {
+        if self.finished() {
             return false;
         }
         self.reported = true;
@@ -86,20 +94,19 @@ impl PlaybackProgress {
         paused: bool,
         ended: bool,
     ) -> Result<Option<ResumePoint>> {
-        if !ended
-            && !self.seeking
-            && (!self.reported || self.last_save.is_some_and(|(_, pos)| pos == position_ms))
-        {
+        let unchanged = self.last_save.is_some_and(|(_, pos)| pos == position_ms);
+        if !ended && !self.seeking && (!self.reported || (!paused && unchanged)) {
             return Ok(None);
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
         let expected = (paused && !ended && !self.seeking).then(|| {
-            self.checkpoint.unwrap_or(ResumePoint {
+            let previous = self.checkpoint.unwrap_or(ResumePoint {
                 watched: item.watched,
                 position_ms: item.position_ms,
                 last_played: item.last_played,
-            })
+            });
+            (previous, unchanged)
         });
         let saved = library.write_progress(
             &item.id,
@@ -232,7 +239,7 @@ impl Library {
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
-        expected: Option<ResumePoint>,
+        expected: Option<(ResumePoint, bool)>,
     ) -> Result<Option<ResumePoint>> {
         if position_ms < 0 && !ended {
             return Ok(None);
@@ -262,8 +269,20 @@ impl Library {
             position_ms: number(if watched { "rewatch" } else { "position" })?,
             last_played: number("played")?,
         };
-        if expected.is_some_and(|old| old != point) {
-            return Ok(None);
+        if let Some((old, unchanged)) = expected {
+            // Marking watched clears the place without changing played time.
+            // Remember that transition so undoing it can restore a held pause.
+            // A phone's new place or play time always takes precedence.
+            let toggled = old.watched != point.watched
+                && point.position_ms == 0
+                && old.last_played == point.last_played;
+            if toggled {
+                if point.watched {
+                    return Ok(Some(point));
+                }
+            } else if old != point || unchanged {
+                return Ok(None);
+            }
         }
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };

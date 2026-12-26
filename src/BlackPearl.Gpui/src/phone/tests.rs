@@ -352,6 +352,88 @@ fn only_active_resource_is_readable_and_frames_match_wire() -> Result<()> {
 }
 
 #[test]
+fn takeover_keeps_the_desktop_viewing_even_after_marking_watched() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let first = db.all()?.remove(0);
+    let mut desktop = store::PlaybackProgress::default();
+    assert!(desktop.report(22_500, false));
+    desktop.save(db, &first, 22_500, 120_000, false, false)?;
+    db.mark_watched("film", true)?;
+    let take = |rewatch: bool| {
+        f.host
+            .state
+            .send_replace(json!({"media":true,"mediaId":"film",
+            "playing":true,"positionMs":22500,"desktopRewatch":rewatch}));
+        let stream = f.ask(json!({"type":"watch","id":"film","takeOver":true}));
+        assert_eq!(stream["positionMs"], 22_500);
+        f.host.state.send_replace(json!({"media":false}));
+    };
+    let progress = |at: i64| {
+        f.ask(json!({"type":"progress","id":"film","positionMs":at,"durationMs":120000}));
+    };
+    assert!(!desktop.rewatching(&first));
+    take(desktop.rewatching(&first));
+    progress(32_000);
+    assert!(db.setting("rewatch:film")?.is_none());
+    // A quality switch retains the phone viewing, but an explicit handoff
+    // replaces even an existing stream for the very same file.
+    f.ask(json!({"type":"watch","id":"film","quality":"original"}));
+    progress(37_000);
+    assert!(db.setting("rewatch:film")?.is_none());
+    let watched = db.all()?.remove(0);
+    let mut replay = store::PlaybackProgress::default();
+    assert!(replay.rewatching(&watched));
+    take(replay.rewatching(&watched));
+    progress(43_000);
+    assert_eq!(db.setting("rewatch:film")?.as_deref(), Some("43000"));
+    progress(120_000);
+    progress(45_000);
+    assert_eq!(db.setting("rewatch:film")?.as_deref(), Some("0"));
+    replay.save(db, &watched, 120_000, 120_000, false, true)?;
+    assert!(!replay.rewatching(&watched));
+    take(replay.rewatching(&watched));
+    progress(48_000);
+    assert_eq!(db.setting("rewatch:film")?.as_deref(), Some("0"));
+    Ok(())
+}
+
+#[test]
+fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let item = db.all()?.remove(0);
+    let mut desktop = store::PlaybackProgress::default();
+    assert!(desktop.report(21_000, true));
+    let mut save = || desktop.save(db, &item, 21_000, 120_000, true, false);
+    save()?;
+    db.mark_watched("film", true)?;
+    save()?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
+    assert!(db.setting("rewatch:film")?.is_none());
+    db.mark_watched("film", false)?;
+    save()?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("21000"));
+    f.ask(json!({"type":"progress","id":"film","positionMs":65000,"durationMs":120000}));
+    let phone = db.all()?.remove(0);
+    assert_eq!(phone.position_ms, 65_000);
+    assert!(save()?.is_none());
+    assert!(save()?.is_none());
+    assert_eq!(db.all()?.remove(0), phone);
+    // A phone can also save after the mark was undone but before the
+    // desktop has seen that undo. Its newer place must still win.
+    db.mark_watched("film", true)?;
+    save()?;
+    db.mark_watched("film", false)?;
+    f.ask(json!({"type":"progress","id":"film","positionMs":72000,"durationMs":120000}));
+    save()?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("72000"));
+    Ok(())
+}
+
+#[test]
 fn paused_desktop_close_preserves_phone_progress_and_watched_marks() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;

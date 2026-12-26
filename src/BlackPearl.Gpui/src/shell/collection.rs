@@ -352,6 +352,11 @@ impl Shell {
         if let Some(result) = edit {
             match result {
                 Ok(()) => {
+                    if matches!(event, ToggleWatched(_) | SetWatched(_, _))
+                        && self.player.read(cx).paused()
+                    {
+                        self.save_playback(false, cx);
+                    }
                     if let HideContinue { title, .. } = event {
                         self.status = format!(
                             "Removed {title} from Continue watching. It comes back once you play it."
