@@ -224,6 +224,9 @@ impl Browse {
         cx.emit(BrowseEvent::PageChanged(page));
     }
 
+    pub(super) fn mirroring(&self) -> bool {
+        self.owner.current.is_some()
+    }
     pub(super) fn mirror_cards(&self) -> Option<Vec<Card>> {
         self.owner.current.as_ref().map(|v| v.cards(&self.db))
     }

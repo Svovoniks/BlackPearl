@@ -39,6 +39,40 @@ impl Fixture {
 }
 
 #[test]
+fn phone_progress_changes_the_main_film_copy_just_like_a_fresh_snapshot() -> Result<()> {
+    use crate::browse::catalog::Catalog;
+    let f = Fixture::new()?;
+    for id in ["HD", "UHD"] {
+        f.host.db.save(&MediaItem {
+            id: id.into(),
+            path: format!("Film - {id}.mkv"),
+            title: "Film".into(),
+            kind: "Movie".into(),
+            available: true,
+            provider_ids: std::collections::HashMap::from([("tmdb".into(), "123".into())]),
+            ..Default::default()
+        })?;
+    }
+    let mut catalog = Catalog::new(f.host.db.all()?);
+    assert_eq!(catalog.titles.len(), 1);
+    assert_eq!(catalog.items[catalog.titles[0].main].id, "HD");
+    f.ask(json!({"type":"progress","id":"UHD","positionMs":60000,"durationMs":240000}));
+    let PhoneEvent::Progress(update) = f.events.try_recv()? else {
+        panic!("expected progress")
+    };
+    catalog.update_progress(&update).unwrap();
+    let fresh = Catalog::new(f.host.db.all()?);
+    let title = &catalog.titles[0];
+    assert_eq!(catalog.items[title.next.unwrap()].id, "UHD");
+    assert_eq!(
+        catalog.items[title.main].id,
+        fresh.items[fresh.titles[0].main].id
+    );
+    assert_eq!(title.members, fresh.titles[0].members);
+    Ok(())
+}
+
+#[test]
 fn progress_reports_do_not_trigger_library_or_queue_reloads() -> Result<()> {
     let f = Fixture::new()?;
     f.save("phone", None, "")?;

@@ -490,10 +490,7 @@ impl Catalog {
                 let m = &db.items[i];
                 (m.is_virtual, !m.available)
             });
-            if db.items[members[0]].series.is_none() && members.len() > 1 {
-                members.sort_by_cached_key(|&i| film_order(&db.items[i]));
-            }
-            let card = db.card(members, Level::Title);
+            let card = db.title_card(members);
             if !db.items[card.main].is_music() {
                 db.unavailable += usize::from(
                     card.members
@@ -513,7 +510,16 @@ impl Catalog {
         }
         db
     }
-    /// A progress tick changes neither title membership nor sort order.
+    fn title_card(&self, mut members: Vec<usize>) -> Card {
+        // A film's most recently played copy leads unless the user pinned
+        // another version. Keep incremental updates in sync with a fresh load.
+        if members.len() > 1 && self.items[members[0]].series.is_none() {
+            members.sort_by_cached_key(|&i| film_order(&self.items[i]));
+        }
+        self.card(members, Level::Title)
+    }
+
+    /// A progress tick changes neither title membership nor its stable slot.
     /// Return the old card so the view can detect changes to filtered lists.
     pub fn update_progress(
         &mut self,
@@ -524,7 +530,7 @@ impl Catalog {
             return None;
         }
         let title = *self.title_for.get(&index)?;
-        let card = self.card(self.titles[title].members.clone(), Level::Title);
+        let card = self.title_card(self.titles[title].members.clone());
         Some((index, std::mem::replace(&mut self.titles[title], card)))
     }
 
@@ -572,7 +578,7 @@ impl Catalog {
             .collect()
     }
 
-    pub(super) fn card(&self, members: Vec<usize>, level: Level) -> Card {
+    pub(crate) fn card(&self, members: Vec<usize>, level: Level) -> Card {
         let items = &self.items;
         let main = members[0];
         let m = &items[main];
@@ -1182,6 +1188,21 @@ mod tests {
     }
 
     #[test]
+    fn home_resumes_the_exact_rewatch_even_if_another_episode_copy_is_preferred() {
+        let mut hd = ep("hd", "Series", 1, 1);
+        hd.watched = true;
+        let mut uhd = ep("uhd", "Series", 1, 1);
+        uhd.watched = true;
+        uhd.position_ms = 60000;
+        uhd.last_played = 2000;
+        let db = Catalog::new(vec![hd, uhd]);
+        let title = &db.titles[0];
+        assert_eq!(title.files, [0]);
+        assert_eq!(title.next, Some(1));
+        assert_eq!(db.home_pick(title), 1);
+    }
+
+    #[test]
     fn a_show_continues_the_latest_rewatch_only_after_the_first_viewing() {
         let mut first = ep("one", "Series", 1, 1);
         first.watched = true;
@@ -1267,9 +1288,13 @@ mod release_tests {
             last_played: played,
             ..Default::default()
         };
-        let db = Catalog::new(vec![movie("HD", 1200), movie("UHD", 2)]);
+        let mut hd = movie("HD", 1200);
+        hd.position_ms = 60000;
+        let db = Catalog::new(vec![hd, movie("UHD", 2)]);
         assert_eq!(db.titles.len(), 1);
         assert_eq!(db.titles[0].main, 1);
         assert_eq!(db.playable(&db.titles[0]), vec![1]);
+        assert_eq!(db.titles[0].next, Some(0));
+        assert_eq!(db.home_pick(&db.titles[0]), 0);
     }
 }

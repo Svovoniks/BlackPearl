@@ -346,10 +346,15 @@ impl Browse {
             self.home.promote(&self.db, title_index);
         }
         let loc = &self.route.location;
-        if loc.page == BrowsePage::Search && loc.series.is_none() && loc.detail.is_none() {
+        let mirrored = self.mirroring();
+        if !mirrored
+            && loc.page == BrowsePage::Search
+            && loc.series.is_none()
+            && loc.detail.is_none()
+        {
             let query = loc.search.query.trim().to_lowercase();
             let updated = self.db.search(title, &loc.search, &query);
-            let row = self.cards.iter_mut().find(|card| card.main == title.main);
+            let row = self.cards.iter_mut().find(|card| card.main == old.main);
             match (row, updated) {
                 (Some(row), Some(updated)) => *row = updated,
                 (None, None) => (),
@@ -366,7 +371,9 @@ impl Browse {
                 } else {
                     self.db.card(row.members.clone(), row.level)
                 };
-                row.main = main;
+                if mirrored {
+                    row.main = main;
+                }
             }
         }
         cx.notify();

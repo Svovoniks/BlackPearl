@@ -13,6 +13,13 @@ pub(super) const MYSTERY: [&[&str]; 3] = [
     &["haven't started", "watched before"],
 ];
 impl Catalog {
+    pub(super) fn home_pick(&self, c: &Card) -> usize {
+        // Continue uses the same file as the time left and episode label.
+        // A rewatch may be on another copy of the preferred episode.
+        c.next
+            .unwrap_or_else(|| self.playable(c).first().copied().unwrap_or(c.main))
+    }
+
     pub(crate) fn matches_pick(&self, i: usize, [kind, length, seen]: [usize; 3]) -> bool {
         let c = &self.titles[i];
         let m = &self.items[c.main];
@@ -378,15 +385,7 @@ impl Browse {
     pub(super) fn play_pick(&self, c: &Card) -> BrowseEvent {
         // Start the chosen episode with normal show controls and countdown.
         // Only explicit Play all selections create a temporary queue.
-        let pick = if self.db.items[c.main].series.is_some() {
-            let files = self.db.playable(c);
-            c.next
-                .filter(|i| files.contains(i))
-                .or_else(|| files.first().copied())
-                .unwrap_or(c.main)
-        } else {
-            c.main
-        };
+        let pick = self.db.home_pick(c);
         BrowseEvent::Play(self.db.items[pick].id.clone())
     }
     pub(super) fn continue_card(&self, slot: usize) -> Option<(&Card, &MediaItem)> {
