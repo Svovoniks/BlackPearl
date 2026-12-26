@@ -26,6 +26,7 @@ pub(crate) use grouping::settle as group_shows;
 mod local;
 pub(crate) use local::Files as Sidecars;
 mod names;
+pub(crate) use names::audio as audio_path;
 pub(crate) use names::{filename_alias, numbered_movie_part};
 mod repair;
 pub(crate) use repair::wikipedia_lead_year;

@@ -254,6 +254,7 @@ impl Shell {
         self.phone.close_window();
         self.cancel_scan();
         self.save_playback(false, cx);
+        self.playback = Default::default();
         self.settings.update(cx, |s, cx| s.on_leave(cx));
         self.rooms.update(cx, |r, cx| r.leave(cx));
         self.player.update(cx, |p, cx| p.stop(cx));

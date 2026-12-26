@@ -174,6 +174,9 @@ pub(super) struct Media {
     pub subtitles: Option<Vec<Media>>,
 }
 impl Media {
+    pub fn audio_only(&self) -> bool {
+        crate::library::audio_path(std::path::Path::new(&format!("track{}", self.extension)))
+    }
     pub fn valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= 128

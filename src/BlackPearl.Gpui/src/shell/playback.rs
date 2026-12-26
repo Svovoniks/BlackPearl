@@ -6,13 +6,38 @@ use crate::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Local,
+    Room,
+}
+
+// A library action is local unless the user explicitly requested sharing.
+// A saved queue follows the active session, like Next in the player.
+enum Selection {
+    Local(String, bool),
+    Opened(Box<MediaItem>),
+    Together(String),
+    PlayAll(Vec<String>),
+    Queue(String, Vec<String>, usize),
+}
+
+impl Selection {
+    fn destination(&self, connected: bool) -> Destination {
+        match self {
+            Self::Together(_) => Destination::Room,
+            Self::Queue(..) if connected => Destination::Room,
+            _ => Destination::Local,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Playback {
     pub ids: Vec<String>,
     pub index: Option<usize>,
     pub queue: bool,
     pub current: Option<MediaItem>,
-    pub pending: Option<String>,
     pub title: Option<String>,
     pub room: bool,
     shuffle: bool,
@@ -81,6 +106,14 @@ fn season_queue(item: &MediaItem, items: &[MediaItem]) -> Option<QueueSelection>
 }
 
 impl Playback {
+    fn destination(&self) -> Destination {
+        if self.room {
+            Destination::Room
+        } else {
+            Destination::Local
+        }
+    }
+
     fn neighbor(&mut self, direction: i32, by_id: &HashMap<&str, &MediaItem>) -> Option<usize> {
         let available = |id: &str| by_id.get(id).is_some_and(|m| playable(m));
         let regular = |id: &str| available(id) && (self.queue || by_id[id].season != Some(0));
@@ -177,17 +210,7 @@ impl Shell {
             let item = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 match item {
-                    Ok(m) => {
-                        let id = m.id.clone();
-                        // A file opened from a different drive can match a saved
-                        // item by name. Play the supplied path, preserving its id.
-                        if let Some(item) = s.items.iter_mut().find(|item| item.id == id) {
-                            *item = m;
-                        } else {
-                            s.items.push(m);
-                        }
-                        s.play_item(&id, false, window, cx);
-                    }
+                    Ok(m) => s.request_play(Selection::Opened(Box::new(m)), window, cx),
                     Err(e) => s.status = format!("Could not open the file. {e}"),
                 }
                 cx.notify();
@@ -203,14 +226,137 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut m) = self.item(id).cloned() else {
+        self.request_play(Selection::Local(id.into(), restart), window, cx);
+    }
+
+    pub(super) fn play_together(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_play(Selection::Together(id.into()), window, cx);
+    }
+
+    pub(super) fn play_all(
+        &mut self,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_play(Selection::PlayAll(ids), window, cx);
+    }
+
+    pub(super) fn play_queue(
+        &mut self,
+        queue: String,
+        ids: Vec<String>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_play(Selection::Queue(queue, ids, index), window, cx);
+    }
+
+    fn request_play(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
+        let room = self.rooms.read(cx);
+        let destination = selection.destination(room.connected());
+        if let Selection::Together(id) = &selection
+            && !room.connected()
+        {
+            let music = self.item(id).is_some_and(MediaItem::is_music);
+            self.navigate(Page::Rooms, window, cx);
+            self.rooms.update(cx, |r, _| r.share_after_join(id.clone()));
+            self.status = if music {
+                "Create or join a room to listen together."
+            } else {
+                "Create or join a room to watch together."
+            }
+            .into();
+            return;
+        }
+        let prompt = match destination {
+            Destination::Local if room.warn_before_leaving() => window.prompt(
+                PromptLevel::Warning,
+                "Leave the room to play this?",
+                Some("Playing on this computer leaves the room and its voice chat. Choose Watch together or Listen together to play for everyone."),
+                &["Leave and play", "Stay in room"], cx),
+            Destination::Room if room.warn_before_replacing() => window.prompt(
+                PromptLevel::Warning, "Play yours for the room?",
+                Some("Starting your file replaces the other member’s stream for everyone."),
+                &["Play mine", "Keep watching"], cx),
+            _ => return self.start_selection(selection, destination, window, cx),
+        };
+        let session = self.rooms.read(cx).session_id().map(str::to_owned);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(0) = prompt.await {
+                let _ = this.update_in(cx, |s, window, cx| {
+                    // Never apply an answer to another room or a later connection.
+                    if session.is_some() && s.rooms.read(cx).session_id() == session.as_deref() {
+                        s.start_selection(selection, destination, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_selection(
+        &mut self,
+        selection: Selection,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, restart, list) = match selection {
+            Selection::Local(id, restart) => (id, restart, None),
+            Selection::Together(id) => (id, false, None),
+            Selection::Opened(item) => {
+                // Only replace a saved path after consent to leave the room.
+                let id = item.id.clone();
+                if let Some(row) = self.items.iter_mut().find(|row| row.id == id) {
+                    *row = *item;
+                } else {
+                    self.items.push(*item);
+                }
+                (id, false, None)
+            }
+            Selection::PlayAll(ids) => {
+                let Some(index) = ids
+                    .iter()
+                    .position(|id| self.item(id).is_some_and(playable))
+                else {
+                    self.status = "None of these files are available.".into();
+                    cx.notify();
+                    return;
+                };
+                (ids[index].clone(), false, Some((ids, index, false)))
+            }
+            Selection::Queue(queue, ids, index) => {
+                let Some(id) = ids.get(index).cloned() else {
+                    return;
+                };
+                if !self.item(&id).is_some_and(playable) {
+                    self.status = "This queue item is unavailable.".into();
+                    cx.notify();
+                    return;
+                }
+                if let Err(e) = self
+                    .queues
+                    .update(cx, |q, cx| q.activate_selection(&queue, &ids, index, cx))
+                {
+                    self.status = e.to_string();
+                    cx.notify();
+                    return;
+                }
+                (id, false, Some((ids, index, true)))
+            }
+        };
+        let Some(mut m) = self.item(&id).filter(|m| playable(m)).cloned() else {
+            self.status = "This file is unavailable. Reconnect its drive and rescan.".into();
+            cx.notify();
             return;
         };
-        if restart && playable(&m) && !m.is_music() {
+        if restart && !m.is_music() {
             // Save the previous decoder before clearing its place if it is
             // still open on this same title (including picture-in-picture).
             self.save_playback(false, cx);
-            if let Err(e) = self.library.restart_video(id) {
+            if let Err(e) = self.library.restart_video(&id) {
                 self.status = format!("Could not restart playback. {e}");
                 cx.notify();
                 return;
@@ -220,43 +366,38 @@ impl Shell {
                 item.position_ms = 0;
             }
         }
-        let ids = siblings(&m, &self.items);
-        self.playback.index = ids.iter().position(|i| i == id);
-        self.playback.ids = ids;
-        self.playback.queue = false;
+        if destination == Destination::Local
+            && (self.rooms.read(cx).connected() || self.rooms.read(cx).joining())
+        {
+            self.rooms.update(cx, |r, cx| r.leave(cx));
+        }
+        if let Some((ids, index, queue)) = list {
+            self.playback.ids = ids;
+            self.playback.index = Some(index);
+            self.playback.queue = queue;
+        } else {
+            self.playback.ids = siblings(&m, &self.items);
+            self.playback.index = self.playback.ids.iter().position(|i| i == &id);
+            self.playback.queue = false;
+        }
         self.playback.order.reset();
-        self.start_local(m, restart, window, cx);
+        self.start_item(m, restart, destination, window, cx);
     }
 
-    pub(super) fn play_list(
+    pub(super) fn start_phone_item(
         &mut self,
-        ids: Vec<String>,
-        index: usize,
-        queue: bool,
+        item: MediaItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((index, item)) = ids.iter().enumerate().skip(index).find_map(|(i, id)| {
-            self.item(id)
-                .filter(|m| playable(m))
-                .cloned()
-                .map(|m| (i, m))
-        }) else {
-            self.status = "None of these videos are available.".into();
-            cx.notify();
-            return;
-        };
-        self.playback.ids = ids;
-        self.playback.index = Some(index);
-        self.playback.queue = queue;
-        self.playback.order.reset();
-        self.start_local(item, false, window, cx);
+        self.start_item(item, false, Destination::Local, window, cx);
     }
 
-    pub(super) fn start_local(
+    fn start_item(
         &mut self,
         item: MediaItem,
         restart: bool,
+        destination: Destination,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -266,7 +407,7 @@ impl Shell {
             return;
         }
         let start = if restart { 0 } else { item.position_ms };
-        if self.rooms.read(cx).connected() && !item.is_music() {
+        if destination == Destination::Room {
             self.rooms.update(cx, |r, cx| {
                 r.start_video(item.path.clone(), item.queue_title(), start, cx)
             });
@@ -534,7 +675,7 @@ impl Shell {
             self.playback.order.going_back(&item.id);
         }
         self.playback.index = Some(index);
-        self.start_local(item, true, window, cx);
+        self.start_item(item, true, self.playback.destination(), window, cx);
         true
     }
 
@@ -568,11 +709,7 @@ impl Shell {
     pub(super) fn finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_playback(false, cx);
         self.player.update(cx, |p, cx| p.stop(cx));
-        let pending = self.playback.pending.take();
-        self.playback = Playback {
-            pending,
-            ..Default::default()
-        };
+        self.playback = Playback::default();
         self.queues
             .update(cx, |q, cx| q.set_playing(None, None, cx));
         self.return_from_player(window, cx);
@@ -696,7 +833,7 @@ impl Shell {
                         .cloned()
                 {
                     self.playback.index = Some(*i);
-                    self.start_local(m, false, window, cx);
+                    self.start_item(m, false, self.playback.destination(), window, cx);
                 }
             }
             Previous | Next => {
@@ -802,6 +939,11 @@ impl Shell {
                 }
             }
             RoomEvent::Status(s) => self.status = s.clone(),
+            RoomEvent::Share(id) => {
+                if self.rooms.read(cx).connected() {
+                    self.play_together(id, window, cx);
+                }
+            }
             RoomEvent::AddToHostQueue(id) => {
                 if self.rooms.read(cx).host_queues().is_some() {
                     self.queues
@@ -863,11 +1005,6 @@ impl Shell {
                     self.finished(window, cx);
                 }
             }
-        }
-        if self.rooms.read(cx).connected()
-            && let Some(id) = self.playback.pending.take()
-        {
-            self.play_item(&id, false, window, cx);
         }
         cx.notify();
     }

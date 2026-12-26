@@ -4,7 +4,7 @@ use super::local::Files;
 use super::*;
 use std::io::Read;
 
-pub(super) fn audio(path: &Path) -> bool {
+pub(crate) fn audio(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
         "mp3"

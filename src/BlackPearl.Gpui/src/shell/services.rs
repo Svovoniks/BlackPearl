@@ -138,7 +138,7 @@ impl Shell {
                     position_ms,
                     queue,
                 } => {
-                    if self.rooms.read(cx).connected() {
+                    if self.rooms.read(cx).connected() || self.rooms.read(cx).joining() {
                         continue;
                     }
                     let Some(mut item) = self
@@ -165,7 +165,7 @@ impl Shell {
                         self.playback.queue = true;
                         self.playback.ids = ids;
                         self.playback.index = Some(index);
-                        self.start_local(item, false, window, cx);
+                        self.start_phone_item(item, window, cx);
                     } else {
                         if let Some(m) = self.items.iter_mut().find(|m| m.id == id) {
                             m.position_ms = item.position_ms;

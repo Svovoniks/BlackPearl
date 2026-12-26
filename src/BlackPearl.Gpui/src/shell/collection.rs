@@ -328,22 +328,14 @@ impl Shell {
         }
         match event {
             Play(id) | Restart(id) => self.play_item(id, matches!(event, Restart(_)), window, cx),
-            WatchTogether(id) => {
-                if self.rooms.read(cx).connected() {
-                    self.play_item(id, false, window, cx);
-                } else {
-                    self.playback.pending = Some(id.clone());
-                    self.navigate(Page::Rooms, window, cx);
-                    self.status = "Create or join a room to watch together.".into();
-                }
-            }
+            WatchTogether(id) => self.play_together(id, window, cx),
             AddToQueue(id) => self
                 .queues
                 .update(cx, |q, cx| q.offer_add(vec![id.clone()], window, cx)),
             QueueMany(ids) => self
                 .queues
                 .update(cx, |q, cx| q.offer_add(ids.clone(), window, cx)),
-            PlayAll(ids) => self.play_list(ids.clone(), 0, false, window, cx),
+            PlayAll(ids) => self.play_all(ids.clone(), window, cx),
             OpenFolders => self.folders(window, cx),
             Rescan => self.rescan(window, cx),
             PageChanged(page) => {
@@ -436,7 +428,9 @@ impl Shell {
                     .update(cx, |player, cx| player.focus(window, cx));
             }
             QueueEvent::Dismissed => window.focus(&self.focus, cx),
-            QueueEvent::Play(ids, index) => self.play_list(ids.clone(), *index, true, window, cx),
+            QueueEvent::Play(queue, ids, index) => {
+                self.play_queue(queue.clone(), ids.clone(), *index, window, cx)
+            }
             QueueEvent::Changed(ids, index) => {
                 if self.playback.queue {
                     self.playback.ids = ids.clone();

@@ -30,7 +30,7 @@ pub use playback::{ShuffleOrder, step};
 use view::*;
 
 pub enum QueueEvent {
-    Play(Vec<String>, usize),
+    Play(String, Vec<String>, usize),
     Edit(serde_json::Value),
     Changed(Vec<String>, Option<usize>),
     Status(String),
@@ -647,10 +647,30 @@ impl Queues {
             self.recheck(cx);
             return;
         };
-        match self.activate(index, position, cx) {
-            Ok(ids) => cx.emit(QueueEvent::Play(ids, position)),
-            Err(e) => status(cx, format!("Could not save playback position. {e}")),
-        }
+        cx.emit(QueueEvent::Play(
+            q.id.clone(),
+            self.catalog.resolved(q),
+            position,
+        ));
+    }
+
+    // A room takeover prompt may be cancelled or outlive an edit to the queue.
+    pub fn activate_selection(
+        &mut self,
+        queue: &str,
+        ids: &[String],
+        position: usize,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(index) = self
+            .saved
+            .iter()
+            .position(|q| q.id == queue && self.catalog.resolved(q) == ids)
+        else {
+            anyhow::bail!("The selected queue changed. Choose the file again.")
+        };
+        self.activate(index, position, cx)?;
+        Ok(())
     }
 
     fn activate(

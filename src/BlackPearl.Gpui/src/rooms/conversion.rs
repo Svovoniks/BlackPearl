@@ -232,6 +232,11 @@ pub(super) struct Selection {
 }
 impl Selection {
     pub fn new(file: &Local, quality: &'static str, tracks: Option<&Tracks>) -> Self {
+        let quality = if file.media.audio_only() {
+            "original"
+        } else {
+            quality
+        };
         let tracks = tracks.filter(|_| quality != "original");
         Self {
             media: file.media.id.clone(),
