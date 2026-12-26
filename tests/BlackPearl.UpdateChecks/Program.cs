@@ -69,12 +69,13 @@ try
 
     // The installed files are checked against the installed release's published file list before an update installer.
     var installation = Path.Combine(directory, "installation"); Directory.CreateDirectory(Path.Combine(installation, "Models"));
-    var model = Encoding.UTF8.GetBytes("model"); File.WriteAllBytes(Path.Combine(installation, "Models", "model.bin"), model);
-    var list = Encoding.UTF8.GetBytes($"{Convert.ToHexString(SHA256.HashData(model))}\t{model.Length}\tModels\\model.bin\n");
+    var relativeModel = Path.Combine("Models", "model.bin");
+    var model = Encoding.UTF8.GetBytes("model"); File.WriteAllBytes(Path.Combine(installation, relativeModel), model);
+    var list = Encoding.UTF8.GetBytes($"{Convert.ToHexString(SHA256.HashData(model))}\t{model.Length}\t{relativeModel}\n");
     handler.Files["BlackPearl-files-0.2.0-win-x64.txt"] = list;
     handler.Tags["v0.2.0"] = JsonSerializer.Serialize(ReleaseObject("0.2.0", more: Asset("BlackPearl-files-0.2.0-win-x64.txt", "0.2.0", list)));
     Check(File.ReadAllBytes((await updates.DownloadAsync(partial!, directory, installation, null, default)).Single()).SequenceEqual(small), "an installation matching its release takes the update installer");
-    File.WriteAllText(Path.Combine(installation, "Models", "model.bin"), "edited");
+    File.WriteAllText(Path.Combine(installation, relativeModel), "edited");
     Check(File.ReadAllBytes((await updates.DownloadAsync(partial!, directory, installation, null, default)).Single()).SequenceEqual(bytes), "a changed installation gets the full installer");
     handler.Tags.Clear();
     Check(File.ReadAllBytes((await updates.DownloadAsync(partial!, directory, installation, null, default)).Single()).SequenceEqual(small), "a release without a file list relies on the installer's own version check");

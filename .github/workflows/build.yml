@@ -159,6 +159,8 @@ jobs:
           key: gpui-linux-${{ hashFiles('**/Cargo.lock', 'scripts/prepare-gpui-*') }}
       - name: Test Rust and compatibility with the existing desktop and room service
         run: |
+          dotnet restore tests/BlackPearl.UpdateChecks --locked-mode
+          dotnet run --project tests/BlackPearl.UpdateChecks -c Release --no-restore
           cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop
           cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop player::native::tests::decodes_seeks_and_resizes -- --exact --ignored
           python3 scripts/check-gpui-interop.py
