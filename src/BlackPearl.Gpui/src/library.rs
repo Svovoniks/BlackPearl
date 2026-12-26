@@ -173,6 +173,8 @@ pub struct MediaItem {
     #[serde(skip)]
     pub watched: bool,
     #[serde(skip)]
+    pub rewatch_finished: bool,
+    #[serde(skip)]
     pub position_ms: i64,
     #[serde(skip)]
     pub duration_ms: i64,
@@ -272,6 +274,7 @@ impl Default for MediaItem {
             extra: Default::default(),
             preferred_version: None,
             watched: Default::default(),
+            rewatch_finished: Default::default(),
             position_ms: Default::default(),
             duration_ms: Default::default(),
             last_played: Default::default(),

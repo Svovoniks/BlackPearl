@@ -352,6 +352,82 @@ fn only_active_resource_is_readable_and_frames_match_wire() -> Result<()> {
 }
 
 #[test]
+fn paused_desktop_close_preserves_phone_progress_and_watched_marks() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let item = db.all()?.remove(0);
+    let mut desktop = crate::library::store::PlaybackProgress::default();
+    assert!(desktop.report(20_000, false));
+    desktop.save(db, &item, 20_000, 120_000, false, false)?;
+    // A pause at the last throttled sample must flush it once.
+    assert!(!desktop.report(21_000, false));
+    assert!(desktop.report(21_000, true));
+    desktop.save(db, &item, 21_000, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("21000"));
+    f.host
+        .state
+        .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+    f.ask(json!({"type":"progress","id":"film","positionMs":65000,"durationMs":120000}));
+    let phone = db.all()?.remove(0);
+    assert_eq!(phone.position_ms, 65_000);
+    // Navigation, a duration correction and close all consult the decoder.
+    assert!(!desktop.report(21_000, true));
+    for duration in [120_000, 120_001] {
+        assert!(
+            desktop
+                .save(db, &item, 21_000, duration, true, false)?
+                .is_none()
+        );
+    }
+    assert_eq!(db.all()?.remove(0), phone);
+    // A deliberate seek flushed before the next decoder event still wins.
+    desktop.seek();
+    desktop.save(db, &item, 17_000, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("17000"));
+    f.ask(json!({"type":"mark-watched","id":"film","level":"movie","watched":true}));
+    desktop.save(db, &item, 17_000, 120_000, true, false)?;
+    let marked = db.all()?.remove(0);
+    assert!(marked.watched && marked.position_ms == 0);
+    // Continuing a video just marked watched is not a new rewatch session.
+    desktop.save(db, &item, 24_000, 120_000, false, false)?;
+    assert!(db.setting("rewatch:film")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn phone_progress_racing_the_final_paused_sample_wins() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let item = db.all()?.remove(0);
+    let mut desktop = crate::library::store::PlaybackProgress::default();
+    assert!(desktop.report(31_000, false));
+    desktop.save(db, &item, 31_000, 120_000, false, false)?;
+    f.host
+        .state
+        .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+    f.ask(json!({"type":"progress","id":"film","positionMs":76000,"durationMs":120000}));
+    assert!(desktop.report(31_325, true));
+    desktop.save(db, &item, 31_325, 120_000, true, false)?;
+    desktop.save(db, &item, 31_325, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("76000"));
+    // Resume, then explicitly finish at the same point as the last save.
+    desktop.save(db, &item, 37_000, 120_000, false, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("37000"));
+    desktop.save(db, &item, 37_000, 120_000, false, true)?;
+    let finished = db.all()?.remove(0);
+    assert!(finished.watched && finished.position_ms == 0);
+    let mut replay = crate::library::store::PlaybackProgress::default();
+    assert!(replay.report(34_000, false));
+    replay.save(db, &finished, 34_000, 120_000, false, true)?;
+    assert!(!replay.report(39_000, true));
+    replay.save(db, &finished, 39_000, 120_000, true, false)?;
+    assert!(db.all()?.remove(0).rewatch_finished);
+    Ok(())
+}
+
+#[test]
 fn pages_watched_progress_and_takeover() -> Result<()> {
     let mut f = Fixture::new()?;
     f.save("first", Some(1), "")?;
@@ -386,6 +462,7 @@ fn pages_watched_progress_and_takeover() -> Result<()> {
     assert_eq!(f.ask(json!({"type":"browse","unwatched":true}))["total"], 1);
     f.ask(json!({"type":"progress","id":"first","positionMs":1100000,"durationMs":1200000,"final":true}));
     assert_eq!(f.host.db.setting("watched:first")?.as_deref(), Some("true"));
+    assert!(f.host.db.setting("rewatch:first")?.is_none());
     f.ask(json!({"type":"mark-watched","id":"second","level":"season","season":1,"watched":true}));
     assert_eq!(
         f.ask(json!({"type":"browse"}))["entries"][0]["watched"],

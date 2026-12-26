@@ -259,7 +259,7 @@ impl Browse {
             );
         }
         let playable = m.available && !m.is_virtual;
-        let resume = !m.is_music() && m.position_ms >= 10_000 && !m.watched;
+        let resume = m.can_resume();
         let play_label = if resume {
             format!("Resume at {}", clock(m.position_ms / 1000))
         } else if m.is_music() {

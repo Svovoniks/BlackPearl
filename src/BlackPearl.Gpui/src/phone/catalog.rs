@@ -202,11 +202,15 @@ fn progress(host: &Host, phone: &str, msg: &Value) -> Result<()> {
             &format!("played:{id}"),
             &chrono::Utc::now().timestamp_millis().to_string(),
         )?;
-        if ended {
+        if ended && !watched {
             store::put(&tx, &format!("watched:{id}"), "true")?;
-            store::put(&tx, &format!("rewatch:{id}"), "0")?;
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("rewatch:{id}")],
+            )?;
         } else if watched && rewatch {
-            store::put(&tx, &format!("rewatch:{id}"), &position.to_string())?;
+            let time = if ended { 0 } else { position };
+            store::put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
         }
     }
     if duration > 0 {

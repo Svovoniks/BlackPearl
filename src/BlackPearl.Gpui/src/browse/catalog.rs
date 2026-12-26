@@ -330,6 +330,41 @@ pub(crate) fn preferred_for_playback(
     });
     files
 }
+// First viewings take priority. A completed show only comes back if a
+// rewatch is its most recent viewing. Resume that exact copy, or advance
+// past the full episode range after watching it to the end.
+fn next_rewatch(items: &[MediaItem], members: &[usize], considered: &[usize]) -> Option<usize> {
+    let regular_only = considered.iter().any(|&i| regular(&items[i]));
+    let latest = members
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let m = &items[i];
+            !m.is_virtual && (!regular_only || regular(m))
+        })
+        .max_by_key(|&i| {
+            let m = &items[i];
+            (
+                m.last_played,
+                m.available && m.watched && (m.can_resume() || m.rewatch_finished),
+            )
+        })?;
+    let last = &items[latest];
+    if !last.available || !last.watched {
+        return None;
+    }
+    if last.can_resume() {
+        return Some(latest);
+    }
+    if !last.rewatch_finished {
+        return None;
+    }
+    let order = |m: &MediaItem| (m.season.unwrap_or(i32::MAX), m.episode.unwrap_or(i32::MAX));
+    let (season, episode) = order(last);
+    let end = (season, last.episode_end.unwrap_or(episode));
+    considered.iter().copied().find(|&i| order(&items[i]) > end)
+}
+
 pub(crate) fn regular(m: &MediaItem) -> bool {
     m.season != Some(0) && !m.is_bonus
 }
@@ -565,9 +600,12 @@ impl Catalog {
         let resume = playable
             .iter()
             .copied()
-            .filter(|&i| items[i].position_ms >= 10_000 && !items[i].watched)
+            .filter(|&i| items[i].can_resume() && (m.series.is_none() || !items[i].watched))
             .max_by_key(|&i| items[i].last_played);
-        let next = resume.or_else(|| considered.iter().copied().find(|&i| !completed(i)));
+        let mut next = resume.or_else(|| considered.iter().copied().find(|&i| !completed(i)));
+        if next.is_none() && watched && m.series.is_some() && !m.is_music() {
+            next = next_rewatch(items, &members, &considered);
+        }
         let mut total = 0f64;
         let mut seen = 0f64;
         for &i in &considered {
@@ -1098,6 +1136,61 @@ mod tests {
         assert_eq!(db.versions(0), [0]);
         assert!(db.browse(&Location::new(BrowsePage::Library)).is_empty());
     }
+    #[test]
+    fn watched_films_offer_resume_and_start_over_until_the_place_is_cleared() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let db = crate::library::Library::open(temp.path())?;
+        let film = MediaItem {
+            id: "film".into(),
+            title: "Film".into(),
+            path: "Film.mp4".into(),
+            kind: "Movie".into(),
+            available: true,
+            ..Default::default()
+        };
+        db.save(&film)?;
+        db.save_progress("film", 90_000, 90_000, true)?;
+        let watched = db.all()?.remove(0);
+        assert!(watched.watched && !watched.rewatch_finished && !watched.can_resume());
+        db.save_progress("film", 34_000, 90_000, false)?;
+        let catalog = Catalog::new(db.all()?);
+        assert!(catalog.items[0].can_resume() && catalog.titles[0].watched);
+        assert_eq!(catalog.titles[0].next, Some(0));
+        db.restart_video("film")?;
+        db.save_progress("film", 3_000, 90_000, false)?;
+        let catalog = Catalog::new(db.all()?);
+        assert!(catalog.items[0].watched && !catalog.items[0].can_resume());
+        assert_eq!(catalog.titles[0].next, None);
+        assert!(db.setting("rewatch:film")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_show_continues_the_latest_rewatch_only_after_the_first_viewing() {
+        let mut first = ep("one", "Series", 1, 1);
+        first.watched = true;
+        first.position_ms = 34_000;
+        first.last_played = 30;
+        first.episode_end = Some(2);
+        let mut next = ep("three", "Series", 1, 3);
+        let continuing = |first: &MediaItem, next: &MediaItem| {
+            Catalog::new(vec![first.clone(), next.clone()]).titles[0].next
+        };
+        assert_eq!(continuing(&first, &next), Some(1));
+        next.watched = true;
+        next.last_played = 40;
+        assert_eq!(continuing(&first, &next), None);
+        first.last_played = 50;
+        assert_eq!(continuing(&first, &next), Some(0));
+        first.position_ms = 0;
+        first.rewatch_finished = true;
+        assert_eq!(continuing(&first, &next), Some(1));
+        next.rewatch_finished = true;
+        next.last_played = 60;
+        assert_eq!(continuing(&first, &next), None);
+    }
+
     #[test]
     fn a_hidden_unfinished_title_returns_after_later_playback() {
         let mut first = ep("one", "Series", 1, 1);

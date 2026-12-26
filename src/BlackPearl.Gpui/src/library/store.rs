@@ -61,6 +61,11 @@ pub(crate) struct PlaybackProgress {
 
 impl PlaybackProgress {
     pub fn report(&mut self, position_ms: i64, paused: bool) -> bool {
+        // Finish can leave the credits running. Ignore them until an
+        // explicit seek or replay begins a new viewing.
+        if self.last_save.is_some() && !self.reported && !self.seeking {
+            return false;
+        }
         self.reported = true;
         self.seeking
             || self.last_save.is_none_or(|(at, position)| {
@@ -270,11 +275,13 @@ impl Library {
         if !watched {
             point.position_ms = time;
         }
-        if ended {
+        if ended && !watched {
             point.watched = true;
-            point.position_ms = 0;
             put(&tx, &format!("watched:{id}"), "true")?;
-            put(&tx, &format!("rewatch:{id}"), "0")?;
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("rewatch:{id}")],
+            )?;
         } else if watched && watched_at_start && (finished || time >= 10_000) {
             // Marking a video watched during playback does not start a rewatch.
             point.position_ms = time;
@@ -360,6 +367,10 @@ pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
 }
 
 impl MediaItem {
+    pub fn can_resume(&self) -> bool {
+        !self.is_music() && self.position_ms >= 10_000
+    }
+
     pub(crate) fn read_settings(&mut self, settings: &HashMap<String, String>) {
         let value = |key: &str| {
             settings
@@ -376,6 +387,9 @@ impl MediaItem {
             .get(&format!("version:{}", self.title_key()))
             .cloned();
         self.watched = value("watched") == Some("true");
+        // WPF stores a zero when a rewatch finishes. A missing key means
+        // the episode was only watched once (or its place was cleared).
+        self.rewatch_finished = self.watched && value("rewatch") == Some("0");
         self.position_ms = number(if self.watched { "rewatch" } else { "position" });
         self.last_played = number("played");
         self.hidden_at = number("continue-hidden");
