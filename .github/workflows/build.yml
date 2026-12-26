@@ -164,6 +164,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop
           cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop player::native::tests::decodes_seeks_and_resizes -- --exact --ignored
+          cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop rooms::session::fixture::two_clients_listen_together_with_album_tags -- --exact --ignored
           python3 scripts/check-gpui-interop.py
           cargo clean --profile dev --manifest-path src/BlackPearl.Gpui/Cargo.toml
       - name: Prepare native media components

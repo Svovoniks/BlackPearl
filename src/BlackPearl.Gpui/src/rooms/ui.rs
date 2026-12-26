@@ -187,7 +187,7 @@ impl Rooms {
                         row()
                             .justify_end()
                             .child(self.button("cancel", "Cancel", false, cx, |this, _, cx| {
-                                this.pending_share = None;
+                                this.pending_share.cancel();
                                 this.prompt = None;
                                 this.error = None;
                                 cx.notify();

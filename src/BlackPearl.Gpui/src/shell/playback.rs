@@ -1012,7 +1012,50 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaItem, Playback, QueueSelection, season_queue, siblings};
+    use super::{
+        Destination, MediaItem, Playback, QueueSelection, Selection, season_queue, siblings,
+    };
+
+    #[test]
+    fn only_explicit_sharing_or_active_room_queues_can_start_streams() {
+        let id = String::from("film");
+        for action in [
+            Selection::Local(id.clone(), false),
+            Selection::Local(id.clone(), true),
+            Selection::Opened(Box::new(episode(&id, 1))),
+            Selection::PlayAll(vec![id.clone()]),
+        ] {
+            assert_eq!(action.destination(true), Destination::Local);
+            assert_eq!(action.destination(false), Destination::Local);
+        }
+        let queue = Selection::Queue("q".into(), vec![id.clone()], 0);
+        assert_eq!(queue.destination(true), Destination::Room);
+        assert_eq!(queue.destination(false), Destination::Local);
+        let together = Selection::Together(id);
+        assert_eq!(together.destination(true), Destination::Room);
+        assert_eq!(together.destination(false), Destination::Room);
+    }
+
+    #[test]
+    fn shared_album_advances_in_track_order_and_stays_in_room() {
+        let tracks = [2, 1, 3].map(|n| MediaItem {
+            kind: "Music".into(),
+            series: Some("Test album".into()),
+            artist: Some("Test artist".into()),
+            ..episode(&n.to_string(), n)
+        });
+        let by_id = tracks.iter().map(|item| (item.id.as_str(), item)).collect();
+        let mut player = Playback {
+            ids: siblings(&tracks[1], &tracks),
+            room: true,
+            index: Some(0),
+            current: Some(tracks[1].clone()),
+            ..Default::default()
+        };
+        assert_eq!(player.ids, ["1", "2", "3"]);
+        assert_eq!(player.neighbor(1, &by_id), Some(1));
+        assert_eq!(player.destination(), Destination::Room);
+    }
     fn episode(id: &str, number: i32) -> MediaItem {
         MediaItem {
             id: id.into(),

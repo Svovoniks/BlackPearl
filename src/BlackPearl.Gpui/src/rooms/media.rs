@@ -761,6 +761,12 @@ async fn serve_http(
         ".mkv" => "video/x-matroska",
         ".webm" => "video/webm",
         ".avi" => "video/x-msvideo",
+        ".flac" => "audio/flac",
+        ".mp3" => "audio/mpeg",
+        ".m4a" | ".m4b" => "audio/mp4",
+        ".wav" => "audio/wav",
+        ".ogg" | ".oga" | ".opus" => "audio/ogg",
+        ".aac" => "audio/aac",
         _ => "application/octet-stream",
     };
     socket.write_all(format!("HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",end-start).as_bytes()).await?;

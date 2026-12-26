@@ -9,6 +9,22 @@ use tokio_tungstenite::accept_async;
 const CODE: &str = "123456789ABCDEF012345678";
 const ALICE: &str = "00000000000000000000000000000001";
 const BOB: &str = "00000000000000000000000000000002";
+
+#[test]
+fn sharing_is_for_one_chosen_connection_only() {
+    use super::super::PendingShare;
+    let choose = || PendingShare::Choosing("film".into());
+    let mut cancelled = choose();
+    cancelled.cancel();
+    assert!(cancelled.begin_join().take_joined().is_none());
+    let mut interrupted = choose().begin_join();
+    interrupted.cancel();
+    assert!(interrupted.take_joined().is_none());
+    assert!(choose().begin_join().begin_join().take_joined().is_none());
+    let mut joined = choose().begin_join();
+    assert_eq!(joined.take_joined().as_deref(), Some("film"));
+    assert!(joined.take_joined().is_none());
+}
 type ServerSocket = WebSocketStream<TcpStream>;
 
 async fn write(socket: &mut ServerSocket, wire: Wire) {
@@ -277,6 +293,102 @@ async fn desktop_interop_stream_and_switch_roles() {
     })
     .await
     .expect("Desktop room test timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires libmpv and ffmpeg"]
+async fn two_clients_listen_together_with_album_tags() {
+    use super::super::takeover_warning;
+    use crate::player::{TestOptions, TestSession};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(service(listener));
+    let alice = Client::new(&address, true).await;
+    let bob = Client::new(&address, false).await;
+    let idle = bob.until(|s| s.host() == Some(ALICE)).await;
+    assert!(takeover_warning(false, &Snapshot::default()));
+    assert!(!takeover_warning(false, &idle));
+
+    let dir = tempfile::tempdir().unwrap();
+    for number in 1..=2 {
+        let title = format!("Track {number}");
+        let path = dir.path().join(format!("{number}.flac"));
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=cl=stereo:r=44100",
+                    "-t",
+                    "3",
+                    "-metadata",
+                    "artist=Test artist",
+                    "-metadata",
+                    "album=Test album",
+                    "-metadata",
+                    &format!("title={title}")
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = path.to_str().unwrap().to_owned();
+        let local = Local::open(path.clone(), title.clone()).unwrap();
+        assert!(
+            conversion::Selection::new(&local, "720p", None)
+                .preparing()
+                .is_none()
+        );
+        alice
+            .send(Command::Start(path.clone(), title.clone(), 0))
+            .await;
+        assert_eq!(alice.opened().await, path);
+        let source = bob.opened().await;
+        let state = bob
+            .until(|s| s.media.as_ref().is_some_and(|m| m.title == title))
+            .await;
+        assert!(state.media.as_ref().unwrap().audio_only());
+        assert!(state.stream.is_none());
+        assert!(takeover_warning(false, &state));
+        assert!(!takeover_warning(true, &state));
+        let session = TestSession::start(TestOptions {
+            path: source.into(),
+            start_ms: 0,
+            volume: 0,
+            muted: true,
+            silent: true,
+            width: 160,
+            height: 90,
+            audio_languages: String::new(),
+            subtitle_languages: String::new(),
+            subtitles: false,
+        })
+        .unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = session.take();
+                assert!(update.error.is_none(), "{:?}", update.error);
+                if let Some(s) = update.state
+                    && s.ready
+                    && s.position > 0
+                    && s.audio_only
+                {
+                    assert_eq!(s.artist, "Test artist");
+                    assert_eq!(s.album, "Test album");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("guest did not decode the shared track");
+    }
+    fixture.abort();
 }
 
 #[tokio::test]

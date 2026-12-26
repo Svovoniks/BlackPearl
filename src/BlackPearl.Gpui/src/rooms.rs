@@ -90,7 +90,7 @@ pub struct Rooms {
     voice_joining: bool,
     last_saved: Instant,
     local_item: Option<String>,
-    pending_share: Option<String>,
+    pending_share: PendingShare,
     resume: Option<String>,
     sharing: std::collections::HashSet<String>,
     browser: Option<catalog::Visitor>,
@@ -121,6 +121,32 @@ pub struct Rooms {
 }
 
 impl EventEmitter<RoomEvent> for Rooms {}
+
+#[derive(Default)]
+enum PendingShare {
+    #[default]
+    None,
+    Choosing(String),
+    Joining(String),
+}
+
+impl PendingShare {
+    fn cancel(&mut self) {
+        *self = Self::None;
+    }
+    fn begin_join(&mut self) -> Self {
+        match std::mem::take(self) {
+            Self::Choosing(id) => Self::Joining(id),
+            _ => Self::None,
+        }
+    }
+    fn take_joined(&mut self) -> Option<String> {
+        match std::mem::take(self) {
+            Self::Joining(id) => Some(id),
+            _ => None,
+        }
+    }
+}
 
 // A joining guest may have the membership list but no stream snapshot yet.
 // An unknown stream is never implicit permission to replace it.
@@ -154,7 +180,7 @@ impl Rooms {
         let input = cx.new(|cx| TextInput::new("Room name or invitation", theme, cx));
         cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Escape => {
-                this.pending_share = None;
+                this.pending_share.cancel();
                 this.prompt = None;
                 this.error = None;
                 cx.notify();
@@ -237,7 +263,7 @@ impl Rooms {
             voice_joining: false,
             last_saved: Instant::now(),
             local_item: None,
-            pending_share: None,
+            pending_share: PendingShare::None,
             resume: None,
             sharing: Default::default(),
             browser: None,
@@ -349,7 +375,11 @@ impl Rooms {
         self.sender.is_some() && !self.connected()
     }
     pub fn share_after_join(&mut self, id: String) {
-        self.pending_share = Some(id);
+        self.pending_share = if self.joining() {
+            PendingShare::Joining(id)
+        } else {
+            PendingShare::Choosing(id)
+        };
     }
     pub fn warn_before_leaving(&self) -> bool {
         self.connected() && self.roster.people.len() != 1
@@ -681,7 +711,7 @@ impl Rooms {
         cx.notify();
     }
     pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.pending_share = None;
+        self.pending_share.cancel();
         if self.state.media.is_some() {
             cx.emit(RoomEvent::Stop);
         }
@@ -723,7 +753,7 @@ impl Rooms {
         cx.notify();
     }
     pub fn on_open_queues(&mut self, cx: &mut Context<Self>) {
-        self.pending_share = None;
+        self.pending_share.cancel();
         self.presence_task = None;
         if self.host_queues().is_none() && self.viewing.is_some() {
             self.close_catalog(cx);
@@ -737,7 +767,7 @@ impl Rooms {
             .map(|p| p.name.clone())
     }
     pub fn on_leave(&mut self, cx: &mut Context<Self>) {
-        self.pending_share = None;
+        self.pending_share.cancel();
         self.presence_task = None;
         if self.viewing.is_some() {
             self.close_catalog(cx);
@@ -929,7 +959,7 @@ impl Rooms {
         };
         // Only the next connection chosen on the room page owns the request.
         // A second attempt while the first is connecting abandons it.
-        let share = self.pending_share.take().filter(|_| self.sender.is_none());
+        let share = self.pending_share.begin_join();
         self.leave(cx);
         self.pending_share = share;
         let (tx, rx) = async_channel::bounded(128);
@@ -1147,7 +1177,7 @@ impl Rooms {
                     }
                     self.voice_snapshot(cx);
                     if self.state.host().is_some() && self.state.host() == self.roster.host() {
-                        if let Some(id) = self.pending_share.take() {
+                        if let Some(id) = self.pending_share.take_joined() {
                             self.resume = None;
                             cx.emit(RoomEvent::Share(id));
                         } else if self.resume.take().is_some() && self.state.media.is_none() {
@@ -1247,7 +1277,7 @@ impl Rooms {
                 }
                 // A guest receives Open before the first authoritative State.
                 // Take the request before automatic navigation leaves Rooms.
-                let share = self.pending_share.take();
+                let share = self.pending_share.take_joined();
                 cx.emit(RoomEvent::Play {
                     source,
                     title: media.title,

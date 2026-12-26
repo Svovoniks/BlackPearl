@@ -8,6 +8,8 @@ mod keyboard;
 mod languages;
 mod media;
 mod native;
+#[cfg(test)]
+pub(crate) use native::{Options as TestOptions, Session as TestSession};
 mod pip;
 mod queue;
 use crate::queues::QueueChange;
