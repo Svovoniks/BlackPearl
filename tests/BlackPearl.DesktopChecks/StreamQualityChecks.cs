@@ -200,7 +200,8 @@ static class StreamQualityChecks
 
             // Original says what sending the file takes, and the menu what the viewer's connection carries.
             string Detail(int row) { var item = Control<ListBox>("QualityChoices").Items[row]!; return (string)item.GetType().GetProperty("Detail")!.GetValue(item)!; }
-            await Wait(() => System.Text.RegularExpressions.Regex.IsMatch(Detail(0), @"^The file, about \d+(\.\d)? Mbps$"), "Original says what sending the file takes", 10);
+            var separator = System.Text.RegularExpressions.Regex.Escape(System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator);
+            await Wait(() => System.Text.RegularExpressions.Regex.IsMatch(Detail(0), $@"^The file, about \d+({separator}\d)? Mbps$"), "Original says what sending the file takes", 10);
             Console.WriteLine("Original: " + Detail(0));
             var offerCard = Control<Border>("QualityOffer");
             // Riley's app reports its speed every second, as a viewer's does every two while it pulls video.
