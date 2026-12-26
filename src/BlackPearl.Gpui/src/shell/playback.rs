@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    library::store::PlaybackProgress,
     player::{QueueData, QueueRequest, QueueRow},
     queues::{self, QueueSelection},
 };
@@ -17,8 +18,7 @@ pub(super) struct Playback {
     shuffle: bool,
     loop_all: bool,
     pub(super) order: ShuffleOrder,
-    last_save: Option<Instant>,
-    position: Option<(i64, i64)>,
+    progress: PlaybackProgress,
 }
 
 fn playable(item: &MediaItem) -> bool {
@@ -203,9 +203,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(m) = self.item(id).cloned() else {
+        let Some(mut m) = self.item(id).cloned() else {
             return;
         };
+        if restart && playable(&m) && !m.is_music() {
+            // Save the previous decoder before clearing its place if it is
+            // still open on this same title (including picture-in-picture).
+            self.save_playback(false, cx);
+            if let Err(e) = self.library.restart_video(id) {
+                self.status = format!("Could not restart playback. {e}");
+                cx.notify();
+                return;
+            }
+            m.position_ms = 0;
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+                item.position_ms = 0;
+            }
+        }
         let ids = siblings(&m, &self.items);
         self.playback.index = ids.iter().position(|i| i == id);
         self.playback.ids = ids;
@@ -294,8 +308,7 @@ impl Shell {
         self.playback.current = item;
         self.playback.room = room;
         self.playback.title = Some(title.clone());
-        self.playback.position = None;
-        self.playback.last_save = None;
+        self.playback.progress = PlaybackProgress::default();
         self.languages(cx);
         self.player.update(cx, |p, cx| {
             p.open(source.into(), title, start, cx);
@@ -528,28 +541,26 @@ impl Shell {
     pub(super) fn save_playback(&mut self, ended: bool, cx: &mut Context<Self>) {
         // Progress events are throttled. Read through to the decoder when the
         // user seeks while paused and immediately closes the window.
-        if self.playback.position.is_none() && !ended {
-            return;
-        }
-        let player = self.player.read(cx);
-        let (position, duration) = (player.position_ms(), player.duration_ms());
         let Some(current) = self.playback.current.as_ref().filter(|m| !m.is_music()) else {
             return;
         };
-        match self
-            .library
-            .save_progress(&current.id, position, duration, ended)
-        {
-            Ok(()) => {
-                self.playback.last_save = Some(Instant::now());
+        let player = self.player.read(cx);
+        match self.playback.progress.save(
+            &self.library,
+            current,
+            player.position_ms(),
+            player.duration_ms(),
+            player.paused(),
+            ended,
+        ) {
+            Ok(Some(point)) => {
                 if let Some(m) = self.items.iter_mut().find(|m| m.id == current.id) {
-                    m.position_ms = if ended { 0 } else { position };
-                    m.watched |= ended;
-                }
-                if ended {
-                    self.playback.position = None;
+                    m.position_ms = point.position_ms;
+                    m.watched = point.watched;
+                    m.last_played = point.last_played;
                 }
             }
+            Ok(None) => {}
             Err(e) => self.status = format!("Could not save playback progress. {e}"),
         }
     }
@@ -709,15 +720,7 @@ impl Shell {
                 if self.playback.room {
                     self.rooms.update(cx, |r, _| r.set_duration(*duration_ms));
                 }
-                let changed = self.playback.position != Some((*position_ms, *duration_ms));
-                self.playback.position = Some((*position_ms, *duration_ms));
-                if changed
-                    && (*paused
-                        || self
-                            .playback
-                            .last_save
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
-                {
+                if self.playback.progress.report(*position_ms, *paused) {
                     self.save_playback(false, cx);
                 }
                 return;
@@ -749,6 +752,9 @@ impl Shell {
                 position_ms,
                 seek,
             } => {
+                if *seek {
+                    self.playback.progress.seek();
+                }
                 if self.playback.room {
                     self.rooms
                         .update(cx, |r, cx| r.playback(*playing, *position_ms, *seek, cx));
@@ -854,7 +860,6 @@ impl Shell {
             }
             RoomEvent::Stop => {
                 if self.playback.room {
-                    self.player.update(cx, |p, cx| p.stop(cx));
                     self.finished(window, cx);
                 }
             }

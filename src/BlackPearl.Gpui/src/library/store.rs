@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
     PRAGMA journal_mode=WAL;
@@ -39,6 +40,80 @@ pub(crate) fn get_json<T: DeserializeOwned + Default>(db: &Connection, key: &str
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResumePoint {
+    pub watched: bool,
+    pub position_ms: i64,
+    pub last_played: i64,
+}
+
+/// One decoder session. The shell's catalog can be reloaded from the phone
+/// while paused, so keep our own record of what the desktop actually saved.
+#[derive(Default)]
+pub(crate) struct PlaybackProgress {
+    reported: bool,
+    seeking: bool,
+    last_save: Option<(Instant, i64)>,
+    checkpoint: Option<ResumePoint>,
+}
+
+impl PlaybackProgress {
+    pub fn report(&mut self, position_ms: i64, paused: bool) -> bool {
+        self.reported = true;
+        self.seeking
+            || self.last_save.is_none_or(|(at, position)| {
+                position != position_ms && (paused || at.elapsed() >= Duration::from_secs(5))
+            })
+    }
+
+    pub fn seek(&mut self) {
+        self.seeking = true;
+    }
+
+    pub fn save(
+        &mut self,
+        library: &Library,
+        item: &MediaItem,
+        position_ms: i64,
+        duration_ms: i64,
+        paused: bool,
+        ended: bool,
+    ) -> Result<Option<ResumePoint>> {
+        if !ended
+            && !self.seeking
+            && (!self.reported || self.last_save.is_some_and(|(_, pos)| pos == position_ms))
+        {
+            return Ok(None);
+        }
+        // A phone can save as soon as pause is published, before the decoder
+        // reports its final position. Check in the same transaction as the write.
+        let expected = (paused && !ended && !self.seeking).then(|| {
+            self.checkpoint.unwrap_or(ResumePoint {
+                watched: item.watched,
+                position_ms: item.position_ms,
+                last_played: item.last_played,
+            })
+        });
+        let saved = library.write_progress(
+            &item.id,
+            position_ms,
+            duration_ms,
+            ended,
+            item.watched,
+            expected,
+        )?;
+        // A superseded pause is consumed too. A failed transaction, however,
+        // must still be retried on navigation or close.
+        self.last_save = Some((Instant::now(), position_ms));
+        self.reported = !ended;
+        self.seeking = false;
+        if saved.is_some() {
+            self.checkpoint = saved;
+        }
+        Ok(saved)
+    }
 }
 
 impl Library {
@@ -120,6 +195,20 @@ impl Library {
         Ok(tx.commit()?)
     }
 
+    pub fn restart_video(&self, id: &str) -> Result<()> {
+        // Start over drops the old place immediately, even if the new session
+        // closes before a rewatch reaches the ten-second save threshold.
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        put(&tx, &format!("position:{id}"), "0")?;
+        tx.execute(
+            "DELETE FROM settings WHERE key=?1",
+            [format!("rewatch:{id}")],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    #[cfg(test)]
     pub fn save_progress(
         &self,
         id: &str,
@@ -127,8 +216,21 @@ impl Library {
         duration_ms: i64,
         ended: bool,
     ) -> Result<()> {
+        self.write_progress(id, position_ms, duration_ms, ended, true, None)?;
+        Ok(())
+    }
+
+    fn write_progress(
+        &self,
+        id: &str,
+        position_ms: i64,
+        duration_ms: i64,
+        ended: bool,
+        watched_at_start: bool,
+        expected: Option<ResumePoint>,
+    ) -> Result<Option<ResumePoint>> {
         if position_ms < 0 && !ended {
-            return Ok(());
+            return Ok(None);
         }
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -141,9 +243,23 @@ impl Library {
             .optional()?
             .unwrap_or(false);
         if music {
-            return Ok(());
+            return Ok(None);
         }
         let watched = setting(&tx, &format!("watched:{id}"))?.as_deref() == Some("true");
+        let number = |key: &str| -> Result<i64> {
+            Ok(setting(&tx, &format!("{key}:{id}"))?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or_default()
+                .max(0))
+        };
+        let mut point = ResumePoint {
+            watched,
+            position_ms: number(if watched { "rewatch" } else { "position" })?,
+            last_played: number("played")?,
+        };
+        if expected.is_some_and(|old| old != point) {
+            return Ok(None);
+        }
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };
         put(
@@ -151,20 +267,28 @@ impl Library {
             &format!("position:{id}"),
             &if watched { 0 } else { time }.to_string(),
         )?;
-        if watched && (finished || time >= 10_000) {
-            put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
+        if !watched {
+            point.position_ms = time;
         }
         if ended {
+            point.watched = true;
+            point.position_ms = 0;
             put(&tx, &format!("watched:{id}"), "true")?;
             put(&tx, &format!("rewatch:{id}"), "0")?;
+        } else if watched && watched_at_start && (finished || time >= 10_000) {
+            // Marking a video watched during playback does not start a rewatch.
+            point.position_ms = time;
+            put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
         }
         if position_ms >= 10_000 {
-            put(&tx, &format!("played:{id}"), &now().to_string())?;
+            point.last_played = now();
+            put(&tx, &format!("played:{id}"), &point.last_played.to_string())?;
         }
         if duration_ms > 0 {
             put(&tx, &format!("duration:{id}"), &duration_ms.to_string())?;
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(Some(point))
     }
 
     pub fn all(&self) -> Result<Vec<MediaItem>> {
