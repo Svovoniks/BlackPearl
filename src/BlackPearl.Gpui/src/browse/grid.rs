@@ -621,7 +621,7 @@ impl Browse {
                     })
                     .opacity(0.)
                     .group_hover("poster", |s| s.opacity(1.))
-                    .hover(move |s| s.bg(t.accent_soft))
+                    .hover(move |s| s.bg(if state { gpui::black() } else { t.ink }))
                     .child(icon(
                         0xe73e,
                         13.,
