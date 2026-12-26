@@ -61,10 +61,16 @@ pub enum BrowseEvent {
     AddTitle(String),
     WatchTogether(String),
     Restart(String),
-    HideContinue { id: String, title: String },
+    HideContinue {
+        id: String,
+        title: String,
+    },
     PlayAll(Vec<String>),
     SetWatched(Vec<String>, bool),
-    MarkDetailWatched(String),
+    MarkSelectedWatched {
+        files: Vec<String>,
+        grouped: Vec<String>,
+    },
     QueueMany(Vec<String>),
     FixMatch(String),
     FindSubtitles(String),

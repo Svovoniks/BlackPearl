@@ -340,7 +340,10 @@ impl Browse {
                                         false,
                                     )
                                 } else {
-                                    BrowseEvent::MarkDetailWatched(m.id.clone())
+                                    BrowseEvent::MarkSelectedWatched {
+                                        files: vec![m.id.clone()],
+                                        grouped: vec![],
+                                    }
                                 },
                                 cx,
                             )),

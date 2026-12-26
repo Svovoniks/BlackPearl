@@ -252,14 +252,37 @@ impl Library {
         ids: impl IntoIterator<Item = &'a str>,
         watched: bool,
     ) -> Result<()> {
+        self.write_watch_marks(ids.into_iter().map(|id| (id, false)), watched)
+    }
+
+    // Details and bulk selection reset directly selected movies and episodes.
+    // A selected show or season can contain multiple unfinished copies.
+    pub fn mark_selected_watched<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a str>,
+        grouped: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let direct = files.into_iter().map(|id| (id, true));
+        let episodes = grouped.into_iter().map(|id| (id, false));
+        self.write_watch_marks(direct.chain(episodes), true)
+    }
+
+    fn write_watch_marks<'a>(
+        &self,
+        ids: impl IntoIterator<Item = (&'a str, bool)>,
+        watched: bool,
+    ) -> Result<()> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for id in ids {
+        for (id, reset) in ids {
             put(
                 &tx,
                 &format!("watched:{id}"),
                 if watched { "true" } else { "false" },
             )?;
+            if reset {
+                put(&tx, &format!("position:{id}"), "0")?;
+            }
             // Card and phone marks end a rewatch. They also reach overlapping
             // files on unmark, so keep each copy's first-viewing place.
             tx.prepare_cached("DELETE FROM settings WHERE key=?1")?
@@ -268,25 +291,14 @@ impl Library {
         Ok(tx.commit()?)
     }
 
-    // Only the Details button also resets the selected file on marking it
-    // watched (ToggleDetailWatched). A card can cover an entire show.
-    pub fn mark_detail_watched(&self, id: &str) -> Result<()> {
-        self.reset_playback(id, true)
-    }
-
     pub fn restart_video(&self, id: &str) -> Result<()> {
         // Start over drops the old place immediately, even if the new session
         // closes before a rewatch reaches the ten-second save threshold.
-        self.reset_playback(id, false)
-    }
-
-    fn reset_playback(&self, id: &str, mark_watched: bool) -> Result<()> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if mark_watched {
-            put(&tx, &format!("watched:{id}"), "true")?;
+        if setting(&tx, &format!("watched:{id}"))?.as_deref() != Some("true") {
+            put(&tx, &format!("position:{id}"), "0")?;
         }
-        put(&tx, &format!("position:{id}"), "0")?;
         tx.execute(
             "DELETE FROM settings WHERE key=?1",
             [format!("rewatch:{id}")],

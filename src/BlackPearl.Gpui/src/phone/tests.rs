@@ -255,12 +255,47 @@ fn watch_history_distinguishes_card_marks_from_details_and_start_over() -> Resul
         assert_eq!(film.watched, watched);
         assert_eq!(film.position_ms, if watched { 0 } else { 61_000 });
     }
-    db.mark_detail_watched("film")?;
+    db.mark_selected_watched(["film"], [])?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
     db.mark_watched("film", false)?;
     db.save_progress("film", 61_000, 240_000, false)?;
     db.restart_video("film")?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
+    // Starting over on a watched video clears just the rewatch place.
+    db.save_progress("film", 61_000, 240_000, false)?;
+    db.mark_watched("film", true)?;
+    db.set_setting("rewatch:film", "30000")?;
+    db.restart_video("film")?;
+    assert_eq!(db.setting("rewatch:film")?, None);
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("61000"));
+    assert!(db.all()?.remove(0).watched);
+    Ok(())
+}
+
+#[test]
+fn watch_history_bulk_selection_resets_direct_files_only() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    f.save("film", None, "")?;
+    f.save("episode", Some(1), "")?;
+    f.save("grouped", Some(2), "")?;
+    for id in ["film", "episode", "grouped"] {
+        db.save_progress(id, 61_000, 240_000, false)?;
+        db.set_setting(&format!("rewatch:{id}"), "32000")?;
+    }
+    db.mark_selected_watched(["film", "episode"], ["grouped"])?;
+    for item in db.all()? {
+        assert!(item.watched && item.position_ms == 0);
+        assert_eq!(db.setting(&format!("rewatch:{}", item.id))?, None);
+    }
+    db.mark_many_watched(["film", "episode", "grouped"], false)?;
+    for item in Library::open(f.root.path())?.all()? {
+        assert!(!item.watched);
+        assert_eq!(
+            item.position_ms,
+            if item.id == "grouped" { 61_000 } else { 0 }
+        );
+    }
     Ok(())
 }
 
@@ -890,7 +925,7 @@ fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
     assert!(desktop.report(21_000, true));
     let mut save = || desktop.save(db, &item, 21_000, 120_000, true, false);
     save()?;
-    db.mark_detail_watched("film")?;
+    db.mark_selected_watched(["film"], [])?;
     save()?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
     assert!(db.setting("rewatch:film")?.is_none());
@@ -905,7 +940,7 @@ fn undoing_a_watch_mark_restores_the_paused_place_once() -> Result<()> {
     assert_eq!(db.all()?.remove(0), phone);
     // A phone can also save after the mark was undone but before the
     // desktop has seen that undo. Its newer place must still win.
-    db.mark_detail_watched("film")?;
+    db.mark_selected_watched(["film"], [])?;
     save()?;
     db.mark_watched("film", false)?;
     f.ask(json!({"type":"progress","id":"film","positionMs":72000,"durationMs":120000}));

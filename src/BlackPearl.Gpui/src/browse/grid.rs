@@ -793,25 +793,31 @@ impl Browse {
         let can_reset = watchable
             .clone()
             .any(|card| card.watched || card.progress > 0.);
-        let watch_ids = |watched| {
-            watchable
-                .clone()
-                .flat_map(|card| self.watch_ids(card, watched))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
+        let mut files = Vec::new();
+        let mut grouped = Vec::new();
+        for card in watchable.clone() {
+            if card.level == Level::File || self.db.items[card.main].series.is_none() {
+                files.extend(self.watch_ids(card, true));
+            } else {
+                grouped.extend(self.watch_ids(card, true));
+            }
+        }
+        let clear = watchable
+            .flat_map(|card| self.watch_ids(card, false))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         [
             ("Play all", BrowseEvent::PlayAll(ids.clone()), playable),
             ("Add to queue", BrowseEvent::QueueMany(ids), playable),
             (
                 "Mark as watched",
-                BrowseEvent::SetWatched(watch_ids(true), true),
+                BrowseEvent::MarkSelectedWatched { files, grouped },
                 can_watch,
             ),
             (
                 "Mark as unwatched",
-                BrowseEvent::SetWatched(watch_ids(false), false),
+                BrowseEvent::SetWatched(clear, false),
                 can_reset,
             ),
             (
