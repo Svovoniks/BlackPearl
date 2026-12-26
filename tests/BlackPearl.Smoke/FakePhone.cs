@@ -17,11 +17,11 @@ sealed class PhoneServerSocket : IAsyncDisposable
     readonly SemaphoreSlim sending = new(1, 1);
     public readonly Channel<WireMessage> Received = Channel.CreateUnbounded<WireMessage>();
     readonly CancellationTokenSource lifetime = new();
-    public static async Task<PhoneServerSocket> Open(string url, string pcId)
+    public static async Task<PhoneServerSocket> Open(string url, string pcId, bool television = false)
     {
         var result = new PhoneServerSocket();
         await result.socket.ConnectAsync(PhoneRemoteProtocol.ServerSocket(url), CancellationToken.None);
-        await result.Send(new("remote-phone", Target: pcId, Number: 1));
+        await result.Send(new(television ? "remote-tv" : "remote-phone", Target: pcId, Number: 1));
         _ = Task.Run(async () =>
         {
             try { while (await SocketMessages.ReadAsync(result.socket, result.lifetime.Token) is { } message) result.Received.Writer.TryWrite(message); }
@@ -75,10 +75,10 @@ sealed class FakePhone : IAsyncDisposable
     readonly ConcurrentQueue<RtcCandidate> early = new();
     bool answered;
 
-    public static async Task<FakePhone> Connect(string url, string pcId, string phone, string key)
+    public static async Task<FakePhone> Connect(string url, string pcId, string phone, string key, bool television = false)
     {
         var result = new FakePhone { phone = phone, key = key };
-        result.server = await PhoneServerSocket.Open(url, pcId);
+        result.server = await PhoneServerSocket.Open(url, pcId, television);
         if (await result.server.Next("remote-welcome") is not { } welcome) throw new IOException("No welcome from the room server");
         var servers = result.servers = Wire.Read<RemoteWelcome>(welcome.Data!).IceServers ?? [];
         // A PC's home-network socket hands out the session id to offer under (PHONE-REMOTE.md, "On the home network").
