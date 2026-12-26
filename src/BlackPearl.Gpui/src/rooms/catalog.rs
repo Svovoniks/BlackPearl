@@ -426,7 +426,9 @@ impl Offers {
             } else {
                 0
             },
-            position_ms: if section == Some("continue") && !m.watched {
+            // The library snapshot maps watched titles to their rewatch
+            // position. Only Continue cards expose that position.
+            position_ms: if section == Some("continue") {
                 m.position_ms.max(0)
             } else {
                 0
@@ -524,7 +526,7 @@ impl Offers {
             if b.home {
                 let mut continuing: Vec<_> = source
                     .iter()
-                    .filter(|c| c.started && !c.watched && !c.hidden && c.next.is_some())
+                    .filter(|c| c.started && !c.hidden && c.next.is_some())
                     .collect();
                 continuing.sort_by_key(|c| std::cmp::Reverse(c.last_played));
                 cards.extend(
@@ -596,12 +598,10 @@ impl Offers {
                     && let Some(next) = card.next
                 {
                     let m = &self.db.items[next];
-                    if let Some(series) = &m.series
-                        && let Some(episode) = self
-                            .children(&m.id, Some(m.season.unwrap_or(-1)))
-                            .into_iter()
-                            .find(|c| c.main == next)
-                    {
+                    if let Some(series) = &m.series {
+                        // A rewatch can point to a different release than
+                        // the preferred copy shown on the season page.
+                        let episode = self.db.card(vec![next], Level::File);
                         let mut entry = self.entry(&episode, section, local.is_some());
                         entry.title = limit(&format!("{series} · {}", entry.title), 180);
                         return entry;
@@ -633,12 +633,7 @@ impl Offers {
                             .find(|c| matches!(c.level,Level::Season(s) if Some(s)==a.season))?
                             .art
                     }
-                    "episode" if m.series.is_some() => {
-                        self.children(&a.id, Some(m.season.unwrap_or(-1)))
-                            .into_iter()
-                            .find(|c| c.main == i)?
-                            .art
-                    }
+                    "episode" if m.series.is_some() => self.db.card(vec![i], Level::File).art,
                     _ => None,
                 }?;
                 jpeg(
@@ -658,11 +653,7 @@ impl Offers {
         Some(Command::Start(
             self.paths.get(id)?.clone(),
             m.queue_title(),
-            if resume && !m.watched {
-                m.position_ms.max(0)
-            } else {
-                0
-            },
+            if resume { m.position_ms.max(0) } else { 0 },
         ))
     }
 }
@@ -1221,8 +1212,16 @@ mod tests {
             db.start(&resume.id, false),
             Some(Command::Start(_, _, 0))
         ));
+        let rewatch = &home.entries[1];
+        assert_eq!(rewatch.id, "film-3");
+        assert_eq!(rewatch.home_section.as_deref(), Some("continue"));
+        assert_eq!(rewatch.position_ms, 60000);
         assert!(matches!(
-            db.start("film-3", true),
+            db.start(&rewatch.id, true),
+            Some(Command::Start(_, _, 60000))
+        ));
+        assert!(matches!(
+            db.start(&rewatch.id, false),
             Some(Command::Start(_, _, 0))
         ));
         let unstarted = db
@@ -1245,6 +1244,51 @@ mod tests {
                 .iter()
                 .all(|c| c.position_ms == 0)
         );
+    }
+
+    #[test]
+    fn shared_continue_uses_the_rewatched_episode_and_its_saved_place() {
+        let db = Offers::new(vec![
+            MediaItem {
+                watched: true,
+                last_played: 5,
+                ..episode(1, 1)
+            },
+            MediaItem {
+                watched: true,
+                last_played: 7,
+                ..episode(1, 2)
+            },
+            MediaItem {
+                id: "second-copy".into(),
+                path: "/private/directory/other.mp4".into(),
+                watched: true,
+                position_ms: 42_000,
+                last_played: 12,
+                ..episode(1, 2)
+            },
+        ]);
+        // The regular season page uses a different release of episode 2.
+        assert_eq!(db.db.titles[0].files, [0, 1]);
+        let home = db
+            .page(Browse {
+                home: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let card = &home.entries[0];
+        assert_eq!(card.home_section.as_deref(), Some("continue"));
+        assert_eq!(card.id, "second-copy");
+        assert_eq!(card.level, "episode");
+        assert_eq!(card.position_ms, 42_000);
+        assert!(matches!(
+            db.start(&card.id, true),
+            Some(Command::Start(path, _, 42_000)) if path == "/private/directory/other.mp4"
+        ));
+        assert!(matches!(
+            db.start(&card.id, false),
+            Some(Command::Start(_, _, 0))
+        ));
     }
 
     #[test]
