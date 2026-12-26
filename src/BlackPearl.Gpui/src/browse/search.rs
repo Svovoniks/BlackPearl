@@ -490,9 +490,7 @@ impl Browse {
                     {
                         self.ids(i)
                     }
-                    Some((Menu::AddQueue(_) | Menu::AddSelected, _)) => {
-                        self.selection.iter().flat_map(|&i| self.ids(i)).collect()
-                    }
+                    Some((Menu::AddQueue(_) | Menu::AddSelected, _)) => self.selected_ids(),
                     _ => return,
                 };
                 self.queues.update(cx, |queues, cx| {

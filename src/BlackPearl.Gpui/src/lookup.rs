@@ -446,8 +446,8 @@ impl Lookup {
             Pending::Search,
             self.key(cx),
             debounce,
-            move |library, root, key, stop| {
-                let providers = Providers::new(&library, root, stop, key, false)?;
+            move |library, _, key, stop| {
+                let providers = Providers::new(&library, stop, key, false)?;
                 matching::search(&providers, &library, &query, item.as_ref())
             },
             move |this, result, cx| {
@@ -519,18 +519,18 @@ impl Lookup {
         if jobs.is_empty() {
             return;
         }
-        let root = self.root.clone();
+        let library = self.library.clone();
         let stop = self.stop.clone();
         cx.spawn(async move |view, cx| {
             for (n, url) in jobs {
                 if stop.stopped() {
                     break;
                 }
-                let dir = root.clone();
+                let db = library.clone();
                 let token = stop.clone();
                 let path = cx
                     .background_spawn(async move {
-                        http::Network::new(dir, token, String::new(), false, String::new())
+                        http::Network::new(&db, token, String::new(), false, String::new())
                             .ok()?
                             .artwork(&url, false)
                             .ok()
@@ -636,8 +636,8 @@ impl Lookup {
                         Pending::Save,
                         self.key(cx),
                         false,
-                        move |library, root, key, stop| {
-                            let p = Providers::new(&library, root, stop, key, false)?;
+                        move |library, _, key, stop| {
+                            let p = Providers::new(&library, stop, key, false)?;
                             catalog::fix(&p, &library, &snapshot, &title)
                         },
                         Self::saved,
@@ -654,8 +654,8 @@ impl Lookup {
                         Pending::Details,
                         self.key(cx),
                         false,
-                        move |library, root, key, stop| {
-                            let p = Providers::new(&library, root, stop, key, false)?;
+                        move |library, _, key, stop| {
+                            let p = Providers::new(&library, stop, key, false)?;
                             let mut t = p.details(&title)?;
                             p.episodes(&mut t)?;
                             let poster = t
@@ -704,7 +704,6 @@ impl Lookup {
         }
         let stop = Stop::default();
         self.refresh_stop = Some(stop.clone());
-        let root = self.root.clone();
         let library = self.library.clone();
         let key = self.key(cx);
         let (tx, rx) = async_channel::bounded::<String>(1);
@@ -734,7 +733,7 @@ impl Lookup {
                             "Could not read the saved TMDB key. Check the system keychain."
                         )
                     })?;
-                    let providers = Providers::new(&library, root, cancel, key, mode != 4)?;
+                    let providers = Providers::new(&library, cancel, key, mode != 4)?;
                     let report = |s| {
                         let _ = tx.try_send(s);
                     };

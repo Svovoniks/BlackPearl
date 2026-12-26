@@ -203,8 +203,11 @@ impl Library {
         let library = Self {
             root: std::path::absolute(root)?,
             retention_checked: Default::default(),
+            tmdb_relay: Default::default(),
         };
-        library.connect()?.execute_batch(SCHEMA)?;
+        let db = library.connect()?;
+        db.execute_batch(SCHEMA)?;
+        library.configure_relay(&db)?;
         Ok(library)
     }
 
@@ -219,7 +222,22 @@ impl Library {
         setting(&self.connect()?, key)
     }
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        put(&self.connect()?, key, value)
+        let db = self.connect()?;
+        put(&db, key, value)?;
+        if matches!(key, "server" | "tmdb-relay") {
+            self.configure_relay(&db)?;
+        }
+        Ok(())
+    }
+
+    fn configure_relay(&self, db: &Connection) -> Result<()> {
+        let server = setting(db, "server")?.unwrap_or_default();
+        let switch = setting(db, "tmdb-relay")?;
+        self.tmdb_relay.configure(
+            &server,
+            matches!(switch.as_deref(), None | Some("true" | "on")),
+        );
+        Ok(())
     }
 
     pub fn folders(&self) -> Result<Vec<LibraryFolder>> {

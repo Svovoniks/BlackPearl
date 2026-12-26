@@ -1,8 +1,12 @@
 //! All I/O runs on background workers. No request headers are shared between
 //! API and file requests, including when the API offers a download redirect.
+mod relay;
+use crate::library::Library;
 use anyhow::{Result, bail, ensure};
+pub(crate) use relay::Relay;
+use relay::{Failure, Key};
 use reqwest::{
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
 };
 use serde_json::Value;
@@ -191,11 +195,19 @@ fn normalize_key(value: &str) -> Option<&str> {
     .then_some(s)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Resource {
+    Metadata,
+    Artwork,
+    Episodes,
+}
+
 pub(crate) struct Network {
     pub root: PathBuf,
     pub stop: Stop,
     http: Client,
-    key: Option<String>,
+    key: Option<Key>,
+    relay: Arc<Relay>,
     fresh: bool,
     scope: String,
     requests: Mutex<std::collections::HashMap<String, Arc<Mutex<bool>>>>,
@@ -204,15 +216,25 @@ pub(crate) struct Network {
 }
 
 impl Network {
-    pub fn new(root: PathBuf, stop: Stop, key: String, fresh: bool, scope: String) -> Result<Self> {
+    pub fn new(
+        library: &Library,
+        stop: Stop,
+        key: String,
+        fresh: bool,
+        scope: String,
+    ) -> Result<Self> {
         let key = if key.trim().is_empty() {
-            normalize_key(crate::bundled_tmdb().unwrap_or(""))
+            crate::bundled_tmdb()
+                .and_then(normalize_key)
+                .map(|s| Key::Bundled(s.to_owned()))
         } else {
-            Some(normalize_key(&key).ok_or_else(|| anyhow::anyhow!("Check the saved TMDB key."))?)
-        }
-        .map(str::to_owned);
+            let key =
+                normalize_key(&key).ok_or_else(|| anyhow::anyhow!("Check the saved TMDB key."))?;
+            Some(Key::Personal(key.to_owned()))
+        };
         Ok(Self {
-            root,
+            root: library.root.clone(),
+            relay: library.tmdb_relay.clone(),
             stop,
             key,
             http: client(false)?,
@@ -229,7 +251,7 @@ impl Network {
         has_key: bool,
         fixtures: impl IntoIterator<Item = (&'static str, Value)>,
     ) {
-        self.key = has_key.then(|| "fixture".into());
+        self.key = has_key.then(|| Key::Bundled("fixture".into()));
         self.requests.lock().unwrap().clear();
         self.fixtures = Some(
             fixtures
@@ -245,10 +267,22 @@ impl Network {
         hash(&format!(
             "{}|{}",
             self.scope,
-            self.key.as_deref().unwrap_or_default()
+            self.key.as_ref().map(Key::value).unwrap_or_default()
         ))
     }
-    fn fetch(&self, mut url: Url, art: bool) -> Result<Vec<u8>> {
+    fn fetch(&self, url: Url, resource: Resource) -> Result<Vec<u8>> {
+        self.fetch_with(url, resource, |request| {
+            request.send().map_err(Failure::from)
+        })
+    }
+
+    fn fetch_with(
+        &self,
+        mut url: Url,
+        resource: Resource,
+        mut execute: impl FnMut(RequestBuilder) -> Result<Response, Failure>,
+    ) -> Result<Vec<u8>> {
+        let art = resource == Resource::Artwork;
         #[cfg(test)]
         if let Some(fixtures) = &self.fixtures {
             // A title request can return different rows for different spellings.
@@ -269,23 +303,19 @@ impl Network {
         loop {
             self.stop.check()?;
             ensure!(https(&url), "Unsupported metadata URL.");
-            let mut request = self.http.get(url.clone());
+            ensure!(url.origin() == origin, "Unsupported provider redirect.");
+            let mut key = None;
             let gate = if art {
                 ensure!(artwork_host(&url), "Unsupported artwork host.");
                 None
             } else {
-                ensure!(url.origin() == origin, "Unsupported provider redirect.");
                 Some(match url.host_str() {
                     Some("api.themoviedb.org") => {
-                        let key = self
-                            .key
-                            .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("TMDB needs a saved key."))?;
-                        request = if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            request.query(&[("api_key", key)])
-                        } else {
-                            request.bearer_auth(key)
-                        };
+                        key = Some(
+                            self.key
+                                .as_ref()
+                                .ok_or_else(|| anyhow::anyhow!("TMDB needs a saved key."))?,
+                        );
                         &TMDB
                     }
                     Some("api.tvmaze.com") => &TVMAZE,
@@ -294,14 +324,7 @@ impl Network {
                 })
             };
             let lease = gate.map(|g| g.enter(&self.stop)).transpose()?;
-            self.stop.check()?;
-            let response = request.send().map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("The provider took too long to answer.")
-                } else {
-                    anyhow::anyhow!("Could not reach the provider.")
-                }
-            })?;
+            let response = self.send(&url, key, &mut execute)?;
             let status = response.status();
             if status.is_redirection() {
                 ensure!(hops < 5, "Too many redirects.");
@@ -324,9 +347,26 @@ impl Network {
                     continue;
                 }
             }
+            if resource == Resource::Episodes && status.as_u16() == 404 {
+                return Ok(b"null".to_vec());
+            }
             ensure!(status.is_success(), "Provider returned {status}.");
-            return limited(response, if art { 20 << 20 } else { 10 << 20 });
+            let limit = match resource {
+                Resource::Artwork => 20 << 20,
+                Resource::Metadata => 10 << 20,
+                Resource::Episodes => 16 << 20,
+            };
+            let data = limited(response, limit)?;
+            self.stop.check()?;
+            return Ok(data);
         }
+    }
+
+    // Followed shows keep their own listing cache. An absent season is a
+    // meaningful result, but a room server without the relay is not.
+    pub fn episode_list(&self, url: Url) -> Result<Value> {
+        let data = self.fetch(url, Resource::Episodes)?;
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("Unreadable episode listing."))
     }
 
     pub fn json(&self, url: Url) -> Result<Value> {
@@ -336,7 +376,7 @@ impl Network {
             "{}|{}|{}",
             url,
             self.scope,
-            self.key.as_deref().unwrap_or_default()
+            self.key.as_ref().map(Key::value).unwrap_or_default()
         ));
         let cache = self
             .root
@@ -370,7 +410,7 @@ impl Network {
         {
             return Ok(json);
         }
-        let data = self.fetch(url, false)?;
+        let data = self.fetch(url, Resource::Metadata)?;
         let json: Value = serde_json::from_slice(&data)
             .map_err(|_| anyhow::anyhow!("Unreadable provider response."))?;
         ensure!(
@@ -423,7 +463,7 @@ impl Network {
                 return Ok(path);
             }
         }
-        let data = self.fetch(url, true)?;
+        let data = self.fetch(url, Resource::Artwork)?;
         self.stop.check()?;
         let (data, ext) = check_image(data)?;
         let name = format!("{}.{ext}", &format!("{:X}", Sha256::digest(&data))[..32]);
@@ -527,7 +567,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let url = Url::parse("https://api.tvmaze.com/shows/1")?;
         let mut net = Network::new(
-            dir.path().to_owned(),
+            &Library::open(dir.path())?,
             Stop::default(),
             String::new(),
             true,

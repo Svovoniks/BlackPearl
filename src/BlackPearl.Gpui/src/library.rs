@@ -80,6 +80,7 @@ pub struct ScanReport {
 pub struct Library {
     pub(crate) root: PathBuf,
     retention_checked: std::sync::Arc<std::sync::Mutex<i64>>,
+    pub(crate) tmdb_relay: std::sync::Arc<crate::lookup::http::Relay>,
 }
 
 // Keep unknown properties when a newer desktop version has written the file.

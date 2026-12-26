@@ -758,11 +758,18 @@ impl Browse {
             .collect()
     }
     pub(super) fn ids(&self, index: usize) -> Vec<String> {
-        self.db
-            .playable(&self.cards[index])
-            .iter()
-            .map(|&i| self.db.items[i].id.clone())
-            .collect()
+        self.db.action_ids(
+            [&self.cards[index]],
+            self.display_specials,
+            self.route.location.library_filter(),
+        )
+    }
+    pub(super) fn selected_ids(&self) -> Vec<String> {
+        self.db.action_ids(
+            self.selection.iter().map(|&i| &self.cards[i]),
+            self.display_specials,
+            self.route.location.library_filter(),
+        )
     }
     pub(super) fn select(&mut self, i: usize, shift: bool, cx: &mut Context<Self>) {
         if shift && let Some(anchor) = self.anchor {
@@ -777,7 +784,7 @@ impl Browse {
         cx.notify();
     }
     pub(super) fn selection_actions(&self) -> [(&'static str, BrowseEvent, bool); 5] {
-        let ids: Vec<String> = self.selection.iter().flat_map(|&i| self.ids(i)).collect();
+        let ids = self.selected_ids();
         let playable = !ids.is_empty();
         let removal = self.removable(self.selection.iter().copied());
         let removable = !removal.is_empty();

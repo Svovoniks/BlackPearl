@@ -116,6 +116,8 @@ impl Shell {
         browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let rooms = cx.new(|cx| Rooms::new(library.clone(), theme, window, cx));
         let settings = cx.new(|cx| Settings::new(library.clone(), theme, window, cx));
+        let specials = settings.read(cx).display_specials_within_seasons();
+        browse.update(cx, |b, cx| b.set_display_specials(specials, cx));
         settings.update(cx, |s, cx| s.set_data_directory(options.data.clone(), cx));
         let acquisition =
             cx.new(|cx| Acquisition::new(library.clone(), options.data.clone(), theme, window, cx));
@@ -442,6 +444,11 @@ impl Shell {
                 }
                 if matches!(*key, "plugins" | "follow-settings") {
                     self.acquisition.update(cx, |a, cx| a.refresh(cx));
+                }
+                if *key == "metadata-options" {
+                    let specials = self.settings.read(cx).display_specials_within_seasons();
+                    self.browse
+                        .update(cx, |b, cx| b.set_display_specials(specials, cx));
                 }
                 if matches!(*key, "metadata-options" | "mixedMusic") {
                     self.reload(false, None, window, cx);

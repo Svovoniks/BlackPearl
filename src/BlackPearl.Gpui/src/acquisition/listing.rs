@@ -1,11 +1,10 @@
 //! Match the numbering already used on disk. A catalog lookup never changes
 //! the library's metadata or artwork.
 use super::follow::{Engine, Listing};
-use crate::library::MediaItem;
-use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Client;
+use crate::{library::MediaItem, lookup::http::Network};
+use anyhow::{Result, ensure};
 use serde_json::Value;
-use std::{io::Read, time::Duration};
+use url::Url;
 
 fn number(v: &Value) -> Option<i32> {
     v.as_i64()
@@ -68,17 +67,9 @@ impl Engine {
         } else {
             providers.extend(["tmdb", "tvmaze"])
         }
-        let key = if key.trim().is_empty() {
-            crate::bundled_tmdb().unwrap_or("")
-        } else {
-            key
-        }
-        .trim();
-        let key = key.strip_prefix("Bearer ").unwrap_or(key);
         let mut tried = std::collections::HashSet::new();
         for p in providers {
-            if !matches!(p, "tmdb" | "tvmaze") || !tried.insert(p) || p == "tmdb" && key.is_empty()
-            {
+            if !matches!(p, "tmdb" | "tvmaze") || !tried.insert(p) {
                 continue;
             }
             let id = std::iter::once(&member)
@@ -95,46 +86,30 @@ impl Engine {
             let Some(id) = id.filter(|i| *i > 0) else {
                 continue;
             };
-            let client = Client::builder()
-                .user_agent("BlackPearl")
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
-            let get = |path: &str| -> Result<Value> {
-                self.stop.check()?;
-                let req = if p == "tmdb" {
-                    let req = client
-                        .get(format!("https://api.themoviedb.org/3/{path}"))
-                        .query(&[("language", options["language"].as_str().unwrap_or("en-US"))]);
-                    if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        req.query(&[("api_key", key)])
-                    } else {
-                        req.bearer_auth(key)
-                    }
+            let network = Network::new(
+                &self.lib,
+                self.stop.clone(),
+                if p == "tmdb" {
+                    key.to_owned()
                 } else {
-                    client.get(format!("https://api.tvmaze.com/{path}"))
+                    String::new()
+                },
+                false,
+                String::new(),
+            )?;
+            if p == "tmdb" && !network.has_tmdb() {
+                continue;
+            }
+            let get = |path: &str| -> Result<Value> {
+                let url = if p == "tmdb" {
+                    let mut url = Url::parse(&format!("https://api.themoviedb.org/3/{path}"))?;
+                    url.query_pairs_mut()
+                        .append_pair("language", options["language"].as_str().unwrap_or("en-US"));
+                    url
+                } else {
+                    Url::parse(&format!("https://api.tvmaze.com/{path}"))?
                 };
-                let response = req
-                    .send()
-                    .map_err(|_| anyhow::anyhow!("Couldn't reach {p}."))?;
-                if response.status().as_u16() == 404 {
-                    return Ok(Value::Null);
-                }
-                ensure!(
-                    response.status().is_success(),
-                    "{p} returned HTTP {}.",
-                    response.status().as_u16()
-                );
-                let mut bytes = Vec::new();
-                response
-                    .take(16 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .context("Episode listing interrupted.")?;
-                ensure!(
-                    bytes.len() <= 16 * 1024 * 1024,
-                    "Episode listing was too large."
-                );
-                Ok(serde_json::from_slice(&bytes)?)
+                network.episode_list(url)
             };
             let mut rows = Vec::new();
             if p == "tvmaze" {
@@ -187,7 +162,6 @@ impl Engine {
                         .collect::<Vec<_>>();
                     ensure!(seasons.len() <= 500, "Too many seasons.");
                     for n in seasons {
-                        std::thread::sleep(Duration::from_millis(100));
                         let json = get(&format!("tv/{id}/season/{n}"))?;
                         ensure!(
                             number(&json["season_number"]) == Some(n)

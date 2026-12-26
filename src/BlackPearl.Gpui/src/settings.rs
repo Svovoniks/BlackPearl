@@ -78,7 +78,21 @@ const SECTIONS: [(Section, &str); 9] = [
     (Section::Updates, "Updates & about"),
 ];
 
-const DEFAULT_SERVER: &str = "https://backrooms.svovolabs.com";
+pub(crate) const DEFAULT_SERVER: &str = "https://backrooms.svovolabs.com";
+fn saved_server(value: &str) -> &str {
+    match value.trim() {
+        "" | "https://watchroom-rooms.svovoniks.chatgpt.site" | "https://31-76-63-229.sslip.io" => {
+            DEFAULT_SERVER
+        }
+        server => server,
+    }
+}
+
+pub(crate) fn relay_server(value: &str) -> Option<String> {
+    let server = preferences::server_url(saved_server(value))?;
+    (server.scheme() == "https").then(|| server.as_str().trim_end_matches('/').to_owned())
+}
+
 const KEYS: &[(&str, &str)] = &[
     ("theme", "dark"),
     ("colorTheme", "sage"),
@@ -170,12 +184,16 @@ impl Settings {
                 .unwrap_or_default();
             values.insert("name", name);
         }
-        if matches!(
-            values["server"].as_str(),
-            "" | "https://watchroom-rooms.svovoniks.chatgpt.site" | "https://31-76-63-229.sslip.io"
-        ) {
-            values.insert("server", DEFAULT_SERVER.to_owned());
-        }
+        values.insert("server", saved_server(&values["server"]).to_owned());
+        let mut relay = library.tmdb_relay.subscribe();
+        cx.spawn(async move |view, cx| {
+            while relay.changed().await.is_ok() {
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let metadata: Metadata =
             serde_json::from_str(&values["metadata-options"]).unwrap_or_default();
         let providers = metadata.order();

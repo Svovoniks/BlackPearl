@@ -119,6 +119,7 @@ pub struct Browse {
     theme: Theme,
     library: crate::library::Library,
     db: Catalog,
+    display_specials: bool,
     queues: Entity<crate::queues::Queues>,
     acquisition: Option<Entity<crate::acquisition::Acquisition>>,
     cards: Vec<Card>,
@@ -277,6 +278,7 @@ impl Browse {
             theme,
             library,
             db: Catalog::default(),
+            display_specials: false,
             queues,
             acquisition: None,
             cards: vec![],
@@ -327,6 +329,15 @@ impl Browse {
         self.input.update(cx, |i, cx| i.set_theme(theme, cx));
         cx.notify();
     }
+    pub fn set_display_specials(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.display_specials != enabled {
+            self.display_specials = enabled;
+            if self.route.location.season.is_some() {
+                self.refresh(cx);
+            }
+        }
+    }
+
     pub fn set_items(&mut self, items: Vec<MediaItem>, cx: &mut Context<Self>) {
         self.inspector.invalidate();
         self.db = Catalog::new(items);
@@ -362,7 +373,10 @@ impl Browse {
         {
             let query = loc.search.query.trim().to_lowercase();
             let updated = self.db.search(title, &loc.search, &query);
-            let row = self.cards.iter_mut().find(|card| card.main == old.main);
+            let row = self
+                .cards
+                .iter_mut()
+                .find(|card| self.db.title_for.get(&card.main) == Some(&title_index));
             match (row, updated) {
                 (Some(row), Some(updated)) => *row = updated,
                 (None, None) => (),
@@ -371,7 +385,7 @@ impl Browse {
                 _ => self.refresh(cx),
             }
         } else {
-            let filter = loc.library_filter().filter(|_| !mirrored);
+            let filter = (!mirrored).then_some(loc.library_filter().unwrap_or(Category::All));
             for row in self.cards.iter_mut().filter(|c| {
                 c.members.contains(&index)
                     || (filter.is_some()
@@ -386,8 +400,10 @@ impl Browse {
             }) {
                 // A mirrored guest card can target a specific version.
                 let main = row.main;
-                *row = if row.level == Level::Title && filter.is_none() {
-                    title.clone()
+                *row = if row.level == Level::Title {
+                    filter
+                        .and_then(|category| self.db.visible_title(title, category))
+                        .map_or_else(|| title.clone(), |card| card.into_owned())
                 } else {
                     self.db.listed_card(row.members.clone(), row.level, filter)
                 };
@@ -494,8 +510,10 @@ impl Browse {
         {
             vec![]
         } else {
-            self.mirror_cards()
-                .unwrap_or_else(|| self.db.browse(&self.route.location))
+            self.mirror_cards().unwrap_or_else(|| {
+                self.db
+                    .browse_with_specials(&self.route.location, self.display_specials)
+            })
         };
         self.menu = None;
         self.cursor = None;

@@ -705,7 +705,7 @@ mod tests {
     fn only_unlocked_episodes_from_this_show_can_break_a_tie() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut net = Network::new(
-            dir.path().to_owned(),
+            &crate::library::Library::open(dir.path())?,
             Default::default(),
             String::new(),
             true,
@@ -842,7 +842,7 @@ mod tests {
     fn shortened_russian_search_requires_the_full_title_and_measured_duration() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut net = Network::new(
-            dir.path().to_owned(),
+            &crate::library::Library::open(dir.path())?,
             Default::default(),
             String::new(),
             true,

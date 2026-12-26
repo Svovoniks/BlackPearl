@@ -107,16 +107,10 @@ pub(super) fn poster(host: &Host, phone: &str, token: &str) -> Option<PathBuf> {
 }
 
 fn artwork(host: &Host, url: &str, stop: &Stop) -> Option<PathBuf> {
-    Network::new(
-        host.root.clone(),
-        stop.clone(),
-        String::new(),
-        false,
-        String::new(),
-    )
-    .ok()?
-    .artwork(url, false)
-    .ok()
+    Network::new(&host.db, stop.clone(), String::new(), false, String::new())
+        .ok()?
+        .artwork(url, false)
+        .ok()
 }
 
 fn limited(s: &str, n: usize) -> String {
@@ -196,7 +190,7 @@ fn providers(host: &Host, stop: &Stop) -> Response<Providers> {
         String::new()
     };
     stop.check().map_err(|_| replaced())?;
-    Providers::new(&host.db, host.root.clone(), stop.clone(), key, false).map_err(failed)
+    Providers::new(&host.db, stop.clone(), key, false).map_err(failed)
 }
 
 fn search(host: &Host, phone: &str, msg: &Value) -> Response {

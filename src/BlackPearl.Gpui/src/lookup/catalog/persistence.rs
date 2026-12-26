@@ -17,13 +17,7 @@ impl Fixture {
             "metadata-options",
             r#"{"providers":["tvmaze"],"importMissing":true}"#,
         )?;
-        let mut p = Providers::new(
-            &library,
-            dir.path().to_owned(),
-            Stop::default(),
-            String::new(),
-            true,
-        )?;
+        let mut p = Providers::new(&library, Stop::default(), String::new(), true)?;
         let show = json!({"name":"Example","id":9,"premiered":"2021-01-01","type":"Scripted","summary":"<p>New description.</p>","externals":{"imdb":"tt123"}});
         p.net.offline(
             false,

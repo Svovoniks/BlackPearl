@@ -111,24 +111,27 @@ pub(super) fn name_for(section: usize, code: &str) -> String {
         .unwrap_or(code)
         .to_owned()
 }
-fn valid_server(input: &str) -> bool {
-    let Ok(url) = Url::parse(input.trim()) else {
-        return false;
-    };
+pub(super) fn server_url(input: &str) -> Option<Url> {
+    let url = Url::parse(input.trim()).ok()?;
     let local = match url.host() {
         Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
     };
-    (url.scheme() == "https" || url.scheme() == "http" && local)
+    ((url.scheme() == "https" || url.scheme() == "http" && local)
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
-        && url.query().is_none()
+        && url.query().is_none())
+    .then_some(url)
 }
 impl Settings {
+    pub(crate) fn display_specials_within_seasons(&self) -> bool {
+        self.metadata.display_specials_within_seasons
+    }
+
     pub(super) fn save_profile(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let name = self.field("name", cx);
         ensure!(!name.trim().is_empty(), "Enter a display name.");
@@ -138,7 +141,7 @@ impl Settings {
         );
         let server = self.field("server", cx);
         ensure!(
-            valid_server(&server),
+            server_url(&server).is_some(),
             "Enter an HTTPS server address, or an HTTP localhost address for testing. Do not include credentials, a query or an invitation code."
         );
         self.save("name", name.trim(), cx)?;
@@ -365,7 +368,8 @@ impl Settings {
             .child(label_text("Providers · in priority order").mt(px(14.)).mb(px(6.))).child(list)
             .child(self.hint("Providers receive title searches, never video files. Disable all to use local metadata.").mt(px(8.)))
             .child(self.toggle("tmdb-relay","Reach TMDB through the room server when this network blocks it",true,cx).mt(px(14.)))
-            .child(self.hint("Used only while TMDB can't be reached directly. The server then passes on the TMDB searches, and keeps none of them."));
+            .child(self.hint("Only the built-in server can relay searches with the app key. Personal keys go directly to TMDB. Custom HTTPS servers can relay artwork only."))
+            .when_some(self.library.tmdb_relay.hint(), |card, status| card.child(self.hint(status).mt(px(6.))));
         let mut region = row().gap(px(16.)).flex_wrap().mt(px(8.));
         for (index, label, code) in [(0, "Language", &m.language), (1, "Country", &m.country)] {
             region = region.child(
@@ -602,7 +606,7 @@ mod tests {
             "http://localhost:8000",
             "http://[::1]:5000",
         ] {
-            assert!(valid_server(valid));
+            assert!(server_url(valid).is_some());
         }
         for invalid in [
             "ftp://localhost",
@@ -611,7 +615,7 @@ mod tests {
             "https://example.com/#room",
             "https://user@example.com",
         ] {
-            assert!(!valid_server(invalid));
+            assert!(server_url(invalid).is_none());
         }
     }
     #[test]

@@ -9,7 +9,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
     sync::LazyLock,
 };
 use url::Url;
@@ -490,13 +489,7 @@ pub(crate) struct Providers {
     pub options: Options,
 }
 impl Providers {
-    pub fn new(
-        library: &Library,
-        root: PathBuf,
-        stop: Stop,
-        key: String,
-        fresh: bool,
-    ) -> Result<Self> {
+    pub fn new(library: &Library, stop: Stop, key: String, fresh: bool) -> Result<Self> {
         let options = Options::load(library)?;
         let scope = format!(
             "{}|{}|{:?}",
@@ -505,7 +498,7 @@ impl Providers {
             options.order()
         );
         Ok(Self {
-            net: Network::new(root, stop, key, fresh, scope)?,
+            net: Network::new(library, stop, key, fresh, scope)?,
             options,
         })
     }

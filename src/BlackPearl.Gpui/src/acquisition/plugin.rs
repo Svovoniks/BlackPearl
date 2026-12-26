@@ -12,11 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -120,18 +116,11 @@ pub(crate) fn discover(root: &Path) -> Vec<Plugin> {
         .collect()
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Stop(Arc<AtomicBool>);
+pub(crate) use crate::lookup::http::Stop;
+
 impl Stop {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release)
-    }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-    pub fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled(), "Cancelled.");
-        Ok(())
+        self.stopped()
     }
 }
 
