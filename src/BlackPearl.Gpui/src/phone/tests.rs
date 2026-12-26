@@ -33,26 +33,223 @@ impl Fixture {
             ..Default::default()
         })
     }
+    fn save_film_copies(&self) -> Result<()> {
+        for id in ["HD", "UHD"] {
+            self.host.db.save(&MediaItem {
+                id: id.into(),
+                path: format!("Film - {id}.mkv"),
+                title: "Film".into(),
+                kind: "Movie".into(),
+                available: true,
+                provider_ids: std::collections::HashMap::from([("tmdb".into(), "123".into())]),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
+    }
+    fn continuing(&self) -> Option<Value> {
+        self.ask(json!({"type":"browse","home":true}))["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["homeSection"] == "continue")
+            .cloned()
+    }
+
     fn ask(&self, msg: Value) -> Value {
         catalog::request(&self.host, "device", &msg).unwrap_or_default()
     }
 }
 
 #[test]
+fn phone_home_follows_the_next_episode_instead_of_an_older_rewatch() -> Result<()> {
+    use crate::browse::catalog::Catalog;
+    let f = Fixture::new()?;
+    f.save("first", Some(1), "")?;
+    f.save("second", Some(2), "")?;
+    let db = &f.host.db;
+    let mut second = db.all()?.into_iter().find(|m| m.id == "second").unwrap();
+    second.available = false;
+    db.save(&second)?;
+    let unseen = f.ask(json!({"type":"browse","unwatched":true}));
+    assert_eq!(unseen["entries"][0]["episodes"], 1);
+    second.available = true;
+    db.save(&second)?;
+    db.mark_watched("first", true)?;
+    db.set_setting("rewatch:first", "34000")?;
+    db.set_setting("played:first", "30")?;
+    let desktop = Catalog::new(db.all()?);
+    assert_eq!(desktop.items[desktop.titles[0].next.unwrap()].id, "second");
+    let entry = f.continuing().unwrap();
+    assert_eq!(entry["id"], "second");
+    assert_eq!(entry["positionMs"], 0);
+    assert_eq!(entry["level"], "episode");
+    assert_eq!(entry["title"], "Night Signal · Episode 2 · Title 2");
+    assert_eq!(entry["caption"], "Night Signal · S01 E02");
+    assert_eq!(entry["season"], 1);
+    assert_eq!(entry["episode"], 2);
+    assert_eq!(entry["episodes"], 0);
+    assert_eq!(entry["playable"], true);
+    db.mark_watched("second", true)?;
+    db.set_setting("played:second", "40")?;
+    assert!(Catalog::new(db.all()?).titles[0].next.is_none());
+    assert!(f.continuing().is_none());
+    // Disconnecting the disk containing the newer viewing must not revive E1.
+    second.available = false;
+    db.save(&second)?;
+    assert!(f.continuing().is_none());
+    second.available = true;
+    db.save(&second)?;
+    db.set_setting("played:first", "50")?;
+    let replay = f.continuing().unwrap();
+    assert_eq!(replay["id"], "first");
+    assert_eq!(replay["positionMs"], 34_000);
+    assert_eq!(replay["watched"], false);
+    db.set_setting("rewatch:first", "0")?;
+    assert_eq!(f.continuing().unwrap()["id"], "second");
+    Ok(())
+}
+
+#[test]
+fn phone_home_and_player_follow_the_selected_episode_release() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    for n in 1..=2 {
+        for release in ["BW", "Color"] {
+            let id = format!("{release}-{n}");
+            let dir = f.root.path().join(format!("S01 {release}"));
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("Example.S01E{n:02}.mkv"));
+            std::fs::write(&path, [1, 2, 3])?;
+            let item = MediaItem {
+                id: id.clone(),
+                path: path.to_string_lossy().into_owned(),
+                kind: "Show".into(),
+                title: "Example".into(),
+                series: Some("Example".into()),
+                season: Some(1),
+                episode: Some(n),
+                episode_title: Some(id.clone()),
+                episode_overview: Some(format!("About {id}")),
+                series_poster: Some("show.jpg".into()),
+                episode_poster: Some(format!("{id}.jpg")),
+                ..Default::default()
+            };
+            db.save(&item)?;
+            // One watched copy also covers the preferred cut of this episode.
+            if release == "Color" {
+                db.mark_watched(&id, true)?;
+            }
+            db.set_setting(&format!("version:{}", item.title_key()), "BW")?;
+        }
+    }
+    db.set_setting("rewatch:Color-1", "42000")?;
+    db.set_setting("played:Color-1", "80")?;
+    let season = f.ask(json!({"type":"browse","parentId":"BW-1","season":1}));
+    assert_eq!(season["entries"][0]["id"], "BW-1");
+    assert_eq!(season["entries"][0]["watched"], true);
+    let entry = f.continuing().unwrap();
+    assert_eq!(entry["id"], "Color-1");
+    assert_eq!(entry["level"], "episode");
+    assert_eq!(entry["title"], "Example · Episode 1 · Color-1");
+    assert_eq!(entry["overview"], "About Color-1");
+    assert_eq!(
+        entry["artwork"],
+        f.host.media.artwork(Some("Color-1.jpg")).unwrap()
+    );
+    assert_eq!(entry["positionMs"], 42_000);
+    let list = f.ask(json!({"type":"browse","episodesOf":"Color-1"}));
+    assert_eq!(list["entries"][0]["id"], "Color-1");
+    assert_eq!(list["entries"][1]["id"], "Color-2");
+    let stream = f.ask(json!({"type":"watch","id":"Color-1","quality":"original"}));
+    assert_eq!(stream["next"]["id"], "Color-2");
+    let stream = f.ask(json!({"type":"watch","id":"Color-2","quality":"original"}));
+    assert_eq!(stream["previous"]["id"], "Color-1");
+    assert_eq!(stream["first"]["id"], "Color-1");
+    std::fs::remove_file(f.root.path().join("S01 Color/Example.S01E02.mkv"))?;
+    let fallback = f.ask(json!({"type":"watch","id":"Color-1","network":"home"}));
+    assert_eq!(fallback["next"]["id"], "BW-2");
+    Ok(())
+}
+
+#[test]
+fn phone_next_follows_a_chosen_release_when_its_other_copy_goes_offline() -> Result<()> {
+    let f = Fixture::new()?;
+    for n in 1..=2 {
+        for release in ["BW", "Color"] {
+            f.save(&format!("s01e{n}-{release}"), Some(n), release)?;
+        }
+    }
+    let db = &f.host.db;
+    let mut bw = db.all()?.into_iter().find(|m| m.id == "s01e1-BW").unwrap();
+    db.set_setting(&format!("version:{}", bw.title_key()), "BW")?;
+    let watch = || f.ask(json!({"type":"watch","id":"s01e1-Color","network":"home"}));
+    assert_eq!(watch()["next"]["id"], "s01e2-Color");
+    bw.available = false;
+    db.save(&bw)?;
+    assert_eq!(watch()["next"]["id"], "s01e2-Color");
+    Ok(())
+}
+
+#[test]
+fn phone_unwatch_clears_combined_files_covering_the_episode() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("second", Some(2), "")?;
+    f.save("third", Some(3), "")?;
+    let db = &f.host.db;
+    db.save(&MediaItem {
+        id: "combined".into(),
+        path: "Night Signal S01E01-E02.mkv".into(),
+        title: "Local Movie".into(),
+        kind: "Show".into(),
+        series: Some("Night Signal".into()),
+        season: Some(1),
+        episode: Some(1),
+        episode_end: Some(2),
+        ..Default::default()
+    })?;
+    db.mark_many_watched(["combined", "third"], true)?;
+    let reply =
+        f.ask(json!({"type":"mark-watched","id":"second","level":"episode","watched":false}));
+    assert_eq!(reply["type"], "done");
+    assert_eq!(db.setting("watched:combined")?.as_deref(), Some("false"));
+    assert_eq!(db.setting("watched:third")?.as_deref(), Some("true"));
+    Ok(())
+}
+
+#[test]
+fn phone_home_uses_the_played_film_copy_even_with_a_different_copy_pinned() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    f.save_film_copies()?;
+    db.set_setting(&format!("version:{}", db.all()?[0].title_key()), "HD")?;
+    db.set_setting("position:UHD", "45000")?;
+    let mut uhd = db.all()?.into_iter().find(|m| m.id == "UHD").unwrap();
+    uhd.available = false;
+    db.save(&uhd)?;
+    assert!(f.continuing().is_none());
+    uhd.available = true;
+    db.save(&uhd)?;
+    assert_eq!(f.continuing().unwrap()["id"], "UHD");
+    db.mark_watched("UHD", true)?;
+    db.set_setting("rewatch:UHD", "42000")?;
+    db.set_setting("played:UHD", "30")?;
+    let entry = f.continuing().unwrap();
+    assert_eq!(entry["id"], "UHD");
+    assert_eq!(entry["level"], "movie");
+    assert_eq!(entry["positionMs"], 42_000);
+    assert_eq!(entry["watched"], false);
+    assert_eq!(f.ask(json!({"type":"browse"}))["entries"][0]["id"], "HD");
+    db.set_setting("rewatch:UHD", "0")?;
+    assert!(f.continuing().is_none());
+    Ok(())
+}
+
+#[test]
 fn phone_progress_changes_the_main_film_copy_just_like_a_fresh_snapshot() -> Result<()> {
     use crate::browse::catalog::Catalog;
     let f = Fixture::new()?;
-    for id in ["HD", "UHD"] {
-        f.host.db.save(&MediaItem {
-            id: id.into(),
-            path: format!("Film - {id}.mkv"),
-            title: "Film".into(),
-            kind: "Movie".into(),
-            available: true,
-            provider_ids: std::collections::HashMap::from([("tmdb".into(), "123".into())]),
-            ..Default::default()
-        })?;
-    }
+    f.save_film_copies()?;
     let mut catalog = Catalog::new(f.host.db.all()?);
     assert_eq!(catalog.titles.len(), 1);
     assert_eq!(catalog.items[catalog.titles[0].main].id, "HD");

@@ -2,7 +2,9 @@
 //! explicitly so paths, provider settings and unrecognised database fields
 //! cannot cross the data channel.
 use super::{protocol::error, *};
-use crate::browse::catalog::{Card, Catalog, Level, Location, episode_art, version_label};
+use crate::browse::catalog::{
+    Card, Catalog, Level, Location, episode_art, preferred_for_playback, version_label,
+};
 use crate::{browse::BrowsePage, library::store};
 use sha2::{Digest, Sha256};
 use std::{cmp::Reverse, collections::HashMap, path::Path};
@@ -103,8 +105,14 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
     }
     let mut items = host.db.all()?;
     if kind == "browse" && msg["queue"].is_null() && msg["episodesOf"].is_null() {
-        let missing = msg["missing"] == true && msg["home"] != true && msg["unwatched"] != true;
-        items.retain(|m| !m.is_extra && (ready(m) || (missing && m.is_virtual)));
+        if msg["home"] == true || msg["unwatched"] == true {
+            // Home needs the viewing history of disconnected copies too.
+            // The catalog only chooses playable files as continuation targets.
+            items.retain(|m| !m.is_extra && !m.is_virtual && !m.is_music());
+        } else {
+            let missing = msg["missing"] == true;
+            items.retain(|m| !m.is_extra && (ready(m) || (missing && m.is_virtual)));
+        }
     }
     let db = Catalog::new(items);
     let queues = host.db.queues()?;
@@ -141,8 +149,7 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
                 return Ok(Some(invalid()));
             };
             let indices = match msg["level"].as_str() {
-                Some("episode" | "movie") if watched => vec![index],
-                Some("episode" | "movie") => db.versions(index),
+                Some("episode" | "movie") => db.marked(index, Level::File, watched),
                 Some(level @ ("season" | "series")) if item.series.is_some() => {
                     let season = number(msg, "season").unwrap_or(-1);
                     db.title(&item.id)
@@ -270,11 +277,32 @@ impl Listing<'_> {
             .collect()
     }
     fn episodes(&self, id: &str) -> Places {
-        self.db
-            .title(id)
+        let Some(card) = self.db.title(id) else {
+            return vec![];
+        };
+        let anchor = &self.db.items[self.db.by_id[id]];
+        if anchor.series.is_none() || anchor.season.is_none() || anchor.episode.is_none() {
+            return vec![];
+        }
+        // Follow the release currently playing, even if the season page
+        // normally leads with a different version of these episodes.
+        // Compare all copies to identify the release, including offline ones.
+        // Only return files that are available, plus the current episode.
+        let members: Vec<_> = card
+            .members
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let episode = &self.db.items[i];
+                !episode.is_virtual
+                    && episode.season.is_some()
+                    && episode.episode.is_some()
+                    && (episode.id == id || episode.numbering_conflict.is_none())
+            })
+            .collect();
+        preferred_for_playback(&self.db.items, &members, Some(id))
             .into_iter()
-            .flat_map(|card| self.db.playable(card))
-            .filter(|&i| !self.db.items[i].is_bonus)
+            .filter(|&i| self.db.items[i].id == id || ready(&self.db.items[i]))
             .enumerate()
             .collect()
     }
@@ -325,10 +353,12 @@ impl Listing<'_> {
             }
             if !card.started {
                 unseen.push(card)
-            } else if card.hidden && !card.watched {
-                removed.push(card)
-            } else if !card.hidden && self.resume(card).is_some() {
-                ongoing.push(card)
+            } else if card.next.is_some_and(|i| ready(&self.db.items[i])) {
+                if !card.hidden {
+                    ongoing.push(card)
+                } else if !card.watched {
+                    removed.push(card)
+                }
             }
         }
         let newest = |c: &&Card| Reverse(c.added);
@@ -363,17 +393,6 @@ impl Listing<'_> {
         unseen.sort_by_key(newest);
         result.extend(unseen.into_iter().map(|c| (c, "unwatched")));
         result
-    }
-    fn resume(&self, card: &Card) -> Option<usize> {
-        card.members
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let m = &self.db.items[i];
-                ready(m) && m.position_ms >= 10000
-            })
-            .max_by_key(|&i| self.db.items[i].last_played)
-            .or(card.next)
     }
     fn browse(&self, msg: &Value) -> Value {
         let page = msg["page"].as_i64().unwrap_or(0);
@@ -472,12 +491,13 @@ impl Listing<'_> {
     fn entry(&self, c: &Card, section: Option<&str>) -> Value {
         let continuing = section == Some("continue");
         let index = if continuing {
-            self.resume(c).unwrap_or(c.main)
+            c.next.unwrap_or(c.main)
         } else {
             c.main
         };
         let m = &self.db.items[index];
         let (level, season) = match c.level {
+            Level::Title if continuing && m.series.is_some() => ("episode", m.season),
             Level::Title if m.series.is_some() => ("series", None),
             Level::Season(s) => ("season", Some(s)),
             Level::File if m.series.is_some() => ("episode", m.season),
@@ -485,26 +505,40 @@ impl Listing<'_> {
         };
         let placeholder = c.members.iter().all(|&i| self.db.items[i].is_virtual);
         let file = ready(m) && (continuing || matches!(level, "movie" | "episode"));
-        let watched = if continuing {
-            false
-        } else if level == "episode" {
-            self.db
-                .versions(index)
+        let watched = !continuing && c.watched;
+        let episodes = if level != "series" {
+            0
+        } else if section.is_some() {
+            c.files
                 .iter()
-                .any(|&i| self.db.items[i].watched)
+                .filter(|&&i| ready(&self.db.items[i]))
+                .count()
         } else {
-            c.watched
+            c.files.len()
+        };
+        let (title, caption, art) = if continuing && let Some(series) = &m.series {
+            (
+                limit(&format!("{series} · {}", m.episode_display_title()), 180),
+                limit(&m.caption(), 240),
+                episode_art(m),
+            )
+        } else {
+            (
+                limit(&c.title, 180),
+                limit(&c.caption, 240),
+                c.art.as_deref(),
+            )
         };
         let overview = if matches!(level, "series" | "season") {
             m.overview.as_deref()
         } else {
             m.detail_overview()
         };
-        json!({"id":m.id,"title":limit(&c.title,180),"caption":limit(&c.caption,240),"level":level,
+        json!({"id":m.id,"title":title,"caption":caption,"level":level,
             "season":season,"episode":m.episode,"overview":limit(overview.unwrap_or_default(),400),"kind":m.kind,
-            "runtimeMinutes":m.runtime_minutes,"year":m.year,"episodes":if level=="series"{c.files.len()}else{0},
+            "runtimeMinutes":m.runtime_minutes,"year":m.year,"episodes":episodes,
             "homeSection":section,"positionMs":if file{m.position_ms}else{0},"watched":watched,
-            "artwork":self.host.media.artwork(c.art.as_deref()),"playable":file,"placeholder":placeholder,"airDate":m.air_date})
+            "artwork":self.host.media.artwork(art),"playable":file,"placeholder":placeholder,"airDate":m.air_date})
     }
 
     fn file(&self, i: usize, index: usize) -> Value {
@@ -656,11 +690,43 @@ impl Listing<'_> {
             }))
         };
         let previous = places.iter().take(cursor).rev().find_map(step);
-        let next = places.iter().skip(cursor + 1).find_map(step);
-        let first = if next.is_none() {
+        let next = places
+            .iter()
+            .skip(cursor + 1)
+            .find_map(|pair @ &(place, i)| {
+                if !queue.is_null() {
+                    return step(pair);
+                }
+                let candidate = &self.db.items[i];
+                if m.numbering_conflict.is_some()
+                    || (candidate.season, candidate.episode)
+                        <= (m.season, m.episode_end.or(m.episode))
+                {
+                    return None;
+                }
+                // The preferred file can disappear before a scan notices it.
+                // Check its alternate copies before skipping an entire episode.
+                step(pair).or_else(|| {
+                    self.db
+                        .versions(i)
+                        .into_iter()
+                        .filter(|&other| other != i)
+                        .find_map(|other| step(&(place, other)))
+                })
+            });
+        let first = if next.is_some() {
+            None
+        } else if !queue.is_null() {
             places.iter().take(cursor).find_map(step)
         } else {
-            None
+            // Loop all restarts with the first regular episode. A show with
+            // only specials still loops its specials.
+            places
+                .iter()
+                .filter(|&&(_, i)| self.db.items[i].season != Some(0))
+                .find_map(step)
+                .or_else(|| places.iter().find_map(step))
+                .filter(|entry| entry["id"] != m.id)
         };
         let extension = Path::new(&m.path)
             .extension()
