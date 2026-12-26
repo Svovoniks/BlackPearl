@@ -18,6 +18,7 @@ mod scrollbar;
 mod settings;
 mod shell;
 mod theme;
+mod turn;
 mod updates;
 
 use std::{env, path::PathBuf};

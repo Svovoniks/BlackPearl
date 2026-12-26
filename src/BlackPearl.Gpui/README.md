@@ -25,6 +25,12 @@ The normal preview profile can check followed shows while the window is closed. 
 
 A paired phone can keep accessing the library after the last window closes if enabled in Profile. Sign-in is a separate opt-in. The Linux phone host needs a tray that supports StatusNotifierItem. The background host polls for folder changes and cannot use a personal metadata key stored through the main window. Turn off background access and sign-in before deleting the executable. Launches from the Cargo target directory, the development script and custom profiles skip system registration and background hosting.
 
+## Room and phone connections
+
+The room service supplies the connection options. If it advertises TURN over TLS or TCP, the app can use that relay on networks where UDP is blocked. It prefers TLS and port 443. Direct connections and the preferred UDP relay remain available by default. The bridge listens on loopback for the lifetime of each peer connection. It requires no inbound firewall exception.
+
+For diagnostics, `BLACKPEARL_TURN_TLS=off` disables the bridge. With `BLACKPEARL_TURN_TLS=only`, a configured stream relay replaces the UDP relay options. To exercise it even when peers can connect directly, the local test server also forces relaying.
+
 ## Build from the repository root
 
 Use stable Rust with Cargo, a C/C++ toolchain, CMake and PowerShell 7. The manifest pins GPUI and gpui_platform to 0.3.0. On Windows, install the Windows SDK, resource compiler and Visual Studio C++ build tools. On Linux, install pkg-config, ALSA, Opus, X11/XCB, Wayland and xkbcommon development packages, Vulkan drivers and Noto Sans and Noto Serif. The app builds its own SQLite.
@@ -81,6 +87,8 @@ bash scripts/check-gpui-linux.sh
 ```
 
 With Python 3 and the .NET 10 SDK installed, run `python3 scripts/check-gpui-interop.py` from the repository root. It builds the original .NET room server, the desktop core and the phone simulator. It uses temporary profiles, a server on loopback and synthetic media. The checks cover importing and editing a desktop library and reopening it in .NET, room streaming in both directions, shared browsing, queue and subtitle transfer, role changes, pairing and phone playback commands. No phone hardware or external relay is involved. For a local NuGet cache use `--source <package-directory>`.
+
+Repeat with `--turnserver /path/to/turnserver` to exercise these flows over TCP using a temporary loopback-only coturn process. This check uses a fresh shared secret and leaves the installed server configuration alone. The regular Rust tests separately exercise authenticated TURN over TLS against a local server with a temporary test certificate.
 
 The Linux interaction check also needs Xvfb, xauth, xcompmgr, xdotool, Python 3 and FFmpeg with x11grab and libx264. It uses real input and isolated data, captures screens at 100%, 125%, 150% and 175%, and verifies SQLite state after navigation and paused seeks. A synthetic shared library exercises guest search, movie and episode details, artwork and queue edits with a disconnected host. The fixture is available only in debug builds launched with a separate development profile. Inspect the screenshots under the printed scratch directory. The checks cannot establish visual identity with WPF.
 

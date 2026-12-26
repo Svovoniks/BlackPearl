@@ -6,13 +6,12 @@ use super::{
     transport::Route,
     *,
 };
-use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use tokio::{task::JoinSet, time::timeout};
 use webrtc::{
     api::APIBuilder,
     data_channel::RTCDataChannel,
-    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
+    ice_transport::ice_candidate::RTCIceCandidateInit,
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState,
@@ -20,25 +19,6 @@ use webrtc::{
         sdp::session_description::RTCSessionDescription,
     },
 };
-
-fn ice_server(url: &str) -> Option<RTCIceServer> {
-    let (scheme, rest) = url.split_once(':')?;
-    let rest = rest.trim_start_matches('/');
-    let mut ice = RTCIceServer::default();
-    let endpoint = match scheme {
-        "stun" | "stuns" => rest,
-        "turn" | "turns" => {
-            let (credentials, host) = rest.rsplit_once('@')?;
-            let (user, secret) = credentials.split_once(':')?;
-            ice.username = percent_decode_str(user).decode_utf8().ok()?.into_owned();
-            ice.credential = percent_decode_str(secret).decode_utf8().ok()?.into_owned();
-            host
-        }
-        _ => return None,
-    };
-    ice.urls.push(format!("{scheme}:{endpoint}"));
-    Some(ice)
-}
 
 enum Event {
     Channel(Arc<RTCDataChannel>),
@@ -49,6 +29,7 @@ enum Event {
 type Events = mpsc::Sender<(u8, u64, Event)>;
 
 struct Connection {
+    _relay: Option<crate::turn::Bridge>,
     pc: Arc<RTCPeerConnection>,
     serial: u64,
     media: Option<tokio::task::JoinHandle<()>>,
@@ -76,13 +57,16 @@ impl Connection {
         serial: u64,
         events: Events,
     ) -> Result<(Self, String)> {
-        let config = RTCConfiguration {
-            ice_servers: ice["iceServers"]
+        let (ice_servers, relay) = crate::turn::servers(
+            ice["iceServers"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|s| ice_server(s.as_str()?))
-                .collect(),
+                .filter_map(Value::as_str),
+        )
+        .await;
+        let config = RTCConfiguration {
+            ice_servers,
             ice_transport_policy: if ice["forceRelay"] == true {
                 RTCIceTransportPolicy::Relay
             } else {
@@ -97,6 +81,7 @@ impl Connection {
                 .await?,
         );
         let conn = Self {
+            _relay: relay,
             pc: pc.clone(),
             serial,
             media: None,

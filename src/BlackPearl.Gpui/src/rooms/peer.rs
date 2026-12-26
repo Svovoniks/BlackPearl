@@ -5,7 +5,6 @@ use super::{
     protocol::{Welcome, Wire},
 };
 use anyhow::{Result, ensure};
-use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::json;
 use std::{sync::Arc, time::Instant};
@@ -16,7 +15,7 @@ use webrtc::{
         RTCDataChannel, data_channel_init::RTCDataChannelInit,
         data_channel_state::RTCDataChannelState,
     },
-    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
+    ice_transport::ice_candidate::RTCIceCandidateInit,
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState,
@@ -27,25 +26,6 @@ use webrtc::{
 const CONTROL: &str = "watchroom-control-v2";
 const VOICE: &str = "voice-v1";
 const CATALOG: &str = "room-catalog-v1";
-
-fn ice_server(value: &str) -> Option<RTCIceServer> {
-    let (scheme, endpoint) = value.split_once(':')?;
-    let endpoint = endpoint.trim_start_matches('/');
-    let mut ice = RTCIceServer::default();
-    let address = match scheme {
-        "stun" | "stuns" => endpoint,
-        "turn" | "turns" => {
-            let (auth, addr) = endpoint.rsplit_once('@')?;
-            let (user, key) = auth.split_once(':')?;
-            ice.username = percent_decode_str(user).decode_utf8().ok()?.into_owned();
-            ice.credential = percent_decode_str(key).decode_utf8().ok()?.into_owned();
-            addr
-        }
-        _ => return None,
-    };
-    ice.urls = vec![format!("{scheme}:{address}")];
-    Some(ice)
-}
 
 pub(super) enum Message {
     Signal(Wire),
@@ -146,6 +126,7 @@ impl Route {
 }
 
 struct Connection {
+    _relay: Option<crate::turn::Bridge>,
     pc: Arc<RTCPeerConnection>,
     route: Route,
     early: Vec<RTCIceCandidateInit>,
@@ -161,12 +142,10 @@ impl Drop for Connection {
 }
 impl Connection {
     async fn create(route: Route, welcome: &Welcome, offer: bool) -> Result<Self> {
+        let (ice_servers, relay) =
+            crate::turn::servers(welcome.ice_servers.iter().map(String::as_str)).await;
         let config = RTCConfiguration {
-            ice_servers: welcome
-                .ice_servers
-                .iter()
-                .filter_map(|v| ice_server(v))
-                .collect(),
+            ice_servers,
             ice_transport_policy: if welcome.force_relay {
                 RTCIceTransportPolicy::Relay
             } else {
@@ -208,6 +187,7 @@ impl Connection {
             Box::pin(async {})
         }));
         let conn = Self {
+            _relay: relay,
             pc,
             route,
             early: vec![],
@@ -408,4 +388,27 @@ impl Peer {
             let _ = dc.send(&data.to_vec().into()).await;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn room_offer_reaches_tcp_only_relay_without_incoming_traffic() -> Result<()> {
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = listener.local_addr()?;
+    let welcome = serde_json::from_value(json!({
+        "room": "test", "peer": "a", "owner": true, "host": true, "forceRelay": true,
+        "iceServers": [format!("turn://test:example@{endpoint}?transport=tcp")]
+    }))?;
+    let (tx, _events) = mpsc::channel(32);
+    let peer = Peer::create("b".into(), 1, tx, &welcome).await?;
+    let mut header = [0; 20];
+    timeout(std::time::Duration::from_secs(5), async {
+        let (mut stream, _) = listener.accept().await?;
+        stream.read_exact(&mut header).await
+    })
+    .await??;
+    assert_eq!(header[..2], [0, 3]);
+    drop(peer);
+    Ok(())
 }

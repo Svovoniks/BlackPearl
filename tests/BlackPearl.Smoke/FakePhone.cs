@@ -7,6 +7,7 @@ using BlackPearl.Core;
 using DataChannelDotnet;
 using DataChannelDotnet.Data;
 using DataChannelDotnet.Impl;
+using DataChannelDotnet.Bindings;
 
 // A stand-in for BlackPearl Mobile, written against PHONE-REMOTE.md with the same WebRTC library as the PC. The smoke
 // fixtures and the desktop checks (PhoneLibraryChecks) both use it.
@@ -80,13 +81,20 @@ sealed class FakePhone : IAsyncDisposable
         var result = new FakePhone { phone = phone, key = key };
         result.server = await PhoneServerSocket.Open(url, pcId);
         if (await result.server.Next("remote-welcome") is not { } welcome) throw new IOException("No welcome from the room server");
-        var servers = result.servers = Wire.Read<RemoteWelcome>(welcome.Data!).IceServers ?? [];
+        var ice = Wire.Read<RemoteWelcome>(welcome.Data!);
+        // libjuice needs the desktop bridge for TCP-only relays. Apply the
+        // welcome's policy to the initial and additional media connections.
+        result.configuration = new RtcPeerConfiguration
+        {
+            IceServers = TurnOverTls.Route(ice.IceServers ?? []), MaxMessageSize = 65536, Mtu = 1200,
+            TransportPolicy = ice.ForceRelay ? rtcTransportPolicy.RTC_TRANSPORT_POLICY_RELAY : rtcTransportPolicy.RTC_TRANSPORT_POLICY_ALL
+        };
         // A PC's home-network socket hands out the session id to offer under (PHONE-REMOTE.md, "On the home network").
         using (var data = JsonDocument.Parse(welcome.Data!))
             if (data.RootElement.TryGetProperty("session", out var handed) && handed.GetString() is { Length: 32 } given) { result.session = given; result.lan = true; }
         // This stand-in runs on Windows too. As offerer it can be the first socket on libjuice's shared
         // poll thread, before the PC's socket has joined it, so it needs its own loopback wake-up.
-        result.peer = IcePeer.Create(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
+        result.peer = IcePeer.Create(result.configuration);
         result.peer.OnLocalDescriptionSafe += (_, d) => result.Signal("sdp", Wire.Serialize(new RemoteSdp(d.Type == RtcDescriptionType.Offer ? "offer" : "answer", d.Sdp)));
         result.peer.OnCandidateSafe += (_, c) => result.Signal("ice", Wire.Serialize(new RemoteIce(c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, c.Mid)));
         result.peer.OnConnectionStateChange += (_, s) => { if (s is DataChannelDotnet.Bindings.rtcState.RTC_CLOSED or DataChannelDotnet.Bindings.rtcState.RTC_FAILED or DataChannelDotnet.Bindings.rtcState.RTC_DISCONNECTED) result.closed.TrySetResult(); };
@@ -155,7 +163,7 @@ sealed class FakePhone : IAsyncDisposable
     }
 
     // Media links (PHONE-REMOTE.md, "Media links"): extra connections, each with a media channel, signaled on the link.
-    string[] servers = [];
+    RtcPeerConfiguration configuration = null!;
     readonly ConcurrentDictionary<int, MediaLink> links = new();
     public sealed class MediaLink(FakePhone phone)
     {
@@ -191,7 +199,7 @@ sealed class FakePhone : IAsyncDisposable
     public MediaLink OpenMediaLink(int number)
     {
         var link = links[number] = new MediaLink(this);
-        link.Peer = IcePeer.Create(new RtcPeerConfiguration { IceServers = servers, MaxMessageSize = 65536, Mtu = 1200 });
+        link.Peer = IcePeer.Create(configuration);
         link.Peer.OnLocalDescriptionSafe += (_, d) => Send(new { type = "media-link", link = number, sdp = d.Sdp });
         link.Peer.OnCandidateSafe += (_, c) => Send(new { type = "media-link", link = number, candidate = c.Content.StartsWith("a=") ? c.Content[2..] : c.Content, mid = c.Mid });
         link.Media = link.Peer.CreateDataChannel(new RtcCreateDataChannelArgs { Label = PhoneRemoteProtocol.MediaLabel });
