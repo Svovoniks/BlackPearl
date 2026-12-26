@@ -1463,7 +1463,12 @@ fn pending_filename_reader_keeps_provenance_progress_and_manual_locks() -> Resul
     assert_eq!(entry("wrong").episode, Some(3));
     assert_eq!(entry("wrong").metadata_id, None);
     assert_eq!(entry("wrong").poster, None);
-    assert_eq!(entry("wrong").overview, None);
+    // The incorrect film overview is discarded. A catalogue read should
+    // still inherit the real show's overview from the mapped episode.
+    let raw = store::raw_item(&db.connect()?, "wrong")?.unwrap();
+    assert_eq!(raw.overview, None);
+    assert_eq!(entry("wrong").overview.as_deref(), Some("Provider plot"));
+    assert_eq!(entry("wrong").provider_id("tvmaze").as_deref(), Some("44"));
     assert_eq!(entry("sequel").metadata_id, Some(70));
     assert_eq!(entry("mapped").episode, Some(2));
     assert_eq!(entry("mapped").season, Some(3));
@@ -1474,6 +1479,65 @@ fn pending_filename_reader_keeps_provenance_progress_and_manual_locks() -> Resul
         store::raw_item(&backup, "stale")?.unwrap().episode,
         Some(99)
     );
+    Ok(())
+}
+
+#[test]
+fn reclassifying_a_film_keeps_existing_series_and_season_details() -> Result<()> {
+    for film_first in [false, true] {
+        let f = Fixture::new()?;
+        let db = &f.library;
+        let film = MediaItem {
+            id: "misidentified".into(),
+            path: "Harbor S01E01.mkv".into(),
+            title: "Film".into(),
+            kind: "Movie".into(),
+            metadata_provider: Some("tvmaze".into()),
+            metadata_id: Some(70),
+            metadata_type: Some("movie".into()),
+            overview: Some("Wrong plot".into()),
+            ..Default::default()
+        };
+        db.save(&film)?;
+        let corrected = MediaItem {
+            id: film.id,
+            path: film.path,
+            kind: "Show".into(),
+            series: Some("Harbor".into()),
+            show_id: Some("harbor-folder".into()),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        };
+        let known = MediaItem {
+            id: "known".into(),
+            path: "Harbor S01E02.mkv".into(),
+            episode: Some(2),
+            metadata_provider: Some("tvmaze".into()),
+            metadata_id: Some(44),
+            metadata_type: Some("tv".into()),
+            overview: Some("Shared plot".into()),
+            season_overview: Some("Season plot".into()),
+            series_poster: Some("cover.jpg".into()),
+            ..corrected.clone()
+        };
+        let order = if film_first {
+            [&corrected, &known]
+        } else {
+            [&known, &corrected]
+        };
+        for row in order {
+            db.save(row)?;
+        }
+        let rows = db.all()?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.overview.as_deref(), Some("Shared plot"));
+            assert_eq!(row.season_overview.as_deref(), Some("Season plot"));
+            assert_eq!(row.series_poster.as_deref(), Some("cover.jpg"));
+            assert_eq!(row.provider_id("tvmaze").as_deref(), Some("44"));
+        }
+    }
     Ok(())
 }
 

@@ -442,7 +442,11 @@ pub(crate) fn write(
     let (Some(show_id), Some(season_id)) = (&item.show_id, &item.season_id) else {
         return Ok(());
     };
-    let reset = previous.is_some_and(|p| {
+    // A repaired movie can join an existing show. Discard a superseded
+    // match only where it was stored. Resetting the destination would
+    // erase a sibling's metadata if the scanner encountered it first.
+    let same_show = previous.filter(|p| p.show_id.as_ref() == Some(show_id));
+    let reset = same_show.is_some_and(|p| {
         (p.metadata_type != item.metadata_type && item.metadata_type.is_some())
             || (p.metadata_kind != item.metadata_kind && item.metadata_kind.is_some())
             || (p.metadata_provider == item.metadata_provider
@@ -455,8 +459,12 @@ pub(crate) fn write(
                 && item.provider_ids.is_empty())
     });
     let mut show = current_hierarchy(db, "SELECT json FROM shows WHERE id=?1", show_id, reset)?;
-    let mut season =
-        current_hierarchy(db, "SELECT json FROM seasons WHERE id=?1", season_id, reset)?;
+    let mut season = current_hierarchy(
+        db,
+        "SELECT json FROM seasons WHERE id=?1",
+        season_id,
+        reset && same_show.is_some_and(|p| p.season_id.as_ref() == Some(season_id)),
+    )?;
     retention::transfer(
         &item.tmdb_fields,
         &mut show["tmdbFields"],
@@ -477,22 +485,22 @@ pub(crate) fn write(
         (
             "title",
             json!(item.series),
-            previous.is_some_and(|p| p.series != item.series),
+            same_show.is_some_and(|p| p.series != item.series),
         ),
         (
             "kind",
             json!(item.kind),
-            previous.is_some_and(|p| p.kind != item.kind),
+            same_show.is_some_and(|p| p.kind != item.kind),
         ),
         (
             "year",
             json!(item.year),
-            previous.is_some_and(|p| p.year != item.year),
+            same_show.is_some_and(|p| p.year != item.year),
         ),
         (
             "numberingOrder",
             json!(item.numbering_order),
-            previous.is_some_and(|p| p.numbering_order != item.numbering_order),
+            same_show.is_some_and(|p| p.numbering_order != item.numbering_order),
         ),
     ] {
         if show[name].is_null() || changed {
