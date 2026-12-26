@@ -634,23 +634,34 @@ impl Player {
             self.send(Command::Muted(false));
         }
         self.volume_save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let _ = this.update(cx, |player, _| player.save_volume(false));
+            // A scan or progress write can own SQLite after the last keypress.
+            // Wait off the UI thread. A new adjustment replaces this task.
+            let mut delay = Duration::from_millis(200);
+            loop {
+                cx.background_executor().timer(delay).await;
+                let Ok(Err(error)) = this.update(cx, |player, _| player.save_volume(false)) else {
+                    break;
+                };
+                if !volume::busy(&error) {
+                    eprintln!("Could not save the playback volume: {error}");
+                    break;
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
         }));
         cx.notify();
     }
-    fn save_volume(&mut self, closing: bool) {
-        if let Some(library) = &self.library
-            && let Err(error) = self.volume.save(library, closing)
-        {
-            eprintln!("Could not save the playback volume: {error}");
+    fn save_volume(&mut self, closing: bool) -> anyhow::Result<()> {
+        if let Some(library) = &self.library {
+            self.volume.save(library, closing)?;
         }
+        Ok(())
     }
     pub(crate) fn flush_volume(&mut self) {
         self.volume_save = None;
-        self.save_volume(true);
+        if let Err(error) = self.save_volume(true) {
+            eprintln!("Could not save the playback volume: {error}");
+        }
     }
     fn adjust_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.set_volume(

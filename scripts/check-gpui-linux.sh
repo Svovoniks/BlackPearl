@@ -297,11 +297,27 @@ xdotool key --delay 120 Right Right
 capture paused
 sleep 0.7
 python3 - "$data" <<'PY'
-import sqlite3, pathlib, sys
+import sqlite3, pathlib, subprocess, sys, time
 db = sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db')
 positions = db.execute("select cast(value as integer) from settings where key like 'position:%'").fetchall()
 assert any(t >= 20_000 for (t,) in positions), positions
 print('Player saved the position after both seeks', positions)
+# Simulate a background scan holding the writer while the user changes
+# volume. The latest adjustment must persist before the player closes.
+db.execute('begin immediate')
+subprocess.run(['xdotool', 'key', 'Up', 'Up'], check=True)
+time.sleep(.55)
+subprocess.run(['xdotool', 'key', 'Up'], check=True)
+time.sleep(.75)
+db.commit()
+def volume():
+    return db.execute("select value from settings where key='volume'").fetchone()
+for _ in range(50):
+    if volume() == ('95',):
+        break
+    time.sleep(.1)
+assert volume() == ('95',), volume()
+print('Player saved the latest volume after SQLite released the writer.')
 PY
 launch -Stop
 

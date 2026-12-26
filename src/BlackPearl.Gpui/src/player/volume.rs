@@ -3,6 +3,16 @@
 use crate::library::{Library, store};
 use std::time::Duration;
 
+pub(super) fn busy(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(DatabaseBusy | DatabaseLocked)
+    )
+}
+
 pub(crate) fn saved_level(library: &Library, fallback: u8) -> u8 {
     library
         .setting("volume")
@@ -53,8 +63,8 @@ impl Volume {
         }
         let db = library.connect()?;
         if !closing {
-            // Don't stall playback behind a scan. A failed write stays dirty
-            // and will be retried on the next change or at window shutdown.
+            // The player retries transient contention on a timer, keeping the
+            // UI responsive. Only shutdown waits for a concurrent writer.
             db.busy_timeout(Duration::ZERO)?;
         }
         store::put(&db, "volume", &self.level.to_string())?;
@@ -117,7 +127,8 @@ mod tests {
         let mut writer = db.connect()?;
         let txn = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         assert!(volume.change(75));
-        assert!(volume.save(&db, false).is_err());
+        assert!(busy(&volume.save(&db, false).unwrap_err()));
+        assert!(!busy(&anyhow::anyhow!("unrelated error")));
         txn.commit()?;
         volume.save(&db, true)?;
         idle.save(&db, true)?;
