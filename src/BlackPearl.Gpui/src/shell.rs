@@ -86,6 +86,7 @@ pub struct Shell {
     folder_watch: FolderWatch,
     scan_pending: bool,
     load_revision: u64,
+    added_title: Option<Arc<crate::lookup::providers::Title>>,
     pending_progress: crate::phone::PendingProgress,
 }
 
@@ -254,6 +255,7 @@ impl Shell {
             folder_watch,
             scan_pending: false,
             load_revision: 0,
+            added_title: None,
             pending_progress: Default::default(),
         };
         dev::listen(window, cx);
@@ -286,6 +288,7 @@ impl Shell {
     }
 
     fn navigate(&mut self, to: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.added_title = None;
         if self.page != to {
             if self.scan.is_none() && !self.library_status.is_empty() {
                 self.status = self.library_status.clone();
@@ -480,10 +483,16 @@ impl Shell {
                 window.focus(&self.focus, cx);
                 if let Some(item) = self.lookup.update(cx, |l, _| l.take_open_item()) {
                     self.navigate(Page::Browse(BrowsePage::Library), window, cx);
-                    self.browse.update(cx, |b, cx| b.open_details(item.id, cx));
+                    self.browse.update(cx, |b, cx| b.open_title(&item.id, cx));
                 } else if self.page == Page::Player {
                     self.player.update(cx, |p, cx| p.focus(window, cx));
                 }
+            }
+            LookupEvent::Added(title) => {
+                // The new placeholders may have been replaced by local files.
+                // Resolve the title against the next committed snapshot.
+                self.navigate(Page::Browse(BrowsePage::Library), window, cx);
+                self.added_title = Some(title.clone());
             }
             LookupEvent::LibraryChanged => self.reload(false, None, window, cx),
             LookupEvent::Status(s) => self.status = s.clone(),

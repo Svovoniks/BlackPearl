@@ -29,6 +29,7 @@ use std::{
 pub enum LookupEvent {
     Close,
     LibraryChanged,
+    Added(std::sync::Arc<providers::Title>),
     LoadSubtitles(PathBuf),
     Status(String),
 }
@@ -622,7 +623,12 @@ impl Lookup {
                     Task::ready(Ok(())),
                     false,
                     move |library, root, _, stop| add.save(&library, &root, &stop),
-                    Self::saved,
+                    |this, message, cx| {
+                        if let Some(add) = this.add.take() {
+                            cx.emit(LookupEvent::Added(std::sync::Arc::new(add.details)));
+                        }
+                        this.saved(message, cx);
+                    },
                     cx,
                 );
             }

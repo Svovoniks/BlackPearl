@@ -208,7 +208,10 @@ pub(super) fn tracked(db: &Connection) -> Result<Vec<Wanted>> {
     let mut stmt = db.prepare(
         "SELECT substr(key,8),value FROM settings WHERE key GLOB 'wanted:*' ORDER BY key",
     )?;
-    let mut rows = stmt.query([])?;
+    read_titles(stmt.query([])?)
+}
+
+fn read_titles(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Wanted>> {
     let mut titles = Vec::new();
     while let Some(row) = rows.next()? {
         // One malformed setting should not prevent browsing the library.
@@ -297,18 +300,69 @@ fn replace_placeholders(db: &Connection, wanted: &Wanted, items: &[MediaItem]) -
     Ok(removed)
 }
 
-pub(super) fn reconcile(db: &Connection) -> Result<usize> {
+// A tracked title can outlive its last file or placeholder. Look up just
+// those records using the media ID and show ID indexes. Match the refresh
+// snapshot's membership rules so that extras can't hide an empty show.
+pub(crate) fn restore_cards(db: &Connection, root: &Path, only: Option<&str>) -> Result<usize> {
+    let mut query = db.prepare(
+        "SELECT substr(key,8),value FROM settings
+         WHERE key GLOB 'wanted:*' AND (?1 IS NULL OR key='wanted:'||?1)
+           AND NOT EXISTS (SELECT 1 FROM media WHERE id=substr(key,8))
+           AND NOT EXISTS (SELECT 1 FROM media
+               WHERE json_extract(json,'$.showId')=substr(key,8)
+                 AND coalesce(json_extract(json,'$.isExtra'),0)=0
+                 AND coalesce(json_extract(json,'$.isBonus'),0)=0
+                 AND json_extract(json,'$.extraOf') IS NULL
+                 AND coalesce(json_extract(json,'$.kind'),'')<>'Music')",
+    )?;
+    let missing = read_titles(query.query([only])?)?;
+    for title in &missing {
+        title.keep_card(db, root, None)?;
+    }
+    Ok(missing.len())
+}
+
+pub(super) fn reconcile(db: &Connection, root: &Path) -> Result<usize> {
     let tracked = tracked(db)?;
     if tracked.is_empty() {
         return Ok(0);
     }
-    let mut catalog = store::read_catalog(db)?;
-    let mut changes = 0;
+    let (media, suggestions) = attach(db, tracked, store::read_catalog(db)?)?;
+    Ok(media + suggestions + restore_cards(db, root, None)?)
+}
+
+// Add already read the catalog for its duplicate check. Include its new
+// placeholders, and leave other tracked titles and their suggestions alone.
+pub(crate) fn reconcile_added(
+    db: &Connection,
+    root: &Path,
+    id: &str,
+    catalog: Vec<MediaItem>,
+) -> Result<usize> {
+    let (media, suggestions) = attach(db, vec![Wanted::load(db, id)?], catalog)?;
+    let restored = restore_cards(db, root, Some(id))?;
+    if media > 0 {
+        store::clean_hierarchy(db)?;
+    }
+    Ok(media + suggestions + restored)
+}
+
+fn attach(
+    db: &Connection,
+    tracked: Vec<Wanted>,
+    mut catalog: Vec<MediaItem>,
+) -> Result<(usize, usize)> {
+    // Two tracked shows can share a translated title and year without
+    // sharing a provider. Only an explicit link may move files between them.
+    let reserved = store::wanted_ids(db)?;
+    let single = tracked.len() == 1;
+    let mut media = 0;
+    let mut suggestions = 0;
     for wanted in tracked {
         let mut groups = BTreeMap::<String, Vec<&MediaItem>>::new();
         for item in catalog.iter().filter(|item| wanted.eligible(item)) {
             let key = item.show_key();
-            if key != wanted.id && !wanted.rejected.contains(&key) {
+            if !reserved.contains(&key) && !wanted.rejected.contains(&key) {
                 groups.entry(key).or_default().push(item);
             }
         }
@@ -327,8 +381,12 @@ pub(super) fn reconcile(db: &Connection) -> Result<usize> {
         }
         let mut suggestion = None;
         if candidates.len() == 1 && candidates[0].2 != Match::Unconfirmed {
-            changes += wanted.link(db, &candidates[0].1, false)?;
-            catalog = store::read_catalog(db)?;
+            media += wanted.link(db, &candidates[0].1, false)?;
+            if !single {
+                catalog = store::read_catalog(db)?;
+            } else if !wanted.movie() {
+                catalog = store::read_show(db, &wanted.id)?;
+            }
             if wanted.movie() {
                 continue;
             }
@@ -364,13 +422,13 @@ pub(super) fn reconcile(db: &Connection) -> Result<usize> {
         }
         if wanted.candidate != suggestion {
             wanted.update(db, |record| record["candidate"] = json!(suggestion))?;
-            changes += 1;
+            suggestions += 1;
         }
         if !wanted.movie() {
-            changes += replace_placeholders(db, &wanted, &catalog)?;
+            media += replace_placeholders(db, &wanted, &catalog)?;
         }
     }
-    Ok(changes)
+    Ok((media, suggestions))
 }
 
 impl Wanted {
@@ -478,8 +536,8 @@ impl Wanted {
                 .into_owned(),
             kind: self.kind.clone(),
             title: self.title.clone(),
-            series: Some(self.title.clone()),
-            show_id: Some(self.id.clone()),
+            series: (!self.movie()).then(|| self.title.clone()),
+            show_id: (!self.movie()).then(|| self.id.clone()),
             year: self.year,
             is_virtual: true,
             available: false,
@@ -514,6 +572,14 @@ impl Wanted {
 }
 
 impl Library {
+    /// Repair profiles that lost the last file before recovery ran at removal.
+    pub(crate) fn restore_wanted_cards(&self, db: &mut Connection) -> Result<usize> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let restored = restore_cards(&tx, &self.root, None)?;
+        tx.commit()?;
+        Ok(restored)
+    }
+
     /// Update the tracking preference immediately. Newly selected seasons
     /// need a separate provider request after the transaction commits.
     pub fn update_wanted_seasons(&self, id: &str, seasons: &[i32], follow: bool) -> Result<bool> {
@@ -545,7 +611,8 @@ impl Library {
             record["seasons"] = json!(title.seasons);
             record["addNewSeasons"] = json!(title.add_new_seasons);
         })?;
-        let items = store::read_show(&tx, id)?;
+        let mut items = store::read_show(&tx, id)?;
+        items.retain(|i| !i.is_music() && !i.is_extra && i.extra_of.is_none() && !i.is_bonus);
         let removed = replace_placeholders(&tx, &title, &items)?;
         if removed == items.len() {
             title.keep_card(&tx, &self.root, items.first())?;
@@ -586,6 +653,7 @@ impl Library {
             "The suggested files changed. Rescan to check for matches."
         );
         let linked = title.link(&tx, &files, true)?;
+        restore_cards(&tx, &self.root, None)?;
         store::clean_hierarchy(&tx)?;
         tx.commit()?;
         Ok(linked)
@@ -625,6 +693,7 @@ impl Library {
             }
         }
         let linked = title.link(&tx, &files, true)?;
+        restore_cards(&tx, &self.root, None)?;
         store::clean_hierarchy(&tx)?;
         tx.commit()?;
         Ok(FolderLink::Linked(linked))
@@ -633,7 +702,7 @@ impl Library {
     pub fn reconcile_wanted(&self) -> Result<usize> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changes = reconcile(&tx)?;
+        let changes = reconcile(&tx, &self.root)?;
         if changes > 0 {
             store::clean_hierarchy(&tx)?;
         }

@@ -168,7 +168,8 @@ impl Add {
             !self.details.tv || !self.tracked.is_empty(),
             "Choose at least one season to track."
         );
-        let key = format!("wanted:{}", self.details.wanted_id());
+        let id = self.details.wanted_id();
+        let key = format!("wanted:{id}");
         let entries = self.placeholders(root);
         let mut db = library.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -177,12 +178,13 @@ impl Add {
             Options::read(&tx)? == self.options,
             "Metadata settings changed. Search again."
         );
+        let mut catalog = store::read_catalog(&tx)?;
         ensure!(
             store::setting(&tx, &key)?.is_none()
-                && matching::existing(&store::read_catalog(&tx)?, &self.details).is_none(),
+                && matching::existing(&catalog, &self.details).is_none(),
             "This title is already in the library."
         );
-        for item in entries {
+        for item in &entries {
             stop.check()?;
             ensure!(
                 store::raw_item(&tx, &item.id)?.is_none(),
@@ -196,9 +198,14 @@ impl Add {
             if watched {
                 store::put(&tx, &format!("watched:{}", item.id), "true")?;
             }
-            store::write(&tx, item, None)?;
+            store::write(&tx, item.clone(), None)?;
         }
         store::put(&tx, &key, &self.wanted().to_string())?;
+        // Resolve files that were on disk before Add. Keep their watch marks,
+        // the suggestions, and the new placeholders in the same transaction.
+        stop.check()?;
+        catalog.extend(entries);
+        crate::library::reconcile_added(&tx, root, &id, catalog)?;
         stop.check()?;
         tx.commit()?;
         Ok(format!("Added {} to the library.", self.details.name))
@@ -639,6 +646,82 @@ mod tests {
         t.seasons.insert(1, season);
         t
     }
+    fn existing_episode(name: &str, year: Option<i32>) -> MediaItem {
+        MediaItem {
+            id: "episode".into(),
+            path: "existing/S01E01.mkv".into(),
+            title: name.into(),
+            kind: "Show".into(),
+            series: Some(name.into()),
+            show_id: Some("existing-show".into()),
+            year,
+            season: Some(1),
+            episode: Some(1),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn add_suggests_ambiguous_existing_files_without_rescanning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        library.save(&existing_episode("Show", None))?;
+        let add = Add::new(series(), None, Options::default());
+        let id = add.details.wanted_id();
+        add.save(&library, dir.path(), &Stop::default())?;
+        let (items, tracked) = library.all_with_tracking()?;
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            tracked[&id].candidate.as_ref().map(|c| c.key.as_str()),
+            Some("existing-show")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn add_attaches_original_title_and_moves_watch_mark_to_existing_episode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        library.save(&existing_episode("Other name", Some(2020)))?;
+        let mut add = Add::new(series(), None, Options::default());
+        add.details.original = Some("Other name".into());
+        add.watched = 1;
+        let id = add.details.wanted_id();
+        add.save(&library, dir.path(), &Stop::default())?;
+        let (items, tracked) = library.all_with_tracking()?;
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|m| m.show_key() == id && m.watched));
+        let first = items.iter().find(|m| m.episode == Some(1)).unwrap();
+        assert!(!first.is_virtual);
+        assert_eq!(first.id, "episode");
+        assert!(tracked[&id].candidate.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn add_rolls_back_placeholders_and_marks_on_attachment_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        library.save(&existing_episode("Show", None))?;
+        let before = library.all_with_tracking()?;
+        let mut add = Add::new(series(), None, Options::default());
+        add.watched = 1;
+        library.connect()?.execute_batch(
+            "CREATE TRIGGER reject_suggestion BEFORE UPDATE ON settings
+             WHEN NEW.key GLOB 'wanted:*' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        )?;
+        assert!(add.save(&library, dir.path(), &Stop::default()).is_err());
+        assert_eq!(library.all_with_tracking()?, before);
+        let marks: i32 = library.connect()?.query_row(
+            "SELECT COUNT(*) FROM settings WHERE key GLOB 'watched:*'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(marks, 0);
+        Ok(())
+    }
+
     #[test]
     fn wanted_title_and_watch_marks_round_trip() {
         let dir = tempfile::tempdir().unwrap();

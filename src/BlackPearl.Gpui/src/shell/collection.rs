@@ -100,8 +100,17 @@ impl Shell {
                                 s.backfill_headers(missing, window, cx);
                             }
                             s.items = items;
-                            s.browse
-                                .update(cx, |b, cx| b.set_items(s.items.clone(), tracking, cx));
+                            let added = s.added_title.take();
+                            s.browse.update(cx, |b, cx| {
+                                b.set_items(s.items.clone(), tracking, cx);
+                                if s.page == Page::Browse(BrowsePage::Library)
+                                    && let Some(title) = added
+                                    && let Some(item) =
+                                        crate::lookup::matching::existing(&s.items, &title)
+                                {
+                                    b.open_title(&item.id, cx);
+                                }
+                            });
                             s.queues
                                 .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
                             s.refresh_playing_item(cx);
@@ -113,6 +122,7 @@ impl Shell {
                         }
                         Err(e) => {
                             s.pending_progress.finish(&mut []);
+                            s.added_title = None;
                             s.status = format!("Could not read library. {e}");
                         }
                     }
@@ -392,6 +402,7 @@ impl Shell {
             OpenFolders => self.folders(window, cx),
             Rescan => self.rescan(window, cx),
             PageChanged(page) => {
+                self.added_title = None;
                 if matches!(self.page, Page::Browse(_)) {
                     self.page = Page::Browse(*page);
                 }

@@ -205,8 +205,9 @@ impl Library {
             retention_checked: Default::default(),
             tmdb_relay: Default::default(),
         };
-        let db = library.connect()?;
+        let mut db = library.connect()?;
         db.execute_batch(SCHEMA)?;
+        library.restore_wanted_cards(&mut db)?;
         library.configure_relay(&db)?;
         Ok(library)
     }
@@ -483,6 +484,7 @@ impl Library {
         for id in &ids {
             remove(&tx, id, true)?;
         }
+        wanted::restore_cards(&tx, &self.root, None)?;
         clean_hierarchy(&tx)?;
         tx.commit()?;
         Ok(ids.len())
@@ -913,6 +915,7 @@ impl Library {
         for key in tracking_keys.iter().collect::<HashSet<_>>() {
             wanted::stop_tracking(&tx, key)?;
         }
+        wanted::restore_cards(&tx, &self.root, None)?;
         clean_hierarchy(&tx)?;
         Ok(tx.commit()?)
     }

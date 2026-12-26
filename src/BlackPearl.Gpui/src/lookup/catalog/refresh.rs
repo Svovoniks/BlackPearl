@@ -23,14 +23,40 @@ pub(in crate::lookup) fn refresh_wanted(
         "Enable the show's provider in Settings › Metadata."
     );
     let mut db = library.connect()?;
-    let group = Snapshot::tracked(&mut db, &show.id, &p.options)?;
+    let group = Snapshot::tracked(&mut db, &library.root, &show.id, &p.options)?;
     let mut details = p.details(&Title {
         provider,
         id: show.provider_id,
         tv: true,
         ..Default::default()
     })?;
-    numbering::listing(p, &mut details, &group.entries)?;
+    listing(p, &group, &mut details)?;
+    group
+        .write(&mut db, &p.net.stop, false, |tx| {
+            reconcile(tx, p, &group, &details, &group.entries)?;
+            store::clean_hierarchy(tx)?;
+            Wanted::load(tx, &show.id)
+        })?
+        .ok_or_else(|| anyhow::anyhow!("The show changed. Refresh its metadata to retry."))
+}
+
+fn listing(p: &Providers, group: &Snapshot, details: &mut Title) -> Result<()> {
+    numbering::listing(p, details, &group.entries)?;
+    check_wanted_listing(group, details)
+}
+
+// Validate before applying *any* provider changes, including fetch dates.
+// A partial list can otherwise erase the watched state of a missing episode
+// or make an interrupted refresh look complete until the next refresh cycle.
+fn check_wanted_listing(group: &Snapshot, details: &Title) -> Result<()> {
+    let Some(raw) = group.wanted() else {
+        return Ok(());
+    };
+    let show = Wanted::read(&group.key, raw)?;
+    ensure!(
+        !show.movie() && show.provider == details.provider && show.provider_id == details.id,
+        "The tracked title has a different identity."
+    );
     // A newly tracked season has no placeholders yet. Its cached summary
     // still tells us whether to expect dated episodes in the response.
     let missing_dates = show.known_seasons.iter().any(|s| {
@@ -39,10 +65,11 @@ pub(in crate::lookup) fn refresh_wanted(
             && details
                 .seasons
                 .get(&s.number)
-                .is_none_or(|v| v.counts().0 == 0)
+                .is_none_or(|v| v.counts().0 < s.episodes)
     });
     ensure!(
-        !missing_dates
+        !details.seasons.is_empty()
+            && !missing_dates
             && show.seasons.iter().all(|n| details.seasons.contains_key(n))
             && group.entries.iter().filter(|i| i.is_virtual).all(|i| {
                 coverage(i).all(|(s, e)| {
@@ -56,13 +83,7 @@ pub(in crate::lookup) fn refresh_wanted(
             }),
         "The provider returned an incomplete episode list."
     );
-    group
-        .write(&mut db, &p.net.stop, false, |tx| {
-            reconcile(tx, p, &group, &details, &group.entries)?;
-            store::clean_hierarchy(tx)?;
-            Wanted::load(tx, &show.id)
-        })?
-        .ok_or_else(|| anyhow::anyhow!("The show changed. Refresh its metadata to retry."))
+    Ok(())
 }
 
 pub(in crate::lookup) fn fix(
@@ -83,7 +104,12 @@ pub(in crate::lookup) fn fix(
         "This show is tracked under another identity. Stop tracking it before changing the match."
     );
     let mut t = providers.details(choice)?;
-    let episodes_missing = t.tv && numbering::listing(providers, &mut t, &group.entries).is_err();
+    let episodes_missing = if t.tv && group.wanted().is_some() {
+        listing(providers, group, &mut t)?;
+        false
+    } else {
+        t.tv && listing(providers, group, &mut t).is_err()
+    };
     if episodes_missing {
         t.seasons.clear();
     }
@@ -692,7 +718,14 @@ fn run(
         if mode == Mode::Fill && !recheck_show && entries.iter().all(complete) {
             continue;
         }
-        if automatic && !relocalize && !recheck_show && deferred(&db, providers, &group)? {
+        // A failed listing leaves the global missing-episode check pending.
+        // Tracked shows ignore those import flags. Respect their own retry
+        // deadline while the group and provider settings are unchanged.
+        let tracked_show = group.wanted().is_some() && first.series.is_some();
+        if automatic
+            && (tracked_show || !relocalize && !recheck_show)
+            && deferred(&db, providers, &group)?
+        {
             continue;
         }
         report(format!(
@@ -807,21 +840,8 @@ fn run(
                 .collect::<Vec<_>>()
         });
         let entries = projected.as_deref().unwrap_or(entries);
-        let episode_error = details.tv
-            && !numbered
-            && numbering::listing(providers, &mut details, entries).is_err();
-        if episode_error {
-            failed += 1;
-            issue("episode-list");
-            // Do not map absolutes or drop placeholders against a partial list.
-            details.seasons.clear();
-            if group.wanted().is_some() {
-                group.write(&mut db, stop, automatic, |tx| {
-                    retry(tx, providers, &group, entries, DAY / 24)
-                })?;
-                continue;
-            }
-        }
+        let episode_error =
+            details.tv && !numbered && listing(providers, &group, &mut details).is_err();
         let weighed = if !numbered && !episode_error && details.tv && mode != Mode::Retry {
             let marked =
                 store::setting(&db, &format!("show-holds-copies:{}", group.key))?.is_some();
@@ -840,6 +860,18 @@ fn run(
         let reordered = weighed
             .as_ref()
             .is_some_and(|(order, _)| order != &first.numbering_order);
+        // Weighing alternate orders can replace the listing we just checked.
+        if episode_error || reordered && check_wanted_listing(&group, &details).is_err() {
+            failed += 1;
+            issue("episode-list");
+            if group.wanted().is_some() {
+                group.write(&mut db, stop, automatic, |tx| {
+                    retry(tx, providers, &group, entries, DAY / 24)
+                })?;
+                continue;
+            }
+            details.seasons.clear();
+        }
         let mode = if reordered { Mode::Replace } else { mode };
         let art = load_art(providers, &details, entries, mode);
         let result = group.write(&mut db, stop, automatic, |tx| {

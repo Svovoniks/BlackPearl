@@ -131,7 +131,10 @@ impl Library {
         let configured = store::setting(&snapshot, "folders")?.is_some();
         snapshot.commit()?;
         if !configured {
-            return Ok(ScanReport::default());
+            return Ok(ScanReport {
+                updated: self.restore_wanted_cards(&mut db)?,
+                ..Default::default()
+            });
         }
         let by_path: HashMap<_, _> = old
             .iter()
@@ -430,7 +433,7 @@ impl Library {
                 scan.report.missing += 1;
             }
         }
-        scan.report.updated += wanted::reconcile(&tx)?;
+        scan.report.updated += wanted::reconcile(&tx, &self.root)?;
         let options: Value = store::get_json(&tx, "metadata-options")?;
         scan.report.updated += grouping::settle(&tx, options["combineShowFolders"] != false, true)?;
         let dropped = grouping::replaced(&tx, &missing)?;

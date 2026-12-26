@@ -18,7 +18,11 @@ impl Fixture {
             "metadata-options",
             r#"{"providers":["tvmaze"],"importMissing":true}"#,
         )?;
-        let mut p = Providers::new(&library, Stop::default(), String::new(), true)?;
+        let p = Self::providers(&library)?;
+        Ok(Self { dir, library, p })
+    }
+    fn providers(library: &Library) -> Result<Providers> {
+        let mut p = Providers::new(library, Stop::default(), String::new(), true)?;
         let show = json!({"name":"Example","id":9,"premiered":"2021-01-01","type":"Scripted","summary":"<p>New description.</p>","externals":{"imdb":"tt123"}});
         p.net.offline(
             false,
@@ -38,7 +42,7 @@ impl Fixture {
                 ),
             ],
         );
-        Ok(Self { dir, library, p })
+        Ok(p)
     }
     fn file(&self, n: i32) -> MediaItem {
         MediaItem {
@@ -488,33 +492,149 @@ fn season_edit_without_a_tmdb_key_keeps_tracking_and_never_falls_back() -> Resul
     Ok(())
 }
 
-#[test]
-fn season_edit_with_partial_listing_does_not_erase_watched_episodes() -> Result<()> {
-    let mut f = Fixture::new()?;
+fn incomplete_wanted(f: &Fixture, episodes: Value) -> Result<(Wanted, Providers)> {
     let add = f.add()?;
     let id = add.details.wanted_id();
-    let key = format!("wanted:{id}");
     add.save(&f.library, f.dir.path(), &Stop::default())?;
     assert!(f.library.track_wanted_season(&id, 2)?);
-    let before = f.library.all()?;
-    assert!(before.iter().all(|i| i.watched));
-    let saved = f.library.setting(&key)?.unwrap();
-    let wanted = Wanted::read(&id, &saved)?;
-    f.p.net.offline(
+    let db = f.library.connect()?;
+    let old = now() - 8 * 86_400_000;
+    db.execute(
+        "UPDATE media SET json=json_set(json,'$.metadataFetchedAt',?1)",
+        [old],
+    )?;
+    db.execute(
+        "UPDATE settings SET value=json_set(value,'$.fetchedAt',?1) WHERE key GLOB 'wanted:*'",
+        [old],
+    )?;
+    let mut partial = Providers::new(&f.library, Stop::default(), String::new(), true)?;
+    partial.net.offline(
         false,
         [
             ("/shows/9", json!({"id":9,"name":"Example"})),
             ("/shows/9/seasons", json!([{"number":1},{"number":2}])),
-            (
-                "/shows/9/episodes",
-                json!([{"season":2,"number":1,"airdate":"2099-01-01"}]),
-            ),
+            ("/shows/9/episodes", episodes),
         ],
     );
-    let error = refresh_wanted(&f.p, &f.library, &wanted).unwrap_err();
+    Ok((Wanted::load(&db, &id)?, partial))
+}
+
+fn only_second_season() -> Value {
+    json!([{"season":2,"number":1,"airdate":"2099-01-01"}])
+}
+
+#[test]
+fn refresh_recovers_tracked_show_with_no_remaining_rows() -> Result<()> {
+    for dedicated in [false, true] {
+        let f = Fixture::new()?;
+        let add = f.add()?;
+        let id = add.details.wanted_id();
+        add.save(&f.library, f.dir.path(), &Stop::default())?;
+        let db = f.library.connect()?;
+        let wanted = Wanted::load(&db, &id)?;
+        db.execute("DELETE FROM media", [])?;
+        store::clean_hierarchy(&db)?;
+        if dedicated {
+            refresh_wanted(&f.p, &f.library, &wanted)?;
+        } else {
+            refresh(&f.p, &f.library, 1, |_| {})?;
+        }
+        let items = f.library.all()?;
+        assert_eq!(items.len(), 3, "dedicated = {dedicated}");
+        assert!(
+            items
+                .iter()
+                .all(|i| i.show_key() == id && i.season == Some(1) && i.is_virtual && i.watched)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn season_edit_with_partial_listing_does_not_erase_watched_episodes() -> Result<()> {
+    let f = Fixture::new()?;
+    let (wanted, partial) = incomplete_wanted(&f, only_second_season())?;
+    let key = format!("wanted:{}", wanted.id);
+    let before = f.library.all()?;
+    assert!(before.iter().all(|i| i.watched));
+    let saved = f.library.setting(&key)?.unwrap();
+    let error = refresh_wanted(&partial, &f.library, &wanted).unwrap_err();
     assert!(error.to_string().contains("incomplete"));
     assert_eq!(f.library.all()?, before);
     assert_eq!(f.library.setting(&key)?, Some(saved));
+    Ok(())
+}
+
+fn check_incomplete_refresh(request: usize, episodes: Value) -> Result<()> {
+    let f = Fixture::new()?;
+    let (wanted, partial) = incomplete_wanted(&f, episodes)?;
+    let key = format!("wanted:{}", wanted.id);
+    let retry = format!("metadata-retry-gpui:{}", wanted.id);
+    let saved = f.library.setting(&key)?;
+    let before = f.library.all()?;
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|i| i.watched));
+    let message = refresh(&partial, &f.library, request, |_| {})?;
+    let after = f.library.all()?;
+    assert_eq!(after.iter().filter(|i| i.watched).count(), 3, "{message}");
+    assert_eq!(after, before);
+    assert_eq!(f.library.setting(&key)?, saved);
+    assert!(message.contains("1 provider failure"), "{message}");
+    let db = f.library.connect()?;
+    let (deadline, _): (i64, String) = store::get_json(&db, &retry)?;
+    assert!(deadline > now() && deadline <= now() + 3_600_000);
+    refresh(&f.p, &f.library, 4, |_| panic!("retried before deadline"))?;
+    db.execute(
+        "UPDATE settings SET value=json_set(value,'$[0]',0) WHERE key=?1",
+        [&retry],
+    )?;
+    let message = refresh(&Fixture::providers(&f.library)?, &f.library, 4, |_| {})?;
+    let recovered = f.library.all()?;
+    assert_eq!(recovered.len(), 4, "{message}");
+    assert_eq!(recovered.iter().filter(|i| i.watched).count(), 3);
+    assert!(recovered.iter().any(|i| i.season == Some(2) && !i.watched));
+    Ok(())
+}
+
+#[test]
+fn incomplete_wanted_manual_refresh_preserves_history() -> Result<()> {
+    check_incomplete_refresh(1, only_second_season())
+}
+
+#[test]
+fn incomplete_wanted_automatic_refresh_preserves_history() -> Result<()> {
+    check_incomplete_refresh(4, only_second_season())
+}
+
+#[test]
+fn incomplete_wanted_empty_response_keeps_metadata_age() -> Result<()> {
+    check_incomplete_refresh(2, json!([]))
+}
+
+#[test]
+fn incomplete_wanted_manual_match_preserves_history() -> Result<()> {
+    let f = Fixture::new()?;
+    let (wanted, partial) = incomplete_wanted(&f, only_second_season())?;
+    let mut file = f.file(4);
+    file.show_id = Some(wanted.id.clone());
+    f.library.save(&file)?;
+    let key = format!("wanted:{}", wanted.id);
+    let saved = f.library.setting(&key)?;
+    let before = f.library.all()?;
+    let group = Snapshot::tracked(
+        &mut f.library.connect()?,
+        &f.library.root,
+        &wanted.id,
+        &partial.options,
+    )?;
+    let choice = f.add()?.details;
+    assert_eq!(choice.wanted_id(), group.key);
+    let result = fix(&partial, &f.library, &group, &choice);
+    let after = f.library.all()?;
+    assert_eq!(after.iter().filter(|i| i.watched).count(), 3, "{result:?}");
+    assert_eq!(after, before);
+    assert_eq!(f.library.setting(&key)?, saved);
+    assert!(result.unwrap_err().to_string().contains("incomplete"));
     Ok(())
 }
 

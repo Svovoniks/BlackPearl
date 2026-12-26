@@ -475,6 +475,20 @@ impl Browse {
         cx.emit(BrowseEvent::PageChanged(self.route.location.page));
         true
     }
+    pub fn open_title(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(&index) = self.db.by_id.get(id) else {
+            return;
+        };
+        let item = &self.db.items[index];
+        let mut library = Location::new(BrowsePage::Library);
+        library.category = if item.available || item.is_virtual {
+            Category::for_kind(&item.kind)
+        } else {
+            Category::Unavailable
+        };
+        library.search = self.route.location.search.clone();
+        self.push(library.open(item, Level::Title), cx);
+    }
     pub fn open_details(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.db.by_id.contains_key(&id) {
             return;

@@ -37,7 +37,7 @@ pub(crate) mod store;
 mod tracks;
 pub(crate) use tracks::{language, subtitle_files, subtitle_language};
 mod wanted;
-pub(crate) use wanted::{FolderLink, Wanted, WantedSeason};
+pub(crate) use wanted::{FolderLink, Wanted, WantedSeason, reconcile_added, restore_cards};
 
 fn null_default<'de, D, T>(de: D) -> Result<T, D::Error>
 where

@@ -1235,17 +1235,22 @@ fn wanted_show_folder_link_confirms_mismatch_and_respects_locks() -> Result<()> 
     Ok(())
 }
 
+fn arrived_show(f: &Fixture) -> Result<Vec<MediaItem>> {
+    track_show(&f.library)?;
+    f.file("Harbor (2024)/Season 1/S01E01.mkv", "first")?;
+    f.file("Harbor (2024)/Season 2/S02E01.mkv", "second")?;
+    f.library.scan()?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.wanted && !i.is_virtual && i.watched));
+    Ok(items)
+}
+
 #[test]
 fn wanted_show_is_still_tracked_after_last_file_arrives_until_explicit_removal() -> Result<()> {
     let f = Fixture::new()?;
     let db = &f.library;
-    track_show(db)?;
-    f.file("Harbor (2024)/Season 1/S01E01.mkv", "first")?;
-    f.file("Harbor (2024)/Season 2/S02E01.mkv", "second")?;
-    db.scan()?;
-    let items = db.all()?;
-    assert_eq!(items.len(), 2);
-    assert!(items.iter().all(|i| i.wanted && !i.is_virtual && i.watched));
+    arrived_show(&f)?;
     // A manual folder picker scans first, which may have joined the show.
     assert_eq!(
         db.link_folder("tracked", &f.path("Harbor (2024)"), false)?,
@@ -1264,6 +1269,141 @@ fn wanted_show_is_still_tracked_after_last_file_arrives_until_explicit_removal()
             .iter()
             .all(|i| !i.wanted && !i.is_virtual && i.watched)
     );
+    Ok(())
+}
+
+#[test]
+fn wanted_show_keeps_a_card_after_its_last_offline_file_is_removed() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let files = arrived_show(&f)?;
+    let tracking = db.setting("wanted:tracked")?;
+    for file in &files {
+        fs::remove_file(&file.path)?;
+    }
+    assert_eq!(db.scan()?.missing, 2);
+    db.remove_selection(std::slice::from_ref(&files[0].id), &[])?;
+    let remaining = db.all()?;
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].watched && !remaining[0].is_virtual);
+    db.remove_selection(std::slice::from_ref(&files[1].id), &[])?;
+    let cards = db.all()?;
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert!(card.wanted && card.is_virtual && !card.available && card.episode.is_none());
+    assert_eq!(card.show_key(), "tracked");
+    assert_eq!(card.shown_title(), "Harbor");
+    assert_eq!(card.provider_id("tmdb").as_deref(), Some("42"));
+    assert_eq!(db.setting("wanted:tracked")?, tracking);
+    db.scan()?;
+    assert_eq!(db.all()?, cards);
+    fs::write(&files[0].path, "first")?;
+    db.scan()?;
+    let returned = db.all()?;
+    assert_eq!(returned.len(), 1);
+    assert!(returned[0].wanted && !returned[0].is_virtual && returned[0].available);
+    Ok(())
+}
+
+#[test]
+fn wanted_show_recovers_after_scan_prunes_or_finds_no_entries() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    arrived_show(&f)?;
+    db.set_folders(&[])?;
+    assert_eq!(db.scan()?.removed, 2);
+    let cards = db.all()?;
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].wanted && cards[0].is_virtual && cards[0].episode.is_none());
+    // Simulate a profile that already lost all media rows before this scan.
+    store::remove(&db.connect()?, &cards[0].id, true)?;
+    assert_eq!(db.scan()?.updated, 1);
+    assert_eq!(db.all()?, cards);
+    db.remove_selection(&[], &["tracked".into()])?;
+    db.scan()?;
+    assert!(db.all()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn wanted_show_recovery_rolls_back_removal_if_the_card_cannot_be_saved() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let files = arrived_show(&f)?;
+    for file in &files {
+        fs::remove_file(&file.path)?;
+    }
+    let ids = files.into_iter().map(|item| item.id).collect::<Vec<_>>();
+    assert_eq!(db.scan()?.missing, 2);
+    let before = db.all_with_tracking()?;
+    db.connect()?.execute_batch(
+        "CREATE TRIGGER reject_card BEFORE INSERT ON media
+         WHEN NEW.id='tracked' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+    )?;
+    assert!(db.remove_selection(&ids, &[]).is_err());
+    assert_eq!(db.all_with_tracking()?, before);
+    // Explicitly stopping tracking and removing the files skips recovery.
+    db.remove_selection(&ids, &["tracked".into()])?;
+    assert_eq!(db.all_with_tracking()?, Default::default());
+    Ok(())
+}
+
+#[test]
+fn wanted_cards_recover_offline_on_open_and_without_scan_folders() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let db = Library::open(profile.path())?;
+    db.set_setting("artwork", "false")?;
+    db.set_setting("wanted:tracked", r#"{"id":"tracked","title":"Harbor","kind":"Show","type":"tv","provider":"tmdb","providerId":42,"seasons":[1]}"#)?;
+    db.set_setting("wanted:film", r#"{"id":"film","title":"Another","kind":"Movie","type":"movie","provider":"tmdb","providerId":43}"#)?;
+    db.set_setting("wanted:invalid", "malformed")?;
+    let reopened = Library::open(profile.path())?;
+    let (items, tracking) = reopened.all_with_tracking()?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(tracking.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|m| m.wanted && m.is_virtual && !m.available)
+    );
+    assert!(items.iter().any(|m| m.id == "film" && m.series.is_none()));
+    assert!(
+        items
+            .iter()
+            .any(|m| m.show_key() == "tracked" && m.series.is_some())
+    );
+    store::remove(&reopened.connect()?, "tracked", true)?;
+    assert_eq!(reopened.scan()?.updated, 1);
+    assert_eq!(reopened.all()?, items);
+    Ok(())
+}
+
+#[test]
+fn wanted_add_and_scan_do_not_move_files_between_tracked_shows() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    arrived_show(&f)?;
+    db.set_setting("wanted:other", r#"{"id":"other","title":"Port","originalTitle":"Harbor","year":2024,"kind":"Show","type":"tv","provider":"tvmaze","providerId":51,"seasons":[1]}"#)?;
+    db.save(&MediaItem {
+        id: "missing-other".into(),
+        path: "virtual-other".into(),
+        title: "Port".into(),
+        kind: "Show".into(),
+        series: Some("Port".into()),
+        show_id: Some("other".into()),
+        season: Some(1),
+        episode: Some(1),
+        is_virtual: true,
+        available: false,
+        ..Default::default()
+    })?;
+    let before = db.all_with_tracking()?;
+    let mut conn = db.connect()?;
+    let tx = conn.transaction()?;
+    reconcile_added(&tx, &db.root, "other", store::read_catalog(&tx)?)?;
+    tx.commit()?;
+    assert_eq!(db.all_with_tracking()?, before);
+    db.scan()?;
+    assert_eq!(db.all_with_tracking()?, before);
     Ok(())
 }
 

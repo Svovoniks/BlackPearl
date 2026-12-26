@@ -6,7 +6,7 @@ use super::{
     matching,
     providers::Options,
 };
-use crate::library::{Library, MediaItem, store};
+use crate::library::{Library, MediaItem, restore_cards, store};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,8 +173,14 @@ pub(super) struct Snapshot {
 impl Snapshot {
     /// A season edit targets one tracked show, including one with only a
     /// title card or locked files. Do not expire or scan unrelated titles.
-    pub fn tracked(db: &mut Connection, key: &str, options: &Options) -> Result<Self> {
-        let tx = db.transaction()?;
+    pub fn tracked(
+        db: &mut Connection,
+        root: &std::path::Path,
+        key: &str,
+        options: &Options,
+    ) -> Result<Self> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        restore_cards(&tx, root, Some(key))?;
         let mut entries = store::read_show(&tx, key)?;
         entries.retain(|i| !i.is_music() && !i.is_extra && i.extra_of.is_none() && !i.is_bonus);
         ensure!(
@@ -201,6 +207,11 @@ impl Snapshot {
     ) -> Result<Vec<Self>> {
         let mut db = library.connect()?;
         library.expire_metadata(&mut db)?;
+        if only.is_none() {
+            // Recover empty tracked titles before collecting groups, without
+            // holding the writer lock for the full catalog read.
+            library.restore_wanted_cards(&mut db)?;
+        }
         let tx = db.transaction()?;
         ensure!(
             Options::read(&tx)? == *options,

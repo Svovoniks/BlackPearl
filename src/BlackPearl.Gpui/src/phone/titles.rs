@@ -741,6 +741,45 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn phone_add_checks_existing_movies_before_returning_the_entry() -> Result<()> {
+        for year in [None, Some(2022)] {
+            let (_root, host, phone) = setup()?;
+            let mut title = movie();
+            title.original = Some("Original name".into());
+            let id = title.wanted_id();
+            host.db.save(&crate::library::MediaItem {
+                id: "existing-film".into(),
+                path: "existing/film.mkv".into(),
+                title: "Original name".into(),
+                kind: "Movie".into(),
+                year,
+                available: true,
+                ..Default::default()
+            })?;
+            let key = cached(&host, &phone, title);
+            let add = json!({"type":"title-add","key":key,"seen":true});
+            let result = request(&host, &phone, &add).unwrap();
+            assert_eq!(result["already"], false, "{result}");
+            assert!(!result["entry"].is_null());
+            let (items, tracking) = host.db.all_with_tracking()?;
+            if year.is_some() {
+                assert!(tracking.is_empty());
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "existing-film");
+                assert!(items[0].watched);
+            } else {
+                assert_eq!(items.len(), 2);
+                assert_eq!(
+                    tracking[&id].candidate.as_ref().map(|c| c.key.as_str()),
+                    Some("existing-film")
+                );
+            }
+            assert_eq!(request(&host, &phone, &add).unwrap()["already"], true);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tracked_seasons_are_persisted_once_with_watched_progress() -> Result<()> {
         let (_root, host, id) = setup()?;
         let mut t = Title {
