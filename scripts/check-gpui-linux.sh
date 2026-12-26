@@ -351,6 +351,83 @@ print('Player saved the latest volume after SQLite released the writer.')
 PY
 launch -Stop
 
+# Move a real file during Up next. The watch folder must be separate from
+# the profile so this exercises the native watcher, scan and controls update.
+for transition in advance paused cancelled removed; do
+    data="$GPUI_CHECK_DIR/countdown-$transition"
+    media="$GPUI_CHECK_DIR/episodes-$transition"
+    mkdir "$data" "$media"
+    ffmpeg -v error -i "$movie" -t 4 -c copy "$media/Harbor S01E01.mp4"
+    cp "$movie" "$media/Harbor S01E02.mp4"
+    cp "$movie" "$media/Harbor S01E03.mp4"
+    python3 - "$data" "$media" <<'PY'
+import json, pathlib, sqlite3, sys
+root, media = map(pathlib.Path, sys.argv[1:])
+with sqlite3.connect(root / 'library.db') as db:
+    db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')
+    db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("insert into settings values('folders',?)", (json.dumps([dict(path=str(media),kind='Mixed')]),))
+    db.execute("insert into settings values('artwork','false')")
+    for n, path in enumerate(sorted(media.glob('*.mp4')), 1):
+        item = dict(id=f'e{n}', path=str(path), kind='Show', title='Harbor', series='Harbor',
+                    season=1, episode=n, fileSize=path.stat().st_size, available=True, matched=True)
+        db.execute('insert into media values(?,?,?)', (item['id'], str(path), json.dumps(item)))
+PY
+    if [[ $transition == removed ]]; then
+        launch -Arguments "$media/Harbor S01E02.mp4"
+    else
+        launch -Arguments "$media/Harbor S01E01.mp4"
+    fi
+    focus_app
+    sleep 5
+    capture initial
+    case "$transition" in
+        paused) xdotool key space ;;
+        cancelled) xdotool key Escape ;;
+        removed) python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
+    db.execute("delete from media where id='e2'")
+PY
+        ;;
+    esac
+    mv "$media/Harbor S01E02.mp4" "$data/moved.mp4"
+    sleep 6
+    capture refreshed
+    if [[ $transition == removed ]]; then
+        xdotool key n
+    else
+        sleep 8
+    fi
+    move 430 280
+    capture deadline
+    if [[ $transition == paused ]]; then
+        # A rescan must retain a paused offer past the old deadline.
+        python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
+    assert not db.execute("select 1 from settings where key='position:e3' and cast(value as integer)>0").fetchone()
+PY
+        click 750 736
+    elif [[ $transition == cancelled ]]; then
+        # Also wait past a new timer incorrectly started by the rescan.
+        sleep 5
+    fi
+    sleep 2
+    move 480 330
+    capture result
+    launch -Stop
+    python3 - "$data" "$transition" <<'PY'
+import pathlib, sqlite3, sys
+root, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
+with sqlite3.connect(root / 'library.db') as db:
+    assert not db.execute("select id from media where id='e2' and json_extract(json,'$.available')=1").fetchone()
+    positions = dict(db.execute("select key,cast(value as integer) from settings where key like 'position:%'"))
+    assert (positions.get('position:e3', 0) > 0) == (mode != 'cancelled'), (mode, positions)
+    print('Verified watched episode change', mode, positions)
+PY
+done
+
 # Populate a separate profile with synthetic titles and local artwork. A
 # missing saved row and duplicate queue entry exercise the two cursor types.
 export GPUI_X11_SCALE_FACTOR=1.5

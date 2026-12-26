@@ -122,6 +122,18 @@ fn siblings_with(
         })
         .map(|(i, _)| i)
         .collect();
+    // Removing a library row doesn't close an already open decoder. Keep
+    // its release and episode range as an ordering reference, without
+    // putting a deleted file back in the catalog or an explicit queue.
+    let mut anchored;
+    let (items, members) = if members.iter().any(|&i| items[i].id == item.id) {
+        (items, members)
+    } else {
+        anchored = Vec::with_capacity(members.len() + 1);
+        anchored.extend(members.into_iter().map(|i| items[i].clone()));
+        anchored.push(item.clone());
+        (anchored.as_slice(), (0..anchored.len()).collect())
+    };
     // Continue in the release the viewer actually opened, including when
     // it differs from the pinned version shown on the series page. Compare
     // offline copies too for version labels, then exclude them from playback.
@@ -1721,6 +1733,41 @@ mod tests {
         assert_eq!(siblings(&files[0], &files), ["one", "three"]);
         std::fs::remove_file(&files[2].path).unwrap();
         assert_eq!(siblings(&files[0], &files), ["one"]);
+    }
+
+    #[test]
+    fn a_removed_playing_row_remains_the_reference_for_episode_steps_only() {
+        let mut files = vec![episode("one", 1), episode("two", 2), episode("three", 3)];
+        let _root = local_files(&mut files);
+        let playing = files.remove(1);
+        std::fs::remove_file(&playing.path).unwrap();
+        let mut state = Playback {
+            current: Some(playing),
+            ..Default::default()
+        };
+        state.refresh_current(&files);
+        let by_id = files.iter().map(|m| (m.id.as_str(), m)).collect();
+        let (previous, next, actions) = state.controls(&files, &by_id, false);
+        assert_eq!(actions.next_episode.as_deref(), Some("three"));
+        assert!(previous && next);
+        assert!(matches!(actions.autoplay, Autoplay::Episode { id, .. } if id == "three"));
+        for (action, expected) in [
+            (PlaybackAction::Step(1), "three"),
+            (PlaybackAction::Step(-1), "one"),
+            (PlaybackAction::Follow("three".into()), "three"),
+        ] {
+            let (mut worker, rows) = state.snapshot(&files);
+            assert_eq!(worker.resolve(action, &rows).as_deref(), Some(expected));
+        }
+        state.queue = true;
+        state.ids = vec!["one".into(), "three".into()];
+        state.index = None;
+        let (_, _, actions) = state.controls(&files, &by_id, false);
+        assert_eq!(actions.next_episode.as_deref(), Some("three"));
+        assert_eq!(
+            state.resolve(PlaybackAction::Step(1), &files).as_deref(),
+            Some("one")
+        );
     }
 
     #[test]

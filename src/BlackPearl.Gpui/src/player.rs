@@ -562,10 +562,11 @@ impl Player {
         cx.notify();
     }
     pub(crate) fn set_end_actions(&mut self, actions: EndActions, cx: &mut Context<Self>) {
-        if !matches!(
-            (&self.end_actions.autoplay, &actions.autoplay),
-            (Autoplay::Episode { id: old, .. }, Autoplay::Episode { id, .. }) if old == id
-        ) {
+        // The timer belongs to the playing file. A rescan may replace its
+        // upcoming episode without changing the deadline or the user's pause.
+        // Opening another file, seeking, leaving host mode and cancelling
+        // already clear the timer. A refresh must never start a new one.
+        if !matches!(actions.autoplay, Autoplay::Episode { .. }) {
             self.countdown = None;
             self.countdown_paused = false;
         }
