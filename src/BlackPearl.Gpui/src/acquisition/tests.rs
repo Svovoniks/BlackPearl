@@ -98,10 +98,7 @@ fn targets_and_protocol_match_the_desktop() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn follows_claim_only_the_approved_releases_and_never_repeat_them() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
+fn followed_example(root: &std::path::Path) -> Result<(Engine, String, Request)> {
     let lib = Library::open(root)?;
     let p = root.join("plugins").join("demo");
     fs::create_dir_all(&p)?;
@@ -158,10 +155,20 @@ fn follows_claim_only_the_approved_releases_and_never_repeat_them() -> Result<()
         "follow-settings",
         r#"{"enabled":true,"countdown":true,"countdownMinutes":2}"#,
     )?;
+    Ok((engine, key, req))
+}
+
+#[test]
+fn follows_claim_only_the_approved_releases_and_never_repeat_them() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (engine, key, req) = followed_example(temp.path())?;
+    let p = temp.path().join("plugins").join("demo");
+    let stored = format!("follow:{key}");
+    let lib = &engine.lib;
     let ready = engine.check("")?.ready;
     assert_eq!(ready.len(), 2, "{}", lib.setting(&stored)?.unwrap());
     assert_eq!(fs::read_to_string(p.join("calls"))?, "search\nreleases\n");
-    let mut shows = follow::shows(&lib)?;
+    let mut shows = follow::shows(lib)?;
     let episodes = &shows.remove(0).episodes;
     assert_eq!(episodes.len(), 2);
     assert!(
@@ -182,16 +189,93 @@ fn follows_claim_only_the_approved_releases_and_never_repeat_them() -> Result<()
     assert_eq!(requested["selectedReleases"], json!(["episode-two"]));
     assert_eq!(requested["scope"], "episode");
     assert_eq!(requested["options"]["sourceUrl"], "provider-page");
-    let shows = follow::shows(&lib)?;
+    let shows = follow::shows(lib)?;
     assert_eq!(shows[0].episodes[0].status, "sent");
     assert_eq!(shows[0].episodes[1].status, "skipped");
     lib.set_setting("follow-settings", r#"{"enabled":false}"#)?;
-    follow::save(&lib, &key, &m.kind, &req, plugin, false)?;
+    follow::save(lib, &key, &episode(1).kind, &req, &engine.plugins[0], false)?;
     assert!(
-        !follow::settings(&lib)?.enabled,
+        !follow::settings(lib)?.enabled,
         "changing a source must respect the disabled master switch"
     );
     assert!(!std::path::Path::new(&fs::read_to_string(p.join("temp-path"))?).exists());
+    Ok(())
+}
+
+#[test]
+fn checks_surface_stalled_and_missing_releases_only_when_the_state_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (engine, key, _) = followed_example(temp.path())?;
+    let stored = format!("follow:{key}");
+    let mut show: Value = serde_json::from_str(&engine.lib.setting(&stored)?.unwrap())?;
+    show["episodes"] = json!([
+        {"season":1, "episode":2, "status":"sent", "sentAt":1},
+        {"season":1, "episode":5, "status":"waiting", "seenAt":1},
+        {"season":1, "episode":6, "status":"waiting", "seenAt":follow::now()}
+    ]);
+    engine.lib.set_setting(&stored, &show.to_string())?;
+    let checked = engine.run_check("")?;
+    assert_eq!(checked.ready.len(), 1);
+    let current = follow::shows(&engine.lib)?;
+    let statuses: Vec<_> = current[0]
+        .episodes
+        .iter()
+        .map(|e| e.status.as_str())
+        .collect();
+    assert_eq!(statuses, ["stalled", "pending", "not-found", "waiting"]);
+    assert_eq!(
+        checked.attention,
+        [
+            "Example S01E02 · hasn't arrived yet",
+            "Example S01E05 · no release found",
+        ]
+    );
+    assert!(
+        checked.message.contains("2 episodes need your attention"),
+        "{}",
+        checked.message
+    );
+    assert!(!engine.run_check("")?.message.contains("attention"));
+    Ok(())
+}
+
+#[test]
+fn all_seasons_in_a_ready_prompt_get_the_full_countdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (engine, key, _) = followed_example(temp.path())?;
+    let stored = format!("follow:{key}");
+    let mut show: Value = serde_json::from_str(&engine.lib.setting(&stored)?.unwrap())?;
+    show["episodes"] = json!([{"season":2,"episode":1,"status":"waiting","seenAt":follow::now()}]);
+    engine.lib.set_setting(&stored, &show.to_string())?;
+    let checked = engine.run_check("")?;
+    assert_eq!(checked.ready.len(), 3);
+    let shows = follow::shows(&engine.lib)?;
+    let episodes = &shows[0].episodes;
+    let deadline = episodes[0].start_at;
+    assert!(episodes.iter().all(|e| e.start_at == deadline));
+    assert!(episodes.iter().all(|e| deadline >= e.updated_at + 120_000));
+    Ok(())
+}
+
+#[test]
+fn stale_follow_does_not_block_downloads_for_other_shows_in_the_notification() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (engine, _, _) = followed_example(temp.path())?;
+    let mut ready = engine.run_check("")?.ready;
+    let mut gone = follow::shows(&engine.lib)?.remove(0);
+    gone.key = "!removed".into();
+    ready.push(gone.episodes[0].reference(&gone));
+    let sent = engine.run_action(Action::Approve, ready.clone())?;
+    assert_eq!(sent.downloads.len(), 1);
+    assert!(sent.downloads[0].success);
+    assert_eq!(sent.message, "Example S01 · 2 episodes · Accepted");
+    assert!(engine.lib.setting("follow:!removed")?.is_none());
+    assert!(
+        engine
+            .run_action(Action::Approve, ready)?
+            .downloads
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -229,6 +313,10 @@ fn fixture_child() {
     let response = match action {
         "search" => {
             json!({"status":"ok","stage":"shows","choices":[{"id":"wrong-page","title":"Example (2020)"},{"id":"provider-page","title":"Example (2022)"}]})
+        }
+        "releases" if request["season"] == 2 => {
+            json!({"success":true,"stage":"releases","choices":[
+            {"id":"s2","title":"Example S02E01","matches":true,"episode":"S02E01"}]})
         }
         "releases" => json!({"success":true,"stage":"releases","choices":[
             {"id":"pack","title":"All episodes","assignable":true},

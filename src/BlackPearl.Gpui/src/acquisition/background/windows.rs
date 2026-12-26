@@ -194,6 +194,7 @@ fn task_xml(exe: &str, user: &str, start: &str) -> String {
 pub(super) fn show(notice: &Notice) -> Result<()> {
     let title = quick_xml::escape::escape(&notice.heading);
     let text = quick_xml::escape::escape(&notice.body);
+    let footer = quick_xml::escape::escape(&notice.footer);
     let mut open = format!("{SCHEME}:open");
     let mut scenario = "";
     let buttons = if let Some(token) = &notice.token {
@@ -215,7 +216,7 @@ pub(super) fn show(notice: &Notice) -> Result<()> {
         )
     };
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(format!(r#"<toast launch="{open}" activationType="protocol"{scenario}><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text></binding></visual><actions>{buttons}</actions></toast>"#)))?;
+    xml.LoadXml(&HSTRING::from(format!(r#"<toast launch="{open}" activationType="protocol"{scenario}><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text><text placement="attribution">{footer}</text></binding></visual><actions>{buttons}</actions></toast>"#)))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     if let Some(token) = &notice.token {
         toast.SetTag(&HSTRING::from(token))?;

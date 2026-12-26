@@ -190,17 +190,20 @@ pub(super) fn shows(lib: &Library) -> Result<Vec<Show>> {
     Ok(shows)
 }
 
-fn update(lib: &Library, key: &str, change: impl FnOnce(&mut Show)) -> Result<Show> {
+fn update(lib: &Library, key: &str, change: impl FnOnce(&mut Show)) -> Result<Option<Show>> {
     let mut db = lib.connect()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let k = format!("follow:{key}");
-    let mut show: Show = serde_json::from_str(
-        &store::setting(&tx, &k)?.context("This show is no longer followed.")?,
-    )?;
+    // A notification can outlive a follow. Do not recreate the show or
+    // abandon the other shows in the same notification when that happens.
+    let Some(value) = store::setting(&tx, &k)? else {
+        return Ok(None);
+    };
+    let mut show: Show = serde_json::from_str(&value)?;
     change(&mut show);
     store::put(&tx, &k, &serde_json::to_string(&show)?)?;
     tx.commit()?;
-    Ok(show)
+    Ok(Some(show))
 }
 pub(super) fn remove(lib: &Library, key: &str) -> Result<()> {
     lib.connect()?.execute(
@@ -497,6 +500,24 @@ pub(super) struct Outcome {
     pub message: String,
     pub rescan: bool,
     pub ready: Vec<EpisodeRef>,
+    pub attention: Vec<String>,
+    pub failed_shows: usize,
+    pub downloads: Vec<DownloadResult>,
+}
+
+pub(super) struct DownloadResult {
+    pub success: bool,
+    pub line: String,
+}
+
+impl Outcome {
+    pub fn attention_heading(&self) -> Option<String> {
+        match self.attention.len() {
+            0 => None,
+            1 => Some("An episode needs your attention".into()),
+            n => Some(format!("{n} episodes need your attention")),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -518,6 +539,14 @@ impl Engine {
             .open(self.root.join("follow-check.lock"))?;
         lock.try_lock()
             .map_err(|_| anyhow::anyhow!("Another check is already running."))?;
+        let result = self.check_locked(key);
+        // A concurrent plugin spawn can briefly hold a duplicate of this
+        // descriptor until exec. Release the lock before a new manual check.
+        lock.unlock()?;
+        result
+    }
+
+    fn check_locked(&self, key: &str) -> Result<Outcome> {
         let settings = settings(&self.lib)?;
         let shows = shows(&self.lib)?;
         ensure!(settings.enabled, "Auto-download is off.");
@@ -541,26 +570,81 @@ impl Engine {
             }
         }
         let count = shows.len() - failed;
-        self.lib.set_setting("follow-checked", &now().to_string())?;
+        let checked_at = now();
+        self.lib
+            .set_setting("follow-checked", &checked_at.to_string())?;
         let mut result = Outcome {
             message: format!("Checked {count} show{}", if count == 1 { "" } else { "s" }),
+            failed_shows: failed,
             ..Default::default()
         };
         if failed > 0 {
             result.message.push_str(&format!(" · {failed} failed"))
         }
-        for s in self::shows(&self.lib)? {
-            result.ready.extend(
-                s.episodes
-                    .iter()
-                    .filter(|e| e.status == "pending" && e.token.as_ref() == Some(&token))
-                    .map(|e| e.reference(&s)),
-            );
+        // Compare the committed state, not the plugin's tentative picks. An
+        // episode may have arrived or been retried during the check, and
+        // yesterday's stalled episodes should not trigger hourly reminders.
+        let previous = shows
+            .iter()
+            .map(|s| ((s.key.as_str(), s.added_at), s))
+            .collect::<BTreeMap<_, _>>();
+        let prefs = self::settings(&self.lib)?;
+        let deadline = if prefs.enabled && prefs.countdown && settings.countdown {
+            checked_at + prefs.delay()
+        } else {
+            0
+        };
+        let ready = |e: &Tracked| e.status == "pending" && e.token.as_ref() == Some(&token);
+        let fresh = |e: &Tracked| ready(e) && e.notified_at == 0;
+        for mut s in self::shows(&self.lib)? {
+            // Searches can take longer than the entire countdown. Start one
+            // timer for the notification, rechecking each claim under lock.
+            if s.episodes.iter().any(fresh) {
+                let Some(current) = update(&self.lib, &s.key, |show| {
+                    for e in &mut show.episodes {
+                        if fresh(e) {
+                            e.notified_at = checked_at;
+                            e.start_at = deadline;
+                        }
+                    }
+                })?
+                else {
+                    continue;
+                };
+                s = current;
+            }
+            let Some(before) = previous.get(&(s.key.as_str(), s.added_at)) else {
+                continue;
+            };
+            let known = before
+                .episodes
+                .iter()
+                .filter(|e| matches!(e.status.as_str(), "stalled" | "not-found"))
+                .map(|e| (e.season, e.episode, e.status.as_str()))
+                .collect::<HashSet<_>>();
+            for e in &s.episodes {
+                if ready(e) {
+                    result.ready.push(e.reference(&s));
+                }
+                let reason = match e.status.as_str() {
+                    "stalled" => "hasn't arrived yet",
+                    "not-found" => "no release found",
+                    _ => continue,
+                };
+                if !known.contains(&(e.season, e.episode, e.status.as_str())) {
+                    result
+                        .attention
+                        .push(format!("{} {} · {reason}", s.title, e.code()));
+                }
+            }
         }
         if !result.ready.is_empty() {
             result
                 .message
                 .push_str(&format!(" · {} ready to download", result.ready.len()))
+        }
+        if let Some(heading) = result.attention_heading() {
+            result.message.push_str(&format!(" · {heading}"));
         }
         Ok(result)
     }
@@ -631,7 +715,7 @@ impl Engine {
             }
             current.episodes.sort_by_key(|e| (e.season, e.episode));
         })?;
-        let s = refreshed;
+        let Some(s) = refreshed else { return Ok(()) };
         let plugin = s
             .plugin(&s.plugin_id, &self.plugins)
             .context("The plugin isn't installed. Choose Change source to pick another.")?;
@@ -716,12 +800,8 @@ impl Engine {
                         e.options = r.options.clone();
                         e.plugin_id = Some(plugin.id.clone());
                         e.token = Some(token.into());
-                        e.notified_at = at;
-                        e.start_at = if settings.countdown {
-                            at + settings.delay()
-                        } else {
-                            0
-                        };
+                        e.notified_at = 0;
+                        e.start_at = 0;
                         e.message = None;
                     } else {
                         let aired = date(&e.air_date)
@@ -751,7 +831,6 @@ impl Engine {
         }
         let download = matches!(action, Action::Approve | Action::Countdown);
         let mut outcome = Outcome::default();
-        let mut messages = vec![];
         let (items, folders) = if download {
             (self.lib.all()?, self.lib.folders()?)
         } else {
@@ -766,7 +845,7 @@ impl Engine {
                 }
             }
             let mut batches: Vec<Vec<Tracked>> = vec![];
-            let show = update(&self.lib, &key, |s| {
+            let Some(show) = update(&self.lib, &key, |s| {
                 for e in &mut s.episodes {
                     if !refs.iter().any(|r| r.matches(e)) {
                         continue;
@@ -807,9 +886,17 @@ impl Engine {
                         }
                     }
                     e.updated_at = now();
+                    // An action in Downloads while a search is still running
+                    // takes precedence over that search's eventual countdown.
+                    if e.notified_at == 0 {
+                        e.notified_at = e.updated_at;
+                    }
                     e.start_at = 0;
                 }
-            })?;
+            })?
+            else {
+                continue;
+            };
             for batch in batches {
                 let result = self.send(&show, &batch, &items, &folders);
                 let (success, message, target) = match result {
@@ -817,7 +904,20 @@ impl Engine {
                     Err(e) => (false, e.to_string(), None),
                 };
                 outcome.rescan |= success;
-                messages.push(format!("{} {} · {message}", show.title, batch[0].code()));
+                let name = if batch.len() == 1 {
+                    format!("{} {}", show.title, batch[0].code())
+                } else {
+                    format!(
+                        "{} S{:02} · {} episodes",
+                        show.title,
+                        batch[0].season,
+                        batch.len()
+                    )
+                };
+                outcome.downloads.push(DownloadResult {
+                    success,
+                    line: format!("{name} · {message}"),
+                });
                 update(&self.lib, &key, |s| {
                     for e in &mut s.episodes {
                         if e.status != "downloading"
@@ -845,7 +945,12 @@ impl Engine {
                 })?;
             }
         }
-        outcome.message = messages.join("\n");
+        outcome.message = outcome
+            .downloads
+            .iter()
+            .map(|d| d.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         Ok(outcome)
     }
 

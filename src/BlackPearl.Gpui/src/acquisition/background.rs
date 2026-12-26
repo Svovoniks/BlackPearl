@@ -34,7 +34,7 @@ pub(crate) fn supported(root: &Path) -> bool {
 pub(crate) enum Invocation {
     Check,
     #[cfg(target_os = "linux")]
-    Listen(String),
+    Listen(Option<String>),
     Review(Option<String>),
     Approve(String),
     Skip(String),
@@ -46,9 +46,13 @@ pub(crate) fn parse(text: &str) -> Option<Invocation> {
         return Some(Invocation::Check);
     }
     #[cfg(target_os = "linux")]
+    if text == "--episode-report" {
+        return Some(Invocation::Listen(None));
+    }
+    #[cfg(target_os = "linux")]
     if let Some(token) = text.strip_prefix("--episode-notice=") {
         return (token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| Invocation::Listen(token.to_owned()));
+            .then(|| Invocation::Listen(Some(token.to_owned())));
     }
     let text = text.to_ascii_lowercase();
     let action = text
@@ -74,6 +78,7 @@ pub(crate) fn parse(text: &str) -> Option<Invocation> {
 struct Pending {
     id: EpisodeRef,
     label: String,
+    release: Option<String>,
     start_at: i64,
 }
 
@@ -85,6 +90,11 @@ fn pending(lib: &Library) -> Result<Vec<Pending>> {
                 list.push(Pending {
                     id: e.reference(&show),
                     label: format!("{} {}", show.title, e.code()),
+                    release: e
+                        .releases
+                        .as_ref()
+                        .and_then(|r| r.first())
+                        .map(|r| r.title.clone()),
                     start_at: e.start_at,
                 });
             }
@@ -108,8 +118,28 @@ fn labels(list: &[&Pending]) -> String {
 struct Notice {
     heading: String,
     body: String,
+    footer: String,
     token: Option<String>,
     countdown: bool,
+}
+
+fn notice_lines<T>(items: &[T], describe: impl Fn(&T) -> String) -> String {
+    let mut lines = items
+        .iter()
+        .take(3)
+        .map(|item| {
+            // Keep plugin text inside one line and leave room for the other episodes.
+            describe(item)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(160)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    if items.len() > lines.len() {
+        lines.push(format!("and {} more", items.len() - lines.len()));
+    }
+    lines.join("\n")
 }
 
 fn ready(list: &[Pending], refs: &[EpisodeRef]) -> Option<Notice> {
@@ -119,24 +149,75 @@ fn ready(list: &[Pending], refs: &[EpisodeRef]) -> Option<Notice> {
     parse(&format!("{SCHEME}:open?token={token}"))?;
     let count = group.len();
     let heading = if count == 1 {
-        "1 new episode is ready".into()
+        "A new episode is ready to download".into()
     } else {
-        format!("{count} new episodes are ready")
+        format!("{count} new episodes are ready to download")
     };
-    let mut body = labels(&group);
-    if first.start_at > 0
-        && let Some(at) = chrono::DateTime::from_timestamp_millis(first.start_at)
-    {
-        body += &format!(
-            "\nDownloads at {}. Review pauses the countdown.",
+    let body = notice_lines(&group, |p| match p.release.as_deref() {
+        Some(name) if !name.is_empty() => format!("{} · {name}", p.label),
+        _ => p.label.clone(),
+    });
+    let start = group
+        .iter()
+        .map(|p| p.start_at)
+        .filter(|&at| at > 0)
+        .max()
+        .and_then(chrono::DateTime::from_timestamp_millis);
+    let footer = if let Some(at) = start {
+        format!(
+            "Downloads at {}. Review pauses the countdown.",
             at.with_timezone(&chrono::Local).format("%H:%M")
-        );
-    }
+        )
+    } else {
+        "Nothing downloads until you choose Download.".into()
+    };
     Some(Notice {
         heading,
         body,
+        footer,
         token: Some(token.clone()),
-        countdown: first.start_at > 0,
+        countdown: start.is_some(),
+    })
+}
+
+fn report(out: &Outcome) -> Option<Notice> {
+    let downloads = &out.downloads;
+    let (heading, body, footer) = if !downloads.is_empty() {
+        let count = downloads.len();
+        let failed = downloads.iter().filter(|d| !d.success).count();
+        let heading = match (failed, count) {
+            (0, 1) => "Download started".into(),
+            (0, _) => format!("{count} downloads started"),
+            (n, _) if n == count => "Couldn't start the download".into(),
+            _ => format!("{failed} of {count} downloads couldn't start"),
+        };
+        let footer = if failed == 0 {
+            "The episodes join your library when the download finishes."
+        } else {
+            "Open Downloads in BlackPearl to retry."
+        };
+        (heading, notice_lines(downloads, |d| d.line.clone()), footer)
+    } else if let Some(heading) = out.attention_heading() {
+        (
+            heading,
+            notice_lines(&out.attention, String::clone),
+            "Open Downloads in BlackPearl to retry or choose another source.",
+        )
+    } else if out.failed_shows > 0 {
+        (
+            "A followed show needs your attention".into(),
+            out.message.clone(),
+            "Open Downloads in BlackPearl to check the source.",
+        )
+    } else {
+        return None;
+    };
+    Some(Notice {
+        heading,
+        body,
+        footer: footer.into(),
+        token: None,
+        countdown: false,
     })
 }
 
@@ -274,22 +355,8 @@ impl Engine {
             if let Some(notice) = ready(&list, &out.ready) {
                 platform::show(&notice)?;
             }
-            if matches!(action, Some(Action::Approve | Action::Countdown))
-                && !out.message.is_empty()
-            {
-                platform::show(&Notice {
-                    heading: "BlackPearl downloads".into(),
-                    body: out.message.chars().take(500).collect(),
-                    token: None,
-                    countdown: false,
-                })?;
-            } else if action.is_none() && out.message.contains(" failed") {
-                platform::show(&Notice {
-                    heading: "A followed show needs your attention".into(),
-                    body: out.message.clone(),
-                    token: None,
-                    countdown: false,
-                })?;
+            if let Some(notice) = report(out) {
+                platform::show(&notice)?;
             }
         }
         sync
@@ -406,7 +473,7 @@ pub(crate) fn dispatch(root: &Path, command: Invocation) -> Result<bool> {
     #[cfg(target_os = "linux")]
     if let Invocation::Listen(token) = &command {
         if follow::settings(&engine.lib)?.enabled {
-            linux::listen(&engine, token)?;
+            linux::listen(&engine, token.as_deref())?;
         }
         return Ok(true);
     }
@@ -454,7 +521,8 @@ mod tests {
             "follow:test",
             &json!({
                 "key":"test","title":"A & B","episodes":[
-                    {"season":2,"episode":3,"status":"pending","token":A,"startAt":at},
+                    {"season":2,"episode":3,"status":"pending","token":A,"startAt":at,
+                     "releases":[{"id":"example","title":"Example 1080p & commentary"}]},
                     {"season":2,"episode":4,"status":"pending","token":B,"startAt":at}
                 ]
             })
@@ -500,10 +568,14 @@ mod tests {
         let n = ready(&initial, &[initial[0].id.clone()]).unwrap();
         assert_eq!(n.token.as_deref(), Some(A));
         assert!(n.body.contains("S02E03") && !n.body.contains("S02E04"));
+        assert!(n.body.contains("Example 1080p & commentary"));
+        assert!(n.countdown && n.footer.contains("Review pauses"));
         e.activate(Invocation::Review(Some(A.into())))?;
         let paused = pending(&e.lib)?;
         assert_eq!(paused[0].start_at, 0);
         assert!(paused[1].start_at > 0);
+        let n = ready(&paused, &[paused[0].id.clone()]).unwrap();
+        assert!(!n.countdown && n.footer.contains("Nothing downloads"));
         e.activate(Invocation::Skip(B.into()))?;
         e.activate(Invocation::Approve(B.into()))?;
         e.activate(Invocation::Skip("unknown".into()))?;
@@ -515,6 +587,40 @@ mod tests {
         e.activate(Invocation::Skip(A.into()))?;
         assert_eq!(pending(&e.lib)?.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn report_distinguishes_attention_success_and_partial_failure() {
+        let mut out = Outcome::default();
+        assert!(report(&out).is_none());
+        out.attention = vec!["A S01E01 · no release found".into()];
+        let n = report(&out).unwrap();
+        assert_eq!(n.heading, "An episode needs your attention");
+        assert_eq!(n.body, out.attention[0]);
+        assert!(n.token.is_none() && n.footer.contains("another source"));
+        out.attention.clear();
+        out.downloads.push(follow::DownloadResult {
+            success: true,
+            line: "A S01E01 · accepted".into(),
+        });
+        let n = report(&out).unwrap();
+        assert_eq!(n.heading, "Download started");
+        assert!(n.token.is_none());
+        out.downloads.push(follow::DownloadResult {
+            success: false,
+            line: "B S01E02 · unavailable\ntry again".into(),
+        });
+        let n = report(&out).unwrap();
+        assert_eq!(n.heading, "1 of 2 downloads couldn't start");
+        assert_eq!(
+            n.body,
+            "A S01E01 · accepted\nB S01E02 · unavailable try again"
+        );
+        assert!(n.footer.contains("retry"));
+        out.downloads.remove(0);
+        assert_eq!(report(&out).unwrap().heading, "Couldn't start the download");
+        let lines = notice_lines(&["one", "two", "three", "four", "five"], |s| (*s).into());
+        assert_eq!(lines, "one\ntwo\nthree\nand 2 more");
     }
 
     #[test]

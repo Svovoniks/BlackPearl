@@ -1,5 +1,6 @@
 use super::*;
 use std::{
+    io::Read,
     os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
 };
@@ -131,29 +132,33 @@ pub(super) fn schedule(enable: bool, exe: &Path) -> Result<()> {
 }
 
 pub(super) fn show(notice: &Notice) -> Result<()> {
+    // Keep listening for actions after the app or the hourly checker exits.
+    // A ready prompt is reconstructed from its token. Reports pass only text
+    // over stdin, without granting approval or skip actions.
+    let mut cmd = Command::new(env::current_exe()?);
     if let Some(token) = &notice.token {
-        // Keep listening for actions if the desktop app closes mid-countdown.
-        let mut listener = Command::new(env::current_exe()?)
-            .arg(format!("--episode-notice={token}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()?;
-        std::thread::spawn(move || {
-            let _ = listener.wait();
-        });
+        cmd.arg(format!("--episode-notice={token}"))
+            .stdin(Stdio::null());
     } else {
-        let status = notify(notice).status()?;
-        ensure!(status.success(), "No notification service is available.");
+        cmd.arg("--episode-report").stdin(Stdio::piped());
+    }
+    let mut listener = cmd.stdout(Stdio::null()).spawn()?;
+    let input = listener.stdin.take();
+    std::thread::spawn(move || {
+        let _ = listener.wait();
+    });
+    if let Some(pipe) = input {
+        serde_json::to_writer(pipe, &(&notice.heading, &notice.body, &notice.footer))?;
     }
     Ok(())
 }
 
 fn notify(notice: &Notice) -> Command {
     let mut cmd = Command::new("notify-send");
-    cmd.arg("--app-name=BlackPearl");
+    // Keep the actions available through even the longest (15-minute) timer.
+    cmd.args(["--app-name=BlackPearl", "--expire-time=960000"]);
     if notice.token.is_some() {
         cmd.args([
-            "--expire-time=600000",
             if notice.countdown {
                 "--action=approve=Download now"
             } else {
@@ -162,33 +167,58 @@ fn notify(notice: &Notice) -> Command {
             "--action=open=Review",
             "--action=skip=Skip",
         ]);
+    } else {
+        cmd.arg("--action=open=Open Downloads");
     }
     cmd.arg("--")
         .arg(&notice.heading)
-        .arg(quick_xml::escape::escape(&notice.body).as_ref());
+        .arg(quick_xml::escape::escape(format!("{}\n{}", notice.body, notice.footer)).as_ref());
     cmd
 }
 
-pub(super) fn listen(engine: &Engine, token: &str) -> Result<()> {
-    let current = pending(&engine.lib)?;
-    let ids = current
-        .iter()
-        .filter(|p| p.id.token.as_deref() == Some(token))
-        .map(|p| p.id.clone())
-        .collect::<Vec<_>>();
-    let Some(notice) = ready(&current, &ids) else {
-        return Ok(());
+fn report_from(reader: impl Read) -> Result<Notice> {
+    let (heading, body, footer) = serde_json::from_reader(reader.take(8192))?;
+    Ok(Notice {
+        heading,
+        body,
+        footer,
+        token: None,
+        countdown: false,
+    })
+}
+
+fn action_link(token: Option<&str>, verb: &str) -> Option<String> {
+    match (token, verb) {
+        (None, "open") => Some(format!("{SCHEME}:open")),
+        (Some(token), "approve" | "skip" | "open") => {
+            Some(format!("{SCHEME}:{verb}?token={token}"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn listen(engine: &Engine, token: Option<&str>) -> Result<()> {
+    let mut current = Vec::new();
+    let notice = if let Some(token) = token {
+        current = pending(&engine.lib)?;
+        current.retain(|p| p.id.token.as_deref() == Some(token));
+        let ids = current.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let Some(notice) = ready(&current, &ids) else {
+            return Ok(());
+        };
+        notice
+    } else {
+        report_from(std::io::stdin().lock())?
     };
     let mut child = notify(&notice).stdout(Stdio::piped()).spawn()?;
-    let end = Instant::now() + Duration::from_secs(605);
+    let end = Instant::now() + Duration::from_secs(965);
     loop {
         if child.try_wait()?.is_some() {
             let out = child.wait_with_output()?;
             let verb = String::from_utf8_lossy(&out.stdout);
             let verb = verb.trim();
-            if matches!(verb, "approve" | "skip" | "open") {
+            if let Some(link) = action_link(token, verb) {
                 let exe = env::current_exe()?;
-                let link = format!("{SCHEME}:{verb}?token={token}");
                 // A window opened from the timer must outlive the one-hour
                 // job. The user manager gives it a separate application unit.
                 let status = if verb == "open" && env::var_os("BLACKPEARL_EPISODE_JOB").is_some() {
@@ -206,14 +236,12 @@ pub(super) fn listen(engine: &Engine, token: &str) -> Result<()> {
         }
         if Instant::now() >= end
             || !follow::settings(&engine.lib)?.enabled
-            || !pending(&engine.lib)?.iter().any(|p| {
-                ids.contains(&p.id)
-                    && p.start_at
-                        == current
-                            .iter()
-                            .find(|c| c.id == p.id)
-                            .map_or(0, |c| c.start_at)
-            })
+            || (token.is_some()
+                && !pending(&engine.lib)?.iter().any(|p| {
+                    current
+                        .iter()
+                        .any(|c| c.id == p.id && c.start_at == p.start_at)
+                }))
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -231,6 +259,39 @@ pub(super) fn remove(_token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_only_open_downloads_and_never_approve_episodes() -> Result<()> {
+        let data = serde_json::to_vec(&("Download started", "A & B <HD>", "Look in Downloads."))?;
+        let n = report_from(&data[..])?;
+        let cmd = notify(&n);
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|a| a == "--action=open=Open Downloads"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("approve") || a.contains("skip"))
+        );
+        assert_eq!(
+            args.last().unwrap(),
+            "A &amp; B &lt;HD&gt;\nLook in Downloads."
+        );
+        assert_eq!(
+            parse(&action_link(None, "open").unwrap()),
+            Some(Invocation::Review(None))
+        );
+        assert_eq!(action_link(None, "approve"), None);
+        assert_eq!(action_link(None, "skip"), None);
+        let token = "1234567890abcdefabcdef0123456789";
+        assert_eq!(
+            parse(&action_link(Some(token), "approve").unwrap()),
+            Some(Invocation::Approve(token.into()))
+        );
+        Ok(())
+    }
+
     #[test]
     fn schedule_registers_and_removes_only_its_own_units() -> Result<()> {
         // Use a separate process to avoid changing HOME or PATH in concurrent tests.
