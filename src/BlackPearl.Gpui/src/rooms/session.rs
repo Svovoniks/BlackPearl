@@ -279,7 +279,14 @@ pub(super) enum Update {
     Catalog(String, Wire),
     Joined(Welcome),
     State(Box<Snapshot>, Box<Snapshot>, i64),
-    Open(String, Media, i64, bool, Option<SwitchLead>),
+    Open {
+        source: String,
+        media: Media,
+        position_ms: i64,
+        playing: bool,
+        prepared: Option<SwitchLead>,
+        streaming: bool,
+    },
     Stop,
     Status(String),
     Voice(bool, bool),
@@ -1256,13 +1263,14 @@ impl Session {
                 .clone()
         };
         self.update_assets(media).await?;
-        self.update(Update::Open(
+        self.update(Update::Open {
             source,
-            media.clone(),
-            position,
+            media: media.clone(),
+            position_ms: position,
             playing,
             prepared,
-        ))
+            streaming: self.me.host,
+        })
         .await
     }
     async fn update_assets(&self, media: &Media) -> Result<()> {

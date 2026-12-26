@@ -575,6 +575,21 @@ impl Rooms {
         seek: bool,
         cx: &mut Context<Self>,
     ) {
+        self.send_playback(playing, position_ms, seek, false, cx);
+    }
+    pub fn playback_ended(&mut self, position_ms: i64, cx: &mut Context<Self>) {
+        if self.streaming() {
+            self.send_playback(false, position_ms, false, true, cx);
+        }
+    }
+    fn send_playback(
+        &mut self,
+        playing: bool,
+        position_ms: i64,
+        seek: bool,
+        ended: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(media) = self.state.media.as_ref() else {
             return;
         };
@@ -583,6 +598,7 @@ impl Rooms {
             playing,
             position_ms: position_ms.clamp(0, MAX_TIME),
             seek,
+            stop: ended.then(|| serde_json::json!({"reason":"ended"})),
             command_id: Some(Uuid::new_v4().simple().to_string()),
             ..Default::default()
         };
@@ -1233,7 +1249,19 @@ impl Rooms {
                     }
                 }
             }
-            Update::Open(source, media, position_ms, playing, prepared) => {
+            Update::Open {
+                source,
+                media,
+                position_ms,
+                playing,
+                prepared,
+                streaming,
+            } => {
+                // Open precedes State on a role change. The player needs the
+                // current role now to build its own album/episode/queue controls.
+                if let Some(me) = self.joined.as_mut() {
+                    me.host = streaming;
+                }
                 self.player_ready = false;
                 self.duration_ms = 0;
                 self.seek_task = None;

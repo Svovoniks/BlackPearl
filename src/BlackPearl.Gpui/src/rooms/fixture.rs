@@ -176,7 +176,7 @@ impl Client {
     }
     async fn opened(&self) -> String {
         loop {
-            if let Update::Open(source, ..) = self.next().await {
+            if let Update::Open { source, .. } = self.next().await {
                 return source;
             }
         }
@@ -259,7 +259,7 @@ async fn desktop_interop_stream_and_switch_roles() {
             })
             .await;
         let (source, media) = loop {
-            if let Update::Open(source, media, ..) = client.next().await {
+            if let Update::Open { source, media, .. } = client.next().await {
                 break (source, media);
             }
         };
@@ -344,12 +344,33 @@ async fn two_clients_listen_together_with_album_tags() {
                 .preparing()
                 .is_none()
         );
-        alice
-            .send(Command::Start(path.clone(), title.clone(), 0))
+        // The original guest takes over. Check the role available at Open,
+        // before either client processes the subsequent State.
+        bob.send(Command::Start(path.clone(), title.clone(), 0))
             .await;
-        assert_eq!(alice.opened().await, path);
-        let source = bob.opened().await;
-        let state = bob
+        loop {
+            if let Update::Open {
+                source, streaming, ..
+            } = bob.next().await
+            {
+                assert_eq!(source, path);
+                assert!(
+                    streaming,
+                    "album controls must be enabled on the first track"
+                );
+                break;
+            }
+        }
+        let source = loop {
+            if let Update::Open {
+                source, streaming, ..
+            } = alice.next().await
+            {
+                assert!(!streaming, "the old host must follow the new streamer");
+                break source;
+            }
+        };
+        let state = alice
             .until(|s| s.media.as_ref().is_some_and(|m| m.title == title))
             .await;
         assert!(state.media.as_ref().unwrap().audio_only());
@@ -885,7 +906,7 @@ async fn reconnect_reuses_membership_and_paused_media_then_stops_on_rejection() 
                     break;
                 }
                 Update::Ended(reason) =>panic!("{reason}"),
-                Update::Stop|Update::Open(..)=>panic!("reopened the same video"),
+                Update::Stop|Update::Open{..}=>panic!("reopened the same video"),
                 _=>{}
             }
         }
@@ -996,7 +1017,14 @@ async fn converted_video_and_sidecar_over_loopback() {
         // position before handing over. Neither should depend on an HTTP
         // request from its decoder to start the conversion.
         let playlist = loop {
-            if let Update::Open(source, _, start, playing, prepared) = bob.next().await {
+            if let Update::Open {
+                source,
+                position_ms: start,
+                playing,
+                prepared,
+                ..
+            } = bob.next().await
+            {
                 assert!(prepared.is_some());
                 assert_eq!((start, playing), (4250, false));
                 break source;
