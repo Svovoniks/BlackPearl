@@ -12,6 +12,17 @@ enum Destination {
     Room,
 }
 
+impl Destination {
+    // Fresh streams start together at zero. Saved room sessions and explicit
+    // shared-library Continue requests supply their own room positions.
+    fn start_ms(self, item: &MediaItem) -> i64 {
+        match self {
+            Self::Local if !item.is_music() => item.position_ms.max(0),
+            Self::Local | Self::Room => 0,
+        }
+    }
+}
+
 // A library action is local unless the user explicitly requested sharing.
 // A saved queue follows the active session, like Next in the player.
 enum Selection {
@@ -508,7 +519,7 @@ impl Shell {
         }
         self.playback.order.reset();
         self.playback.show_order.reset();
-        self.start_item(m, restart, destination, window, cx);
+        self.start_item(m, destination, window, cx);
     }
 
     pub(super) fn start_phone_item(
@@ -519,13 +530,12 @@ impl Shell {
     ) {
         self.playback.play_all = false;
         self.playback.show_order.reset();
-        self.start_item(item, false, Destination::Local, window, cx);
+        self.start_item(item, Destination::Local, window, cx);
     }
 
     fn start_item(
         &mut self,
         item: MediaItem,
-        restart: bool,
         destination: Destination,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -535,7 +545,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let start = if restart { 0 } else { item.position_ms };
+        let start = destination.start_ms(&item);
         if destination == Destination::Room {
             self.rooms.update(cx, |r, cx| {
                 r.start_video(item.path.clone(), item.queue_title(), start, cx)
@@ -794,7 +804,7 @@ impl Shell {
             }
         }
         self.playback.index = Some(index);
-        self.start_item(item, true, self.playback.destination(), window, cx);
+        self.start_item(item, self.playback.destination(), window, cx);
         true
     }
 
@@ -954,7 +964,7 @@ impl Shell {
                     if !self.playback.queue_loaded() {
                         self.playback.index = self.playback.ids.iter().position(|i| i == id);
                     }
-                    self.start_item(item, false, self.playback.destination(), window, cx);
+                    self.start_item(item, self.playback.destination(), window, cx);
                 }
             }
             QueueRequest(request) => self.queue_request(request, window, cx),
@@ -973,7 +983,7 @@ impl Shell {
                         .cloned()
                 {
                     self.playback.index = Some(*i);
-                    self.start_item(m, false, self.playback.destination(), window, cx);
+                    self.start_item(m, self.playback.destination(), window, cx);
                 }
             }
             Previous | Next => {
@@ -1184,6 +1194,48 @@ mod tests {
         let together = Selection::Together(id);
         assert_eq!(together.destination(true), Destination::Room);
         assert_eq!(together.destination(false), Destination::Room);
+    }
+
+    #[test]
+    fn queue_steps_resume_local_videos_and_rewatches_but_fresh_streams_start_at_zero() {
+        let items = [
+            MediaItem {
+                watched: true,
+                position_ms: 44_000,
+                ..episode("e1", 1)
+            },
+            MediaItem {
+                position_ms: 33_000,
+                ..episode("e2", 2)
+            },
+        ];
+        let by_id = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let ids: Vec<_> = items.iter().map(|m| m.id.clone()).collect();
+        for room in [false, true] {
+            let mut playback = Playback {
+                room,
+                queue: true,
+                ids: ids.clone(),
+                ..Default::default()
+            };
+            for (from, direction, resume) in [(0, 1, 33_000), (1, -1, 44_000)] {
+                playback.index = Some(from);
+                playback.current = Some(items[from].clone());
+                let index = playback.neighbor(direction, &by_id).unwrap();
+                let item = &items[index];
+                let expected = if room { 0 } else { resume };
+                assert_eq!(playback.destination().start_ms(item), expected);
+                let row = Selection::Queue("queue".into(), ids.clone(), index);
+                assert_eq!(row.destination(room).start_ms(item), expected);
+                let together = Selection::Together(item.id.clone());
+                assert_eq!(together.destination(room).start_ms(item), 0);
+            }
+        }
+        let track = MediaItem {
+            kind: "Music".into(),
+            ..items[1].clone()
+        };
+        assert_eq!(Destination::Local.start_ms(&track), 0);
     }
 
     #[test]
