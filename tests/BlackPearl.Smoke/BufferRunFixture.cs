@@ -91,7 +91,7 @@ static class BufferRunFixture
             }
             Core.Initialize();
             using var vlc = new LibVLC("--vout=dummy", "--no-video-title-show", "--quiet");
-            using var player = new MediaPlayer(vlc);
+            using var player = new MediaPlayer(vlc) { EnableHardwareDecoding = false };
             // Decoded audio goes nowhere, so the run is silent.
             player.SetAudioFormat("S16N", 48000, 2);
             player.SetAudioCallbacks((_, _, _, _) => { }, null, null, null, null);

@@ -33,15 +33,19 @@ def write(path, data):
     os.replace(tmp.name, path)
 
 
-def download(url, name):
+def download(url, name, fallback=None):
     for attempt in range(5):
+        source = fallback if fallback and attempt % 2 else url
         try:
-            with urllib.request.urlopen(url, timeout=120) as response:
+            with urllib.request.urlopen(source, timeout=120) as response:
                 return response.read()
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
-                if error.code not in (408, 429, 500, 502, 503, 504):
+                # The public GitHub API can rate-limit anonymous requests with
+                # a 403. In that case return to the original host.
+                if error.code not in (408, 429, 500, 502, 503, 504) and not (
+                        source is fallback and error.code == 403):
                     raise
             if attempt == 4:
                 raise
@@ -50,9 +54,9 @@ def download(url, name):
             time.sleep(delay)
 
 
-def fetch(path, url, digest):
+def fetch(path, url, digest, fallback=None):
     if not path.is_file():
-        data = download(url, path.name)
+        data = download(url, path.name, fallback)
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Unexpected SHA-256 for {path.name}")
         write(path, data)
@@ -144,7 +148,12 @@ def stage(cache, media, windows):
     def model(item):
         file = item.attrib["Include"] + ".traineddata"
         url = f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{REVISION}/script/{file}"
-        data = fetch(cache / file, url, item.attrib["Sha256"])
+        # Raw GitHub sometimes returns 503 for large files throughout the
+        # retry window. Request the same pinned bytes from the Contents API.
+        api = urllib.request.Request(
+            f"https://api.github.com/repos/tesseract-ocr/tessdata_fast/contents/script/{file}?ref={REVISION}",
+            headers={"Accept": "application/vnd.github.raw+json"})
+        data = fetch(cache / file, url, item.attrib["Sha256"], api)
         write(media / "tessdata" / file, strip_word_list(data))
         print(f"Verified and prepared {file}", flush=True)
 

@@ -63,7 +63,7 @@ static class StreamingAudioFixture
         var peerUrl = await peerBridge.StartAsync(new RemoteMediaSource(guest, delayed.Media));
         Core.Initialize();
         using var vlc = new LibVLC("--vout=dummy", "--no-video-title-show", "--quiet");
-        using var player = new MediaPlayer(vlc);
+        using var player = new MediaPlayer(vlc) { EnableHardwareDecoding = false };
         var blocks = new ConcurrentQueue<(long Pts, uint Samples, long At)>();
         player.SetAudioFormat("S16N", sampleRate, channels);
         player.SetAudioCallbacks((_, _, count, pts) => blocks.Enqueue((pts, count, vlc.Clock)), null, null, null, null);

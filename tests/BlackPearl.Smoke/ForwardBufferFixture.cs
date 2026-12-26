@@ -28,7 +28,7 @@ static class ForwardBufferFixture
         var url = await bridge.StartAsync(source);
         Core.Initialize();
         using var vlc = new LibVLC("--vout=dummy", "--no-video-title-show", "--quiet");
-        using var player = new MediaPlayer(vlc);
+        using var player = new MediaPlayer(vlc) { EnableHardwareDecoding = false };
         var decoded = new ConcurrentQueue<(long Pts, uint Samples)>();
         player.SetAudioFormat("S16N", sampleRate, channels);
         player.SetAudioCallbacks((_, _, count, pts) => decoded.Enqueue((pts, count)), null, null, null, null);

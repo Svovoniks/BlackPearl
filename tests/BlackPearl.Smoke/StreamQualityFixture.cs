@@ -151,7 +151,7 @@ static class StreamQualityFixture
                 "a stream read ahead to its last piece is buffered to the end of the video");
         Core.Initialize();
         using var vlc = new LibVLC("--vout=dummy", "--no-video-title-show", "--quiet");
-        using var player = new MediaPlayer(vlc);
+        using var player = new MediaPlayer(vlc) { EnableHardwareDecoding = false };
         player.SetAudioFormat("S16N", 48000, 2);
         player.SetAudioCallbacks((_, _, _, _) => { }, null, null, null, null);
         using var media = new Media(vlc, url);

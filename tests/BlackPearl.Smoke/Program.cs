@@ -886,7 +886,7 @@ host.ResolveMedia = id => id == file.Media.Id ? file : id == videoSource.Media.I
 await using var videoBridge = new MediaBridge(); var videoUrl = await videoBridge.StartAsync(new RemoteMediaSource(guest, videoSource.Media));
 Core.Initialize();
 using (var vlc = new LibVLC("--vout=dummy", "--aout=dummy", "--no-video-title-show", "--quiet"))
-using (var player = new MediaPlayer(vlc))
+using (var player = new MediaPlayer(vlc) { EnableHardwareDecoding = false })
 using (var videoMedia = new Media(vlc, videoUrl))
 {
     // Exercise the same AVI demux path used by room playback, including seeking
