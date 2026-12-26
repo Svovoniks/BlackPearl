@@ -44,9 +44,20 @@ impl Drop for Detector {
 struct Sample {
     audio: bool,
     id: i64,
-    ordinal: Option<i64>,
+    ordinal: i64,
+    external: bool,
     path: PathBuf,
     bitmap: bool,
+}
+
+impl Sample {
+    fn sidecar(&self, extension: &str) -> bool {
+        self.external
+            && self
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    }
 }
 
 fn local(path: &Path) -> bool {
@@ -106,13 +117,18 @@ impl Detector {
                 }
             }
         }
-        let mut ordinal = 0;
+        // MPV can expose several tracks for a single VobSub index.
+        // Count within each source, including tracks with known languages.
+        let mut embedded = 0;
+        let mut sidecars = HashMap::new();
         let mut jobs = vec![];
         let selected = tracks.iter().find(|t| t.selected).map(|t| t.id);
         for track in tracks {
-            if track.external.is_none() {
-                ordinal += 1;
-            }
+            let ordinal = match track.external.as_deref() {
+                Some(path) => sidecars.entry(path).or_default(),
+                None => &mut embedded,
+            };
+            *ordinal += 1;
             if !self.audio
                 && let Some(file) = track.external.as_deref().map(Path::new)
                 && local(file)
@@ -150,7 +166,8 @@ impl Detector {
                     id: track.id,
                     path,
                     bitmap: track.bitmap,
-                    ordinal: track.external.is_none().then_some(ordinal),
+                    ordinal: *ordinal,
+                    external: track.external.is_some(),
                 });
             }
         }
@@ -197,8 +214,11 @@ fn detect(
     if !local(&sample.path) || !sample.path.is_file() {
         return Ok(None);
     }
-    if let (Some(ordinal), Some(library)) = (sample.ordinal, library)
-        && let Ok(Some(value)) = library.track_language(&sample.path, sample.audio, ordinal)
+    // Only embedded streams use the video's cache. A sidecar and its
+    // companion packet file may change independently of the video.
+    let library = library.filter(|_| !sample.external);
+    if let Some(library) = library
+        && let Ok(Some(value)) = library.track_language(&sample.path, sample.audio, sample.ordinal)
     {
         return Ok((!value.is_empty()).then_some(value));
     }
@@ -210,15 +230,10 @@ fn detect(
     let result = if sample.audio {
         speech::detect(sample, cancel)?
     } else {
-        let text = if sample.bitmap {
-            ocr::read(sample, cancel)?
-        } else {
-            text_sample(sample, cancel)?
-        };
-        identify(&text).map(str::to_string)
+        subtitle_language(sample, cancel)?.map(str::to_string)
     };
     if !cancel.load(Ordering::Acquire)
-        && let (Some(ordinal), Some(library)) = (sample.ordinal, library)
+        && let Some(library) = library
         && metadata.is_some()
         && sample
             .path
@@ -227,8 +242,12 @@ fn detect(
             .and_then(|m| Some((m.len(), m.modified().ok()?)))
             == metadata
     {
-        let _ =
-            library.cache_track_language(&sample.path, sample.audio, ordinal, result.as_deref());
+        let _ = library.cache_track_language(
+            &sample.path,
+            sample.audio,
+            sample.ordinal,
+            result.as_deref(),
+        );
     }
     Ok(result)
 }
@@ -363,16 +382,50 @@ fn ffmpeg(sample: &Sample) -> Command {
     ffmpeg_at(sample, 0, if sample.audio { 720 } else { 600 })
 }
 
-fn ffmpeg_at(sample: &Sample, start: u64, duration: u64) -> Command {
-    let mut command = tool("ffmpeg");
+// VobSub indexes and packets are separate files. Prefer the exact
+// sibling, then accept a unique case-insensitive match on Linux.
+fn vobsub_companion(path: &Path, extension: &str) -> Option<PathBuf> {
+    let sibling = path.with_extension(extension);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    let wanted = sibling.file_name()?.to_str()?.to_lowercase();
+    let mut matches = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_lowercase() == wanted)
+                && entry.file_type().is_ok_and(|ty| ty.is_file())
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.path())
+}
+
+fn media_input(program: &str, sample: &Sample) -> Command {
+    let mut command = tool(program);
     command.args([
-        "-nostdin",
         "-v",
         "error",
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
         FORMATS,
+    ]);
+    if sample.sidecar("idx")
+        && let Some(sub) = vobsub_companion(&sample.path, "sub")
+    {
+        command.arg("-sub_name").arg(sub);
+    }
+    command
+}
+
+fn ffmpeg_at(sample: &Sample, start: u64, duration: u64) -> Command {
+    let mut command = media_input("ffmpeg", sample);
+    command.args([
+        "-nostdin",
         "-probesize",
         "3000000",
         "-analyzeduration",
@@ -387,42 +440,71 @@ fn ffmpeg_at(sample: &Sample, start: u64, duration: u64) -> Command {
     command
 }
 
+fn subtitle_info(sample: &Sample, entries: &str, cancel: &AtomicBool) -> Option<String> {
+    let mut probe = media_input("ffprobe", sample);
+    probe
+        .args([
+            "-select_streams",
+            &format!("s:{}", sample.ordinal - 1),
+            "-show_entries",
+            entries,
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(&sample.path);
+    let bytes = run(probe, None, 256, MISSING_FFMPEG, cancel, false).ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
 // Sample six scenes for longer films, as in SubtitleText.ScanWindows. Seek
 // by timestamp since FFmpeg handles container clusters and subtitle codecs.
 fn subtitle_windows(sample: &Sample, cancel: &AtomicBool) -> Vec<(u64, u64)> {
-    if sample.ordinal.is_some() {
-        let mut probe = tool("ffprobe");
-        probe
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                FORMATS,
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "csv=p=0",
-                "-i",
-            ])
-            .arg(&sample.path);
-        if let Ok(bytes) = run(probe, None, 256, MISSING_FFMPEG, cancel, false)
-            && let Ok(duration) = String::from_utf8_lossy(&bytes).trim().parse::<f64>()
-            && (600.0..=86400.0).contains(&duration)
-        {
-            let seconds = duration as u64;
-            let span = (seconds / 40).clamp(20, 100);
-            return (0..6)
-                .map(|i| (seconds * (2 * i + 1) / 12 - span / 2, span))
-                .collect();
-        }
+    if !sample.external
+        && let Some(duration) =
+            subtitle_info(sample, "format=duration", cancel).and_then(|s| s.parse::<f64>().ok())
+        && (600.0..=86400.0).contains(&duration)
+    {
+        let seconds = duration as u64;
+        let span = (seconds / 40).clamp(20, 100);
+        return (0..6)
+            .map(|i| (seconds * (2 * i + 1) / 12 - span / 2, span))
+            .collect();
     }
     vec![(0, 600)]
 }
 
+fn subtitle_language(sample: &Sample, cancel: &AtomicBool) -> Detection<Option<&'static str>> {
+    // A file picker may refer to the VobSub packet file instead of its
+    // index. Without a matching index, .sub may be plain MicroDVD text.
+    let indexed;
+    let sample = if sample.sidecar("sub")
+        && let Some(path) = vobsub_companion(&sample.path, "idx")
+    {
+        indexed = Sample { path, ..*sample };
+        &indexed
+    } else {
+        sample
+    };
+    let text = if sample.sidecar("idx") {
+        if let Some(tag) = subtitle_info(sample, "stream_tags=language", cancel)
+            && let Some(code) = language(&tag)
+        {
+            return Ok(Some(code));
+        }
+        ocr::read(sample, cancel)?
+    } else if sample.bitmap && sample.sidecar("sub") {
+        text_sample(sample, cancel).or_else(|_| ocr::read(sample, cancel))?
+    } else if sample.bitmap {
+        ocr::read(sample, cancel)?
+    } else {
+        text_sample(sample, cancel)?
+    };
+    Ok(identify(&text))
+}
+
 fn text_sample(sample: &Sample, cancel: &AtomicBool) -> Detection<String> {
-    let stream = sample.ordinal.unwrap_or(1) - 1;
+    let stream = sample.ordinal - 1;
     let mut text = String::new();
     let windows = subtitle_windows(sample, cancel);
     for &(start, duration) in &windows {
@@ -551,7 +633,8 @@ mod tests {
         std::fs::write(&path,"1\n00:00:00,500 --> 00:00:08,100\n<i>One summer evening I took the children down to the water and watched the sun disappear behind the hill. They asked if they could stay a little longer, but we had to get home before dark.</i>\n").unwrap();
         let mut sample = Sample {
             id: 1,
-            ordinal: None,
+            ordinal: 1,
+            external: true,
             audio: false,
             path: path.clone(),
             bitmap: false,
@@ -563,12 +646,42 @@ mod tests {
         );
         assert_eq!(db.track_language(&path, false, 1).unwrap(), None);
         std::fs::write(&path, "1\n00:00:00,500 --> 00:00:08,100\nOK\n").unwrap();
-        sample.ordinal = Some(1);
+        sample.external = false;
         assert!(detect(&sample, Some(&db), &cancel).unwrap().is_none());
         assert_eq!(
             db.track_language(&path, false, 1).unwrap().as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn microdvd_sidecar_marked_as_a_picture_still_identifies_text() {
+        if crate::media_tools::location("ffmpeg").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("episode.SUB");
+        std::fs::write(
+            &path,
+            concat!(
+                "{1}{1}25.000\n",
+                "{25}{100}One summer evening I took the children down to the water\n",
+                "{104}{180}and watched the sun disappear behind the hill.\n",
+                "{185}{245}They asked if they could stay a little longer,\n",
+                "{250}{330}but we had to get home before dark.\n",
+            ),
+        )
+        .unwrap();
+        let sample = Sample {
+            id: 1,
+            ordinal: 1,
+            external: true,
+            audio: false,
+            path,
+            bitmap: true,
+        };
+        let result = detect(&sample, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.as_deref(), Some("en"));
     }
 
     #[test]
@@ -607,7 +720,8 @@ mod tests {
         assert!(status.success());
         let sample = Sample {
             id: 1,
-            ordinal: Some(1),
+            ordinal: 1,
+            external: false,
             audio: false,
             bitmap: false,
             path,

@@ -32,7 +32,10 @@ fn model() -> Detection<PathBuf> {
 }
 
 fn decode(sample: &Sample, cancel: &AtomicBool) -> Detection<Vec<u8>> {
-    let stream = sample.ordinal.ok_or(FAILED)? - 1;
+    if sample.external {
+        return Err(FAILED);
+    }
+    let stream = sample.ordinal - 1;
     let mut command = ffmpeg(sample);
     command.args([
         "-map",
@@ -235,7 +238,8 @@ mod tests {
         let sample = Sample {
             id: 3,
             audio: true,
-            ordinal: Some(1),
+            ordinal: 1,
+            external: false,
             path: path.clone(),
             bitmap: false,
         };
@@ -305,7 +309,8 @@ mod tests {
         let mut sample = Sample {
             id: 4,
             audio: true,
-            ordinal: Some(1),
+            ordinal: 1,
+            external: false,
             path: path.clone(),
             bitmap: false,
         };
@@ -319,7 +324,7 @@ mod tests {
             library.track_language(&path, true, 1).unwrap().as_deref(),
             Some("")
         );
-        sample.ordinal = Some(2);
+        sample.ordinal = 2;
         assert_eq!(
             super::super::detect(&sample, Some(&library), &cancel)
                 .unwrap()

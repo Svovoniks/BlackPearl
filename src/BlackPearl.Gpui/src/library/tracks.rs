@@ -121,13 +121,21 @@ pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             if is_subtitle(&path)
                 && normalized(stem(&path)).starts_with(&prefix)
-                && !(extension(&path) == "sub" && path.with_extension("idx").is_file())
                 && entry.file_type().is_ok_and(|ty| ty.is_file())
             {
                 files.push(path);
             }
         }
     }
+    // Pair only siblings. A DVD index can use a different letter case
+    // from its .sub data, even on a case-sensitive filesystem.
+    let key = |path: &Path| path.with_file_name(stem(path).to_lowercase());
+    let indexes = files
+        .iter()
+        .filter(|path| extension(path) == "idx")
+        .map(|path| key(path))
+        .collect::<std::collections::HashSet<_>>();
+    files.retain(|path| extension(path) != "sub" || !indexes.contains(&key(path)));
     files.sort();
     files
 }

@@ -21,7 +21,7 @@ pub(super) fn read(sample: &Sample, cancel: &AtomicBool) -> Detection<String> {
     let windows = subtitle_windows(sample, cancel);
     for &(start, duration) in &windows {
         let mut command = ffmpeg_at(sample, start, duration);
-        let stream = sample.ordinal.unwrap_or(1) - 1;
+        let stream = sample.ordinal - 1;
         let filter = format!(
             "[0:s:{stream}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuva444p,premultiply=inplace=1,format=gray,negate[text]"
         );
@@ -65,51 +65,62 @@ pub(super) fn read(sample: &Sample, cancel: &AtomicBool) -> Detection<String> {
                 continue;
             }
             previous = Some(frame);
-            if let Some(image) = prepare(frame) {
-                images.push(image);
-                if images.len() == limit {
-                    break;
-                }
+            images.extend(captions(frame).take(limit - images.len()));
+            if images.len() == limit {
+                break;
             }
         }
     }
     recognize(&images, cancel)
 }
 
+// FFmpeg composites every visible object onto the same canvas. Keep
+// adjacent lines together, but crop a distant sign separately from the
+// dialogue so their combined height doesn't disqualify both as non-text.
+fn captions(frame: &[u8]) -> impl Iterator<Item = GrayImage> + '_ {
+    let rows = frame.as_chunks::<WIDTH>().0;
+    let mut bands: Vec<std::ops::Range<usize>> = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        if row.iter().all(|&v| v > INK) {
+            continue;
+        }
+        if let Some(last) = bands.last_mut()
+            && y - last.end < HEIGHT / 10
+        {
+            last.end = y + 1;
+        } else {
+            bands.push(y..y + 1);
+        }
+    }
+    bands
+        .into_iter()
+        .filter_map(move |band| prepare(&rows[band]))
+}
+
 // Desktop's SubtitleText.Images crops the ink, straightens italic lettering
 // by maximizing the vertical alignment of its strokes, then scales a line to
 // about 40 pixels. Reject empty, tiny and implausibly tall pictures.
-fn prepare(frame: &[u8]) -> Option<GrayImage> {
+fn prepare(band: &[[u8; WIDTH]]) -> Option<GrayImage> {
+    let height = band.len();
+    if !(7..=HEIGHT / 2).contains(&height) {
+        return None;
+    }
     let mut left = WIDTH;
     let mut right = 0;
-    let mut top = HEIGHT;
-    let mut bottom = 0;
     let mut run = 0;
     let mut tallest = 0;
-    for (y, row) in frame.as_chunks::<WIDTH>().0.iter().enumerate() {
+    for row in band {
         if let Some(x) = row.iter().position(|&v| v <= INK) {
             left = left.min(x);
             right = right.max(row.iter().rposition(|&v| v <= INK)?);
-            top = top.min(y);
-            bottom = y;
             run += 1;
             tallest = tallest.max(run);
         } else {
             run = 0;
         }
     }
-    let height = bottom.checked_sub(top)? + 1;
-    if !(7..=HEIGHT / 2).contains(&height) {
-        return None;
-    }
-    let width = right + 1 - left;
-    let rows = || {
-        frame[top * WIDTH..(bottom + 1) * WIDTH]
-            .as_chunks::<WIDTH>()
-            .0
-            .iter()
-            .map(|r| &r[left..=right])
-    };
+    let width = right.checked_sub(left)? + 1;
+    let rows = || band.iter().map(|r| &r[left..=right]);
     let offset = |y, step| (y * step + 10usize) / 20;
     let mut best = (0u64, 0usize);
     let mut columns = vec![0u64; width + height];
@@ -319,12 +330,12 @@ mod tests {
     #[test]
     fn empty_events_are_ignored_and_italics_are_straightened() {
         let mut frame = vec![255; WIDTH * HEIGHT];
-        assert!(prepare(&frame).is_none());
+        assert!(captions(&frame).next().is_none());
         for y in 0..20 {
             let start = (y + 200) * WIDTH + 500 - (y + 2) / 4;
             frame[start..start + 3].fill(0);
         }
-        let image = prepare(&frame).unwrap();
+        let image = captions(&frame).next().unwrap();
         assert_eq!(image.height(), 40);
         let positions = image
             .rows()
@@ -334,14 +345,138 @@ mod tests {
     }
 
     #[test]
+    fn separates_distant_objects_but_preserves_two_line_dialogue() {
+        let mut frame = vec![255; WIDTH * HEIGHT];
+        for (y, x, w) in [(20, 60, 40), (450, 500, 80), (480, 500, 80)] {
+            for row in y..y + 20 {
+                let offset = row * WIDTH + x;
+                frame[offset..offset + w].fill(0);
+            }
+        }
+        // An isolated dot in between should not produce an extra crop.
+        frame[250 * WIDTH] = 0;
+        let sizes: Vec<_> = captions(&frame).map(|im| im.dimensions()).collect();
+        assert_eq!(sizes, [(80, 40), (160, 100)]);
+        frame.fill(0);
+        assert_eq!(captions(&frame).count(), 0);
+    }
+
+    #[test]
     #[ignore = "requires FFmpeg with drawtext, Tesseract, and a Latin or English model"]
     fn reads_pgs_with_local_script_models() {
+        check_pgs(false);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with drawtext, Tesseract, and a Latin or English model"]
+    fn reads_simultaneous_top_and_bottom_pgs_objects() {
+        check_pgs(true);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with drawtext and dvdsub, Tesseract, and a Latin or English model"]
+    fn reads_vobsub_with_local_script_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("episode.mkv");
+        let path = temp.path().join("dvd.mkv");
+        pgs::create(&source, false);
+        let status = tool("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-fix_sub_duration", "-i"])
+            .arg(source)
+            .args([
+                "-map", "0:v", "-map", "0:s", "-c:v", "copy", "-c:s", "dvdsub",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        check_captions(path);
+    }
+
+    #[test]
+    fn matches_vobsub_pairs_only_in_the_same_folder_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("episode.mkv");
+        let mut expected = Vec::new();
+        for folder in [
+            dir.path().to_owned(),
+            dir.path().join("Subs"),
+            dir.path().join("Subtitles"),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            let idx = folder.join("Episode.IdX");
+            std::fs::write(&idx, b"").unwrap();
+            std::fs::write(folder.join("EPISODE.sUb"), b"").unwrap();
+            expected.push(idx);
+        }
+        for path in [
+            dir.path().join("episode.fr.sub"),
+            dir.path().join("Subs/episode.fr.idx"),
+        ] {
+            std::fs::write(&path, b"").unwrap();
+            expected.push(path);
+        }
+        expected.sort();
+        assert_eq!(crate::library::subtitle_files(&video), expected);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with drawtext and dvdsub, FFprobe, Tesseract, and a Latin or English model"]
+    fn detects_separate_languages_in_a_single_vobsub_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("episode.mkv");
+        pgs::create_vobsub_pair(&video);
+        let idx = video.with_extension("idx");
+        let sub = video.with_extension("sub");
+        assert_eq!(crate::library::subtitle_files(&video), [idx.clone()]);
+        check_sidecar(&video, &idx);
+        let folder = dir.path().join("Subtitles");
+        std::fs::create_dir(&folder).unwrap();
+        let mixed = folder.join("Episode.IdX");
+        std::fs::rename(idx, &mixed).unwrap();
+        let packets = folder.join("EPISODE.sUb");
+        std::fs::rename(sub, &packets).unwrap();
+        assert_eq!(crate::library::subtitle_files(&video), [mixed.clone()]);
+        check_sidecar(&video, &mixed);
+        check_sidecar(&video, &packets);
+    }
+
+    fn check_sidecar(video: &std::path::Path, path: &std::path::Path) {
+        use super::super::{Detector, LanguageStatus, Track};
+        let mut tracks = [1, 2].map(|id| Track {
+            id,
+            label: String::new(),
+            language: String::new(),
+            status: LanguageStatus::Unknown,
+            selected: id == 2,
+            external: Some(path.to_string_lossy().into_owned()),
+            bitmap: true,
+        });
+        let mut detector = Detector::new(video.into(), false);
+        detector.enrich(&mut tracks, None);
+        let start = std::time::Instant::now();
+        while detector.running() {
+            assert!(start.elapsed().as_secs() < 90);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            detector.enrich(&mut tracks, None);
+        }
+        assert_eq!(tracks[0].language, "en", "{:?}", detector.hint());
+        assert_eq!(tracks[0].status, LanguageStatus::Detected);
+        assert_eq!(tracks[1].language, "fr", "{:?}", detector.hint());
+    }
+
+    fn check_pgs(paired: bool) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("episode.mkv");
-        pgs::create(&path);
+        pgs::create(&path, paired);
+        check_captions(path);
+    }
+
+    fn check_captions(path: std::path::PathBuf) {
         let sample = Sample {
             id: 1,
-            ordinal: Some(1),
+            ordinal: 1,
+            external: false,
             audio: false,
             bitmap: true,
             path,
