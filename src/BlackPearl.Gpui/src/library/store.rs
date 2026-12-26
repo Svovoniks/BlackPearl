@@ -49,6 +49,57 @@ pub(crate) struct ResumePoint {
     pub last_played: i64,
 }
 
+enum ProgressWrite {
+    Skip(Option<ResumePoint>),
+    Save(ResumePoint),
+}
+
+fn progress_write(
+    db: &Connection,
+    id: &str,
+    expected: Option<(ResumePoint, bool)>,
+) -> Result<ProgressWrite> {
+    let music = db
+        .query_row(
+            "SELECT json_extract(json,'$.kind')='Music' FROM media WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if music {
+        return Ok(ProgressWrite::Skip(None));
+    }
+    let watched = setting(db, &format!("watched:{id}"))?.as_deref() == Some("true");
+    let number = |key: &str| -> Result<i64> {
+        Ok(setting(db, &format!("{key}:{id}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_default()
+            .max(0))
+    };
+    let point = ResumePoint {
+        watched,
+        position_ms: number(if watched { "rewatch" } else { "position" })?,
+        last_played: number("played")?,
+    };
+    if let Some((old, unchanged)) = expected {
+        // Marking watched clears the place without changing played time.
+        // Remember that transition so undoing it can restore a held pause.
+        // A phone's new place or play time always takes precedence.
+        let toggled = old.watched != point.watched
+            && point.position_ms == 0
+            && old.last_played == point.last_played;
+        if toggled {
+            if point.watched {
+                return Ok(ProgressWrite::Skip(Some(point)));
+            }
+        } else if old != point || unchanged {
+            return Ok(ProgressWrite::Skip(None));
+        }
+    }
+    Ok(ProgressWrite::Save(point))
+}
+
 /// One decoder session. The shell's catalog can be reloaded from the phone
 /// while paused, so keep our own record of what the desktop actually saved.
 #[derive(Default)]
@@ -245,45 +296,23 @@ impl Library {
             return Ok(None);
         }
         let mut db = self.connect()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let music = tx
-            .query_row(
-                "SELECT json_extract(json,'$.kind')='Music' FROM media WHERE id=?1",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if music {
-            return Ok(None);
-        }
-        let watched = setting(&tx, &format!("watched:{id}"))?.as_deref() == Some("true");
-        let number = |key: &str| -> Result<i64> {
-            Ok(setting(&tx, &format!("{key}:{id}"))?
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or_default()
-                .max(0))
-        };
-        let mut point = ResumePoint {
-            watched,
-            position_ms: number(if watched { "rewatch" } else { "position" })?,
-            last_played: number("played")?,
-        };
-        if let Some((old, unchanged)) = expected {
-            // Marking watched clears the place without changing played time.
-            // Remember that transition so undoing it can restore a held pause.
-            // A phone's new place or play time always takes precedence.
-            let toggled = old.watched != point.watched
-                && point.position_ms == 0
-                && old.last_played == point.last_played;
-            if toggled {
-                if point.watched {
-                    return Ok(Some(point));
-                }
-            } else if old != point || unchanged {
-                return Ok(None);
+        // Navigation and phone reloads can ask to save an unchanged pause
+        // while a scan holds the writer. A deferred, read-only snapshot can
+        // decide those cases without waiting for the scan to finish.
+        if expected.is_some() {
+            let snapshot = db.transaction()?;
+            if let ProgressWrite::Skip(saved) = progress_write(&snapshot, id, expected)? {
+                return Ok(saved);
             }
         }
+        // Drop the snapshot before acquiring the writer. A phone may have
+        // advanced or marked the video in between, so check again under lock.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut point = match progress_write(&tx, id, expected)? {
+            ProgressWrite::Skip(saved) => return Ok(saved),
+            ProgressWrite::Save(point) => point,
+        };
+        let watched = point.watched;
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };
         put(

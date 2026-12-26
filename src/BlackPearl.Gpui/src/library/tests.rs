@@ -418,6 +418,44 @@ fn no_media_exclusions_music_and_transport_streams() -> Result<()> {
 }
 
 #[test]
+fn unchanged_pause_does_not_wait_for_a_library_writer() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let film = MediaItem {
+        id: "film".into(),
+        path: "film.mp4".into(),
+        kind: "Movie".into(),
+        ..Default::default()
+    };
+    db.save(&film)?;
+    let mut desktop = store::PlaybackProgress::default();
+    assert!(desktop.report(21_000, true));
+    desktop.save(db, &film, 21_000, 120_000, true, false)?;
+
+    // Hold a real SQLite writer until save returns. The timeout only breaks
+    // the deadlock if the unchanged pause incorrectly requests another writer.
+    let writer = db.connect()?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let notified = wait.recv_timeout(Duration::from_millis(750)).is_ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        notified
+    });
+    let start = Instant::now();
+    let saved = desktop.save(db, &film, 21_000, 120_000, true, false)?;
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    eprintln!("Unchanged paused save with a concurrent writer: {elapsed:?}");
+    assert!(blocker.join().unwrap(), "Paused save waited for the writer");
+    assert!(saved.is_none());
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("21000"));
+    Ok(())
+}
+
+#[test]
 fn progress_queues_renames_rewatch_and_offline_files() -> Result<()> {
     let f = Fixture::new()?;
     let file = f.file("Harbor (2020).mkv", "media")?;
