@@ -98,7 +98,7 @@ public sealed partial class PhoneRemoteHost
     private readonly SemaphoreSlim updateSlot = new(1);
     private readonly Dictionary<string, long> nextCheck = new();
     private readonly Dictionary<string, string> tvStatus = new();
-    private static readonly HttpClient downloads = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private static readonly HttpClient downloads = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(60), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
 
     public string? TvUpdateStatus(string id) { lock (gate) return tvStatus.GetValueOrDefault(id); }
@@ -192,8 +192,8 @@ public sealed partial class PhoneRemoteHost
             return;
         }
         StatusForTv(id, $"TV confirmed {current}. Checking for updates…");
-        var metadata = await ReadFeed(feed, 65536, ct);
-        var offer = TvRelease.Verify(metadata, enrollment.PublicKey, enrollment.Channel, options.AppVersion);
+        var updates = new TvUpdateFeed(downloads, feed);
+        var offer = await updates.Offer(enrollment.PublicKey, enrollment.Channel, options.AppVersion, ct);
         if (TvRelease.ParseVersion(offer.Version) <= current)
         {
             StatusForTv(id, $"TV confirmed {current}. Up to date.");
@@ -201,8 +201,7 @@ public sealed partial class PhoneRemoteHost
         }
         StatusForTv(id, $"Downloading TV version {offer.Version}.");
         if (offer.Encrypted != builtIn) throw new InvalidDataException();
-        var download = await ReadFeed(new Uri(feed, offer.Package), 32 * 1024 * 1024 + (builtIn ? 28 : 0), ct);
-        var wgt = offer.OpenPackage(download, enrollment.FeedKey);
+        var wgt = await updates.Widget(offer, enrollment.FeedKey, ct);
         bool StillPaired() => IsCurrentHome(s) && s.Open && s.LocalPeer == enrollment.Address;
         if (!StillPaired()) return;
 
@@ -252,24 +251,6 @@ public sealed partial class PhoneRemoteHost
         File.Move(receipt + ".tmp", receipt, true);
         StatusForTv(id, $"Installer reported {offer.Version}. Waiting for the TV to confirm.");
         lock (gate) nextCheck.Remove(id);
-    }
-
-    private static async Task<byte[]> ReadFeed(Uri path, int limit, CancellationToken ct)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-        var token = timeout.Token;
-        await using Stream input = path.IsFile
-            ? File.OpenRead(path.LocalPath) : await downloads.GetStreamAsync(path, token);
-        using var buffer = new MemoryStream();
-        var block = new byte[32768];
-        int n;
-        while ((n = await input.ReadAsync(block, token)) > 0)
-        {
-            if (buffer.Length + n > limit) throw new InvalidDataException("Feed file too large.");
-            buffer.Write(block, 0, n);
-        }
-        return buffer.ToArray();
     }
 
     private static async Task<string> RunSdk(string path, string folder, string arguments, CancellationToken ct)
