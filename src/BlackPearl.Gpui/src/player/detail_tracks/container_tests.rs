@@ -147,6 +147,62 @@ fn identify(path: &Path, db: &Library, tracks: &mut [Track], audio: bool) {
     }
 }
 
+#[test]
+fn playback_loads_the_same_external_subtitles_as_details() -> Result<()> {
+    if native::check_player().is_err()
+        || ["ffmpeg", "ffprobe"]
+            .iter()
+            .any(|tool| crate::media_tools::location(tool).is_none())
+    {
+        return Ok(());
+    }
+    let scratch = tempfile::tempdir()?;
+    let db = Library::open(&scratch.path().join("profile"))?;
+    // The file list separator is a valid filename character on each OS.
+    let dir = scratch.path().join(if cfg!(windows) {
+        "Video; sample [1]"
+    } else {
+        "Video: sample [1]"
+    });
+    for folder in ["Subs", "Subtitles"] {
+        fs::create_dir_all(dir.join(folder))?;
+    }
+    let path = dir.join("The Movie (2010).mkv");
+    let sub = dir.join("The Movie (2010).pt.srt");
+    fs::write(&sub, "1\n00:00:00,000 --> 00:00:01,000\nCaption\n\n")?;
+    let probe = make_video(&path, &sub)?;
+    for name in [
+        "the.movie.2010.fr.srt",
+        "The_Movie_2010.de.srt",
+        "Subs/The Movie (2010).it.srt",
+        "Subtitles/The Movie (2010).es.srt",
+        "Subs/Other.pl.srt",
+        "The Movie.nl.srt",
+    ] {
+        fs::copy(&sub, dir.join(name))?;
+    }
+    let external = |mut tracks: Vec<Track>| {
+        tracks.retain(|t| t.external.is_some());
+        identify(&path, &db, &mut tracks, false);
+        let mut languages = tracks.into_iter().map(|t| t.language).collect::<Vec<_>>();
+        languages.sort();
+        languages
+    };
+    let expected = external(DetailTracks::read(&path, &probe).subtitles);
+    assert_eq!(expected, ["de", "es", "fr", "it", "pt"]);
+    let playback = decoded(&path)?;
+    assert_eq!(
+        playback
+            .subtitles
+            .iter()
+            .filter(|t| t.external.is_none())
+            .count(),
+        2
+    );
+    assert_eq!(external(playback.subtitles), expected);
+    Ok(())
+}
+
 fn verify(extension: &str) -> Result<()> {
     if ["ffmpeg", "ffprobe"]
         .iter()

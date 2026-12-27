@@ -366,7 +366,14 @@ impl Client {
             ("audio-display", "no"),
             ("keep-open", "yes"),
             ("osd-level", "0"),
-            ("sub-auto", "fuzzy"),
+            (
+                "sub-auto",
+                if crate::library::audio_path(&o.path) {
+                    "fuzzy"
+                } else {
+                    "no"
+                },
+            ),
             ("volume", &o.volume.min(100).to_string()),
             ("mute", yes(o.muted)),
             ("start", &seconds(o.start_ms)),
@@ -547,6 +554,18 @@ impl Client {
         })
     }
     fn control(&self, path: &Path, rx: Receiver<Command>, inbox: &Inbox) -> Result<()> {
+        // Register the same files that Details offers before track selection.
+        // Append one path per argument so list separators remain literal.
+        if !path.to_string_lossy().contains("://") && !crate::library::audio_path(path) {
+            for file in crate::library::subtitle_files(path) {
+                self.command(&[
+                    c"change-list",
+                    c"sub-files",
+                    c"append",
+                    &path_string(&file)?,
+                ])?;
+            }
+        }
         self.command(&[c"loadfile", &path_string(path)?])?;
         // This is the decoder worker. Read once, never on the UI thread or
         // again for a later audio switch or added sidecar.

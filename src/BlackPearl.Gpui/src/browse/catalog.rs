@@ -699,13 +699,24 @@ impl Catalog {
             .and_then(|i| self.title_for.get(i))
             .and_then(|i| self.titles.get(*i))
     }
+
+    // Library tabs classify a whole title, even when a breadcrumb starts
+    // from a single episode or one of several copies.
+    fn title_category(&self, item: &MediaItem) -> Category {
+        if self.title(&item.id).is_some_and(|title| title.unmatched) {
+            Category::Unmatched
+        } else {
+            Category::for_kind(&item.kind)
+        }
+    }
+
     pub(super) fn title_location(&self, id: &str) -> Option<Location> {
         // Add can find an offline episode first. Use the same list of
         // visible versions and seasons as opening the title from Library.
         let title = self.title(id)?;
         let mut library = Location::new(BrowsePage::Library);
         let card = if let Some(visible) = self.visible_title(title, Category::All) {
-            library.category = Category::for_kind(&self.items[visible.main].kind);
+            library.category = self.title_category(&self.items[visible.main]);
             visible
         } else {
             library.category = Category::Unavailable;
@@ -1151,7 +1162,7 @@ impl Catalog {
             } else if !m.is_virtual && !m.available {
                 Category::Unavailable
             } else {
-                Category::for_kind(&m.kind)
+                self.title_category(m)
             };
         }
         let label = if at.page == BrowsePage::Library {
@@ -1654,6 +1665,41 @@ mod tests {
             assert!(!card.caption.contains("versions"), "{}", card.caption);
             loc = loc.open(&db.items[card.main], card.level);
         }
+    }
+
+    #[test]
+    fn unmatched_titles_open_and_return_to_their_actual_library_category() {
+        let film = MediaItem {
+            id: "film".into(),
+            title: "Film".into(),
+            kind: "Movie".into(),
+            available: true,
+            matched: false,
+            ..Default::default()
+        };
+        let mut pilot = ep("pilot", "Unidentified", 1, 1);
+        pilot.matched = false;
+        let mut other = ep("other", "Identified", 1, 1);
+        other.matched = false;
+        let db = Catalog::new(vec![film, pilot, other, ep("next", "Identified", 1, 2)]);
+        for id in ["film", "pilot"] {
+            let mut detail = Location::new(BrowsePage::Search);
+            detail.detail = Some(id.into());
+            let trail = db.trail(&detail);
+            assert_eq!(trail[0].0, "Unmatched");
+            let results = db.browse(&trail[0].1);
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().any(|c| db.items[c.main].id == id));
+            assert_eq!(db.title_location(id).unwrap().category, Category::Unmatched);
+        }
+        // One unmatched episode does not make an identified series unmatched.
+        let mut detail = Location::new(BrowsePage::Home);
+        detail.detail = Some("other".into());
+        assert_eq!(db.trail(&detail)[0].0, "Shows");
+        assert_eq!(
+            db.title_location("other").unwrap().category,
+            Category::Shows
+        );
     }
 
     #[test]
