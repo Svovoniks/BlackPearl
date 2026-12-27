@@ -827,27 +827,17 @@ impl Listing<'_> {
                     .unwrap_or(position);
             }
         }
-        let note = match msg["quality"].as_str().unwrap_or("auto") {
-            "original" => None,
-            "auto" if msg["network"] == "home" => None,
-            _ if m.is_music() => None,
-            _ => Some("This PC can stream the original file only."),
-        };
         let tracks = preferences(&self.host.db)?;
 
-        let sized = matches!(
-            (m.file_video_width, m.file_video_height),
-            (Some(1..=16384), Some(1..=16384))
-        );
         let mut reply = json!({"type":"stream","id":m.id,"title":limit(m.shown_title(),180),"detail":limit(&detail(m),240),
             "positionMs":position,"durationMs":m.duration_ms,"kind":"file","resource":format!("file/{}",m.id),
-            "length":metadata.len(),"extension":extension,"quality":"original","qualities":["original"],"note":note,
+            "length":metadata.len(),"extension":extension,"quality":"original","qualities":["original"],"note":null,
             "convertible":false,"previous":previous,"next":next,"first":first,"tracks":tracks,"queue":queue,
-            "width":if sized{m.file_video_width}else{None},"height":if sized{m.file_video_height}else{None}});
+            "width":null,"height":null});
         let conversion = convert::Conversion::plan(
-            &self.host.db,
+            self.host,
             m,
-            metadata.len(),
+            &metadata,
             msg,
             &mut reply,
             tv_session.is_some(),

@@ -3,7 +3,9 @@
 use super::{protocol::*, *};
 
 mod languages;
+mod probes;
 mod subtitles;
+mod viewing;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -1514,6 +1516,18 @@ fn converted_media_and_subtitles_when_ffmpeg_is_present() -> Result<()> {
             f.host.db.setting("position:silent")?.as_deref(),
             Some("1500")
         );
+        if quality == "auto" {
+            resources.disconnected("tv");
+            resources.expire_at(Instant::now() + Duration::from_secs(120));
+            resources.connected("tv");
+            assert!(
+                resources
+                    .read("tv", &format!("stream/{current}/0"), 0, 10)
+                    .is_none()
+            );
+            progress(&tv["streamId"], "silent", 6000);
+            assert!(f.host.db.setting("watched:silent")?.is_none());
+        }
         last = tv["streamId"].clone();
     }
     ask(json!({"type":"stream-stop"}));

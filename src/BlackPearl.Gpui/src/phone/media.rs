@@ -11,6 +11,8 @@ use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelSta
 const MAX_READ: usize = 262144;
 const FRAME: usize = 16384;
 const HEADER: usize = 24;
+const STREAM_GRACE: Duration = Duration::from_secs(120);
+const VIEWING_GAP: Duration = Duration::from_secs(6 * 60 * 60);
 
 struct Stream {
     id: String,
@@ -18,6 +20,43 @@ struct Stream {
     conversion: Option<Arc<convert::Conversion>>,
     rewatch: bool,
     disconnected: Option<Instant>,
+}
+
+// Keep only the viewing identity after releasing the file and conversion.
+// A delayed progress report cannot use this to update a rewatch.
+struct ExpiredViewing {
+    id: String,
+    rewatch: bool,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct Streams {
+    active: HashMap<String, Stream>,
+    expired: HashMap<String, ExpiredViewing>,
+}
+
+impl Streams {
+    fn expire_at(&mut self, now: Instant) {
+        self.active.retain(|device, stream| {
+            let Some(drop) = stream.disconnected else {
+                return true;
+            };
+            if now.duration_since(drop) < STREAM_GRACE {
+                return true;
+            }
+            self.expired.insert(
+                device.clone(),
+                ExpiredViewing {
+                    id: stream.id.clone(),
+                    rewatch: stream.rewatch,
+                    until: drop + STREAM_GRACE + VIEWING_GAP,
+                },
+            );
+            false
+        });
+        self.expired.retain(|_, viewing| now < viewing.until);
+    }
 }
 
 /// Created as soon as a watch is accepted, before it enters the serial
@@ -35,8 +74,10 @@ impl Watch {
 
 #[derive(Default)]
 pub(super) struct Resources {
+    subtitles: convert::SubtitleFiles,
+    pub(super) probes: convert::Probes,
     preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    streams: Mutex<HashMap<String, Stream>>,
+    streams: Mutex<Streams>,
     art: Mutex<HashMap<String, PathBuf>>,
     images: Mutex<HashMap<String, Arc<Vec<u8>>>>,
 }
@@ -60,21 +101,24 @@ impl Resources {
     }
     pub fn connected(&self, id: &str) {
         self.accept(id, "stream-stop");
-        if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
+        let mut streams = self.streams.lock().unwrap();
+        // The reconnect can arrive between two expiry checks.
+        streams.expire_at(Instant::now());
+        if let Some(stream) = streams.active.get_mut(id) {
             stream.disconnected = None;
         }
     }
     pub fn disconnected(&self, id: &str) {
         self.accept(id, "stream-stop");
-        if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
+        if let Some(stream) = self.streams.lock().unwrap().active.get_mut(id) {
             stream.disconnected = Some(Instant::now());
         }
     }
     pub fn expire(&self) {
-        self.streams.lock().unwrap().retain(|_, s| {
-            s.disconnected
-                .is_none_or(|t| t.elapsed() < Duration::from_secs(120))
-        });
+        self.expire_at(Instant::now());
+    }
+    pub(super) fn expire_at(&self, now: Instant) {
+        self.streams.lock().unwrap().expire_at(now);
     }
     pub fn stop(&self, id: &str) {
         self.accept(id, "stream-stop");
@@ -83,7 +127,9 @@ impl Resources {
     // Requests in the serial queue already cancelled the previous watch on
     // receipt. Do not also cancel a later watch waiting behind the stop.
     pub fn end_stream(&self, id: &str) {
-        self.streams.lock().unwrap().remove(id);
+        let mut streams = self.streams.lock().unwrap();
+        streams.active.remove(id);
+        streams.expired.remove(id);
     }
     pub fn start(
         &self,
@@ -102,13 +148,19 @@ impl Resources {
         let mut streams = self.streams.lock().unwrap();
         // Takeover continues the PC's viewing. A quality change or reconnect
         // continues the phone's viewing. Only a new viewing uses today's mark.
-        let rewatch = desktop_rewatch.unwrap_or_else(|| {
+        let previous = if let Some(stream) = streams.active.get(id) {
+            (stream.id == item.id).then_some(stream.rewatch)
+        } else {
             streams
-                .get(id)
-                .filter(|s| s.id == item.id)
-                .map_or(item.watched, |s| s.rewatch)
-        });
-        streams.insert(
+                .expired
+                .remove(id)
+                .filter(|s| s.id == item.id && Instant::now() < s.until)
+                .map(|s| s.rewatch)
+        };
+        let rewatch = desktop_rewatch
+            .or(previous)
+            .unwrap_or_else(|| !item.is_music() && item.watched);
+        streams.active.insert(
             id.into(),
             Stream {
                 id: item.id.clone(),
@@ -130,7 +182,7 @@ impl Resources {
         expected_stream: Option<&str>,
     ) -> Option<bool> {
         let mut streams = self.streams.lock().unwrap();
-        let Some(stream) = streams.get_mut(id).filter(|s| s.id == item) else {
+        let Some(stream) = streams.active.get_mut(id).filter(|s| s.id == item) else {
             return expected_stream.is_none().then_some(false);
         };
         if let Some(expected) = expected_stream
@@ -188,6 +240,51 @@ impl Resources {
         cache.insert(key, bytes.clone());
         Some(bytes)
     }
+    #[cfg(test)]
+    pub(super) fn has_subtitle_job(&self) -> bool {
+        !self.subtitles.is_empty()
+    }
+
+    pub(super) fn subtitle(
+        &self,
+        phone: &str,
+        resource: &str,
+        offset: u64,
+        count: usize,
+        stopped: &AtomicBool,
+    ) -> Result<Option<(u64, Vec<u8>)>, convert::Busy> {
+        if !(1..=MAX_READ).contains(&count) || offset > i64::MAX as u64 {
+            return Ok(None);
+        }
+        let Some((id, index)) = resource
+            .strip_prefix("subtitle/")
+            .and_then(|s| s.split_once('/'))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = index.parse::<usize>().ok() else {
+            return Ok(None);
+        };
+        let Some(conversion) = self
+            .streams
+            .lock()
+            .unwrap()
+            .active
+            .get(phone)
+            .and_then(|s| s.conversion.clone())
+        else {
+            return Ok(None);
+        };
+        let Some(data) = conversion.subtitle(&self.subtitles, id, index, stopped)? else {
+            return Ok(None);
+        };
+        let start = offset.min(data.len() as u64) as usize;
+        Ok(Some((
+            data.len() as u64,
+            data[start..(start + count).min(data.len())].to_vec(),
+        )))
+    }
+
     pub(super) fn read(
         &self,
         phone: &str,
@@ -205,6 +302,7 @@ impl Resources {
                     .streams
                     .lock()
                     .unwrap()
+                    .active
                     .get(phone)
                     .filter(|s| s.id == *id && s.conversion.is_none())?
                     .file
@@ -219,15 +317,21 @@ impl Resources {
                 }
                 Some((length, data))
             }
-            [kind @ ("stream" | "subtitle"), id, index] => {
+            #[cfg(test)]
+            ["subtitle", _, _] => self
+                .subtitle(phone, resource, offset, count, &AtomicBool::new(false))
+                .ok()
+                .flatten(),
+            ["stream", id, index] => {
                 let conversion = self
                     .streams
                     .lock()
                     .unwrap()
+                    .active
                     .get(phone)?
                     .conversion
                     .clone()?;
-                let data = conversion.piece(kind, id, index.parse().ok()?)?;
+                let data = conversion.piece(id, index.parse().ok()?)?;
                 let start = offset.min(data.len() as u64) as usize;
                 Some((
                     data.len() as u64,
@@ -419,10 +523,15 @@ async fn serve(
     let resource = read.resource.clone();
     let (offset, count) = (read.offset, read.count);
     let job = tokio::task::spawn_blocking(move || {
-        media
+        if resource.starts_with("subtitle/") {
+            return media
+                .media
+                .subtitle(&phone, &resource, offset, count, &media.stopped);
+        }
+        Ok(media
             .sound
             .read(&phone, &resource, offset, count)
-            .or_else(|| media.read_media(&phone, &resource, offset, count))
+            .or_else(|| media.read_media(&phone, &resource, offset, count)))
     });
     let data = tokio::time::timeout(Duration::from_secs(5), job).await;
     if !allowed() {
@@ -440,7 +549,16 @@ async fn serve(
         .await;
         return Ok(());
     };
-    let data = data?;
+    let Ok(data) = data? else {
+        fail(
+            channel,
+            read.id,
+            "busy",
+            "The PC is reading the subtitles. Ask again.",
+        )
+        .await;
+        return Ok(());
+    };
     let Some((length, bytes)) = data else {
         fail(
             channel,

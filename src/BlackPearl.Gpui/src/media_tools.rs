@@ -79,6 +79,60 @@ pub(crate) fn video_filter(
     graph
 }
 
+/// Indexed files can seek directly to a piece. MPEG streams can seek
+/// *past* the preceding keyframe, and a bitmap cue can start in a previous
+/// piece. Decode a bounded lead-in in those cases and trim on the original
+/// timeline. A seek late in a movie must not reread it from the beginning.
+#[derive(Default)]
+pub(crate) struct SegmentInput {
+    origin: f64,
+    preroll: bool,
+}
+
+impl SegmentInput {
+    pub fn new(format: &str, origin: f64, bitmap: bool) -> Self {
+        Self {
+            origin: if origin.is_finite() { origin } else { 0.0 },
+            preroll: bitmap || matches!(format, "mpegts" | "mpeg"),
+        }
+    }
+
+    pub fn append(&self, cmd: &mut Command, path: &Path, graph: &str, start_ms: u64, audio: bool) {
+        let lead = if self.preroll {
+            start_ms.min(12_000)
+        } else {
+            0
+        };
+        let seek = start_ms - lead;
+        if seek > 0 {
+            cmd.args(["-ss", &format!("{:.3}", seek as f64 / 1000.)]);
+        }
+        cmd.args([
+            "-t",
+            &format!("{:.3}", (lead + 4000) as f64 / 1000.),
+            "-copyts",
+            "-i",
+        ])
+        .arg(path);
+        if lead > 0 {
+            // The first decoded frame after a TS seek may be later than
+            // the demuxer's audio start. Bound both ends on the same clock.
+            let start = self.origin + start_ms as f64 / 1000.;
+            let window = format!("start={start:.6}:end={:.6}", start + 4.);
+            // Discard the lead-in before scaling. The subtitle decoder
+            // still receives earlier packets and holds the active picture.
+            let filtered = graph.replacen("]scale=", &format!("]trim={window},scale="), 1);
+            cmd.args(["-filter_complex", &filtered]);
+            if audio {
+                cmd.args(["-af", &format!("atrim={window}")]);
+            }
+        } else {
+            cmd.args(["-filter_complex", graph]);
+        }
+        cmd.args(["-map", "[out]"]);
+    }
+}
+
 pub(crate) fn image_subtitle(codec: &str) -> bool {
     matches!(
         codec,

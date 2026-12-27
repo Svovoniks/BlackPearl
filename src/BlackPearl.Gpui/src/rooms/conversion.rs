@@ -67,6 +67,8 @@ fn run_until(cmd: &mut Command, stopped: impl Fn() -> bool, limit: u64) -> Resul
 }
 
 struct Probe {
+    format: String,
+    origin: f64,
     duration: u64,
     width: u32,
     height: u32,
@@ -91,6 +93,29 @@ impl Probe {
         );
         let size = Regex::new(r"[, ](\d{2,5})x(\d{2,5})(?:[, \[]|$)")?;
         let mut p = Self {
+            format: text
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("Input #0, ")?
+                        .split_once(',')
+                        .map(|v| v.0.to_string())
+                })
+                .unwrap_or_default(),
+            origin: text
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("Duration: ")?
+                        .split_once("start: ")?
+                        .1
+                        .split(',')
+                        .next()?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or_default(),
             duration,
             width: 0,
             height: 0,
@@ -390,6 +415,11 @@ impl Prepared {
                 }
             }
         }
+        let input = crate::media_tools::SegmentInput::new(
+            &probe.format,
+            probe.origin,
+            matches!(subtitle, Some(DrawSubtitle::Image(_))),
+        );
         let graph = crate::media_tools::video_filter(
             None,
             probe.height,
@@ -406,6 +436,7 @@ impl Prepared {
             tool,
             dir,
             graph,
+            input,
             audio,
             path: file.path.clone(),
             cache: Mutex::new(Cache::new(codec)),
@@ -521,6 +552,7 @@ pub(super) struct Converter {
     path: String,
     dir: tempfile::TempDir,
     graph: String,
+    input: crate::media_tools::SegmentInput,
     audio: Option<usize>,
     cache: Mutex<Cache>,
     cancel: Arc<AtomicBool>,
@@ -558,18 +590,14 @@ impl Converter {
             "2",
             "-protocol_whitelist",
             "file,pipe",
-            "-ss",
-            &format!("{:.3}", start as f64 / 1000.),
-            "-t",
-            "4",
-            "-copyts",
-            "-i",
-            &self.path,
-            "-filter_complex",
-            &self.graph,
-            "-map",
-            "[out]",
         ]);
+        self.input.append(
+            &mut cmd,
+            Path::new(&self.path),
+            &self.graph,
+            start,
+            self.audio.is_some(),
+        );
         if let Some(audio) = self.audio {
             cmd.args([
                 "-map",
@@ -937,7 +965,8 @@ mod tests {
     #[test]
     fn cropped_hdr_movie_uses_picture_class_and_skips_larger_encodes() {
         let probe = Probe::parse(
-            "Duration: 00:01:00.25, start: 0.000000
+            "Input #0, mpegts, from 'stream.ts':
+  Duration: 00:01:00.25, start: 1.462000
   Stream #0:0: Video: mjpeg, yuvj420p, 300x300 (attached pic)
   Stream #0:1: Video: hevc, yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 1920x800 [SAR 1:1 DAR 12:5]
   Stream #0:2(eng): Audio: aac, 48000 Hz, stereo
@@ -946,6 +975,8 @@ mod tests {
   Stream #0:5: Attachment: ttf",
         )
         .unwrap();
+        assert_eq!(probe.format, "mpegts");
+        assert_eq!(probe.origin, 1.462);
         assert_eq!(probe.class(), 1080);
         assert!(probe.hdr);
         assert_eq!(probe.audio, 1);
@@ -1078,6 +1109,7 @@ mod read_ahead_tests {
             path: input.to_string_lossy().into_owned(),
             dir,
             graph: "[0:V:0]format=yuv420p[out]".into(),
+            input: Default::default(),
             audio: None,
             cache: Mutex::new(Cache::new("libx264")),
             cancel: Default::default(),

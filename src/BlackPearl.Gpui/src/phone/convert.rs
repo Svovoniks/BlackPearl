@@ -2,6 +2,11 @@
 //! come from the selected local library file and its probe, never the phone.
 //! Each piece has its own keyframe, a 4 s clock and the desktop's +10 s origin.
 mod languages;
+mod probe;
+mod subtitle_files;
+pub(super) use subtitle_files::{Busy, SubtitleFiles};
+
+pub(super) use probe::Probes;
 
 use super::*;
 use crate::media_tools::{self, DrawSubtitle, image_subtitle};
@@ -31,7 +36,16 @@ fn tool(name: &str) -> Command {
 // Avoid a blocked pipe on large frames. The scratch file has no persistent
 // path and the child is reaped on both timeout and oversized output.
 fn run(cmd: &mut Command, seconds: u64, cap: u64, watch: &media::Watch) -> Option<Vec<u8>> {
-    if watch.replaced() {
+    run_until(cmd, seconds, cap, || watch.replaced())
+}
+
+fn run_until(
+    cmd: &mut Command,
+    seconds: u64,
+    cap: u64,
+    stopped: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if stopped() {
         return None;
     }
     let mut out = tempfile::tempfile().ok()?;
@@ -41,7 +55,7 @@ fn run(cmd: &mut Command, seconds: u64, cap: u64, watch: &media::Watch) -> Optio
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(None)
-                if !watch.replaced()
+                if !stopped()
                     && start.elapsed() < Duration::from_secs(seconds)
                     && out.metadata().is_ok_and(|m| m.len() <= cap) =>
             {
@@ -164,47 +178,74 @@ pub(super) struct Conversion {
     pub(super) id: String,
     path: PathBuf,
     graph: String,
+    input: media_tools::SegmentInput,
     directory: Option<tempfile::TempDir>,
     kbps: u32,
     audio: Option<u64>,
     subtitles: Vec<Track>,
     segments: u64,
     // Serialise conversion on each stream and reuse pieces across media links.
-    cache: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
+    cache: Mutex<VecDeque<(u64, Arc<Vec<u8>>)>>,
 }
 
 impl Conversion {
     pub fn plan(
-        library: &Library,
+        host: &Host,
         m: &MediaItem,
-        len: u64,
+        file: &std::fs::Metadata,
         msg: &Value,
         reply: &mut Value,
         television: bool,
         watch: &media::Watch,
     ) -> Option<Self> {
-        if watch.replaced() || len < 512 || m.is_music() || !*ENCODER {
+        let known = m
+            .file_video_width
+            .zip(m.file_video_height)
+            .filter(|(w, h)| (1..=16384).contains(w) && (1..=16384).contains(h));
+        if let Some((width, height)) = known {
+            reply["width"] = json!(width);
+            reply["height"] = json!(height);
+        }
+        if watch.replaced() || m.is_music() {
             return None;
         }
-        let probe:Value=serde_json::from_slice(&run(tool("ffprobe").args([
-            "-protocol_whitelist","file","-format_whitelist",FORMATS,"-probesize","3000000","-analyzeduration","3000000",
-            "-of","json","-show_entries","format=duration:stream=index,codec_type,width,height,codec_name,channel_layout,color_transfer,extradata_size:stream_tags=language,title:stream_disposition=default,forced,attached_pic","-i"
-        ]).arg(&m.path),3,1024*1024,watch)?).ok()?;
-        let video = probe["streams"]
-            .as_array()?
-            .iter()
-            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)?;
-        let width = video["width"]
-            .as_u64()
-            .filter(|n| (2..=16384).contains(n))? as u32;
-        let height = video["height"]
-            .as_u64()
-            .filter(|n| (2..=16384).contains(n))? as u32;
-        let duration = probe["format"]["duration"].as_str()?.parse::<f64>().ok()?;
-        if !(0.001..=604800.).contains(&duration) {
+        let wanted = match msg["quality"].as_str().unwrap_or("auto") {
+            "auto" | "original" if television => Some("1080p"),
+            "original" => None,
+            "auto" if msg["network"] == "home" => None,
+            "auto" => Some("720p"),
+            s => Some(s),
+        };
+        if wanted.is_some() {
+            reply["note"] = json!("This PC can stream the original file only.");
+        }
+        let len = file.len();
+        if len < 512 || !probe::available() {
             return None;
         }
-        let duration = (duration * 1000.).round() as u64;
+        let wait = match (wanted, known) {
+            (None, Some(_)) => Duration::ZERO,
+            (None, None) => Duration::from_secs(2),
+            // Allow for both bounded subprocesses on first use.
+            (Some(_), _) => Duration::from_secs(7),
+        };
+        let info = host.media.probes.get(&m.path, file, wait, watch);
+        let (width, height) = if wanted.is_none()
+            && let Some((w, h)) = known
+        {
+            if m.duration_ms <= 0
+                && let Some(p) = &info
+            {
+                reply["durationMs"] = json!(p.duration);
+            }
+            (w as u32, h as u32)
+        } else {
+            let p = info.as_ref()?;
+            reply["width"] = json!(p.width);
+            reply["height"] = json!(p.height);
+            reply["durationMs"] = json!(p.duration);
+            (p.width, p.height)
+        };
         let class = height.max((width * 9 + 8) / 16);
         let mut qualities = if television {
             Vec::new()
@@ -218,14 +259,11 @@ impl Conversion {
                 .map(|q| q.0),
         );
         reply["qualities"] = json!(qualities);
-        reply["width"] = json!(width);
-        reply["height"] = json!(height);
-        reply["durationMs"] = json!(duration);
-        let wanted = match msg["quality"].as_str().unwrap_or("auto") {
-            "auto" | "original" if television => "1080p",
-            "auto" if msg["network"] != "home" => "720p",
-            s => s,
-        };
+        let wanted = wanted?;
+        let info = info?;
+        let probe = &info.details;
+        let video = &probe["streams"][info.video];
+        let duration = info.duration;
         let requested = QUALITIES.iter().find(|q| q.0 == wanted)?.1;
         let &(quality, h, kbps) = QUALITIES
             .iter()
@@ -248,9 +286,9 @@ impl Conversion {
                     && matches!(s["codec_name"].as_str(), Some("ttf" | "otf"))
             })
             .collect();
-        let mut audio = tracks(&probe, "audio", false);
-        let mut subtitles = tracks(&probe, "subtitle", !fonts.is_empty());
-        languages::apply(library, m, &mut audio, &mut subtitles);
+        let mut audio = tracks(probe, "audio", false);
+        let mut subtitles = tracks(probe, "subtitle", !fonts.is_empty());
+        languages::apply(&host.db, m, &mut audio, &mut subtitles);
         let (chosen, mut subtitle) = languages::choose(&audio, &subtitles, msg, &reply["tracks"]);
         let path = std::path::absolute(&m.path).ok()?;
         let mut directory = None;
@@ -275,6 +313,14 @@ impl Conversion {
             video["color_transfer"].as_str(),
             Some("smpte2084" | "arib-std-b67")
         );
+        let input = media_tools::SegmentInput::new(
+            probe["format"]["format_name"].as_str().unwrap_or_default(),
+            probe["format"]["start_time"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default(),
+            matches!(draw, Some(DrawSubtitle::Image(_))),
+        );
         let graph =
             media_tools::video_filter(Some(video["index"].as_u64()?), height, target, hdr, draw);
         let id = protocol::random_hex::<16>();
@@ -283,6 +329,7 @@ impl Conversion {
             id: id.clone(),
             path,
             graph,
+            input,
             directory,
             kbps,
             audio: chosen.map(|i| audio[i].stream),
@@ -308,11 +355,11 @@ impl Conversion {
         Some(conversion)
     }
 
-    pub fn piece(&self, kind: &str, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
+    pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
         if self.id != id {
             return None;
         }
-        let key = format!("{kind}/{index}");
+        let key = index;
         let mut cache = self.cache.lock().unwrap();
         if let Some((_, data)) = cache.iter().find(|(k, _)| *k == key) {
             return Some(data.clone());
@@ -327,43 +374,41 @@ impl Conversion {
             "-threads",
             "2",
         ]);
-        if kind == "stream" && index < self.segments {
-            let start = index * 4;
+        if index < self.segments {
+            let start = index * SEGMENT_MS;
             if let Some(dir) = &self.directory {
                 cmd.current_dir(dir.path());
             }
-            // Preserve source PTS for subtitles in pieces requested after a
-            // seek. With -copyts the duration limit belongs on the input.
-            cmd.args(["-ss", &start.to_string(), "-t", "4", "-copyts", "-i"])
-                .arg(&self.path)
-                .args([
-                    "-filter_complex_threads",
-                    "2",
-                    "-filter_complex",
-                    &self.graph,
-                    "-map",
-                    "[out]",
-                    "-map_metadata",
-                    "-1",
-                    "-map_chapters",
-                    "-1",
-                    "-sn",
-                    "-dn",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-threads",
-                    "2",
-                    "-crf",
-                    "22",
-                    "-sc_threshold",
-                    "0",
-                    "-maxrate",
-                    &format!("{}k", self.kbps),
-                    "-bufsize",
-                    &format!("{}k", self.kbps * 2),
-                ]);
+            cmd.args(["-filter_complex_threads", "2"]);
+            self.input.append(
+                &mut cmd,
+                &self.path,
+                &self.graph,
+                start,
+                self.audio.is_some(),
+            );
+            cmd.args([
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-sn",
+                "-dn",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "2",
+                "-crf",
+                "22",
+                "-sc_threshold",
+                "0",
+                "-maxrate",
+                &format!("{}k", self.kbps),
+                "-bufsize",
+                &format!("{}k", self.kbps * 2),
+            ]);
             if let Some(audio) = self.audio {
                 cmd.args([
                     "-map",
@@ -389,23 +434,6 @@ impl Conversion {
                 "+resend_headers",
                 "-f",
                 "mpegts",
-                "pipe:1",
-            ]);
-        } else if kind == "subtitle" {
-            let track = self.subtitles.get(usize::try_from(index).ok()?)?;
-            if track.label["burn"] == true {
-                return None;
-            }
-            let styled = matches!(track.label["codec"].as_str(), Some("ass" | "ssa"));
-            cmd.arg("-i").arg(&self.path).args([
-                "-map",
-                &format!("0:{}", track.stream),
-                "-map_metadata",
-                "-1",
-                "-c:s",
-                if styled { "copy" } else { "srt" },
-                "-f",
-                if styled { "ass" } else { "srt" },
                 "pipe:1",
             ]);
         } else {

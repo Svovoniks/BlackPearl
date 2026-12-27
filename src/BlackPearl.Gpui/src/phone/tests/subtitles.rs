@@ -2,6 +2,92 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn transport_stream_has_no_gaps_between_independently_requested_pieces() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=460:sample_rate=48000",
+        "-t",
+        "24",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-preset",
+        "veryfast",
+        "-g",
+        "120",
+        "-c:a",
+        "aac",
+        "source.ts",
+    ])?;
+    let _out = f.host.test_tv("tv", "first");
+    for client in ["device", "tv"] {
+        let reply = f.watch(
+            client,
+            json!({"type":"watch","id":"source.ts","quality":"480p","convertAnyway":true}),
+        );
+        let id = reply["streamId"].as_str().unwrap();
+        let mut frames = [0; 6];
+        let mut starts = [0.; 6];
+        // Sequential playback, then seeks beyond the decoder lead-in.
+        for i in [0, 1, 2, 5, 3, 4] {
+            let resource = format!("stream/{id}/{i}");
+            let mut bytes = Vec::new();
+            loop {
+                let (length, chunk) = f
+                    .host
+                    .media
+                    .read(client, &resource, bytes.len() as u64, 262144)
+                    .unwrap();
+                assert!(!chunk.is_empty());
+                bytes.extend(chunk);
+                if bytes.len() as u64 >= length {
+                    break;
+                }
+            }
+            let path = f.root.path().join("piece.ts");
+            fs::write(&path, bytes)?;
+            let result = crate::media_tools::command("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=start_time,nb_read_frames",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()?;
+            let probe: Value = serde_json::from_slice(&result.stdout)?;
+            let video = &probe["streams"][0];
+            frames[i] = video["nb_read_frames"].as_str().unwrap().parse::<u32>()?;
+            starts[i] = video["start_time"].as_str().unwrap().parse::<f64>()?;
+        }
+        assert_eq!(frames, [96; 6], "{client} starts {starts:?}");
+        for pair in starts.windows(2) {
+            assert!(
+                (pair[1] - pair[0] - 4.).abs() < 0.001,
+                "{client} starts {starts:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // FFmpeg only decodes PGS. Write one display set for a 32 x 16 white
 // rectangle at (144, 132) on a 320 x 180 canvas, followed by a clear.
 fn picture() -> Vec<u8> {
@@ -28,7 +114,7 @@ fn picture() -> Vec<u8> {
     object.extend([0, 0xa0, 1, 0, 0].repeat(16)); // One opaque run per row.
     segment(1, 0x15, &object);
     segment(1, 0x80, &[]);
-    segment(3, 0x16, &[1, 64, 0, 180, 16, 0, 2, 0, 0, 0, 0]);
+    segment(7, 0x16, &[1, 64, 0, 180, 16, 0, 2, 0, 0, 0, 0]);
     segment(3, 0x80, &[]);
     bytes
 }
@@ -77,7 +163,7 @@ fn picture_before_subrip_preserves_indexes_and_burns_only_when_selected() -> Res
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=320x180:r=12:d=4",
+        "color=black:s=320x180:r=12:d=8",
         "-f",
         "sup",
         "-i",
@@ -106,6 +192,8 @@ fn picture_before_subrip_preserves_indexes_and_burns_only_when_selected() -> Res
         "mpeg4",
         "-threads",
         "1",
+        "-g",
+        "12",
         "-c:s",
         "copy",
         "mixed.mkv",
@@ -142,6 +230,8 @@ fn picture_before_subrip_preserves_indexes_and_burns_only_when_selected() -> Res
                 .read(client, &format!("subtitle/{id}/0"), 0, 1024)
                 .is_none()
         );
+        // Request the middle of a long cue first, like a seek into it.
+        assert_eq!(ink(&f, client, id, 1)?, 32 * 16);
         assert_eq!(ink(&f, client, id, 0)?, 32 * 16);
 
         let file = watch(1);
@@ -277,5 +367,82 @@ Dialogue: 0,0:00:04.25,0:00:05.75,Default,,0,0,0,,Night Signal
         assert!(text.contains("[Script Info]") && text.contains("Night Signal"));
         assert_eq!(ink(&f, client, id, 1)?, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn text_extraction_and_video_read_work_across_quality_changes() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    fs::write(
+        f.root.path().join("cue.srt"),
+        "1\n00:00:01,000 --> 00:00:03,000\nExample text\n\n",
+    )?;
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=1280x720:r=12:d=4",
+        "-i",
+        "cue.srt",
+        "-map",
+        "0:v",
+        "-map",
+        "1:s",
+        "-c:v",
+        "mpeg4",
+        "-threads",
+        "1",
+        "-c:s",
+        "srt",
+        "source.mkv",
+    ])?;
+    let watch = |quality: &str| {
+        let reply = f.watch(
+            "device",
+            json!({"type":"watch","id":"source.mkv","quality":quality,"convertAnyway":true}),
+        );
+        assert_eq!(reply["quality"], quality);
+        reply["streamId"].as_str().unwrap().to_owned()
+    };
+    let media = &f.host.media;
+    let first = watch("480p");
+    let text = |id: &str| {
+        media.subtitle(
+            "device",
+            &format!("subtitle/{id}/0"),
+            0,
+            4096,
+            &f.host.stopped,
+        )
+    };
+    std::thread::scope(|scope| {
+        let started = Instant::now();
+        let extracting = scope.spawn(|| text(&first));
+        // Before switching streams, let the reader acquire the first one.
+        while !media.has_subtitle_job() && !extracting.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let clock = Instant::now();
+        let data = media
+            .read("device", &format!("stream/{first}/0"), 0, 188)
+            .unwrap();
+        eprintln!("First video piece after {:?}", clock.elapsed());
+        assert!(data.0 > 0);
+        let next = watch("720p");
+        let pending = text(&next);
+        let (_, bytes) = extracting.join().unwrap().unwrap().unwrap();
+        eprintln!(
+            "Text available after {:?} ({} bytes)",
+            started.elapsed(),
+            bytes.len()
+        );
+        assert!(String::from_utf8_lossy(&bytes).contains("Example text"));
+        let (_, cached) = pending.unwrap_or_else(|_| text(&next).unwrap()).unwrap();
+        assert_eq!(cached, bytes);
+        assert!(text(&first).unwrap().is_none());
+    });
     Ok(())
 }
