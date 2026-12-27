@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
+using TizenSdb.SdbClient;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml;
@@ -10,7 +12,7 @@ namespace BlackPearl.Core;
 // The desktop verifies the pinned release key and the exact WGT. The TV still validates
 // Samsung's author and distributor signatures, device eligibility and package identity.
 public sealed record TvRelease(string AppId, string Channel, string Version, string MinHost,
-    DateTimeOffset Expires, string Package, string Sha256)
+    DateTimeOffset Expires, string Package, string Sha256, bool Encrypted = false)
 {
     private sealed record Envelope(string Payload, string Signature);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -35,9 +37,31 @@ public sealed record TvRelease(string AppId, string Channel, string Version, str
         var offer = JsonSerializer.Deserialize<TvRelease>(payload, Json) ?? throw new InvalidDataException();
         if (offer.AppId != Id || string.IsNullOrWhiteSpace(channel) || offer.Channel != channel ||
             offer.Expires <= DateTimeOffset.UtcNow || ParseVersion(offer.MinHost) > ParseVersion(host) ||
-            offer.Package != $"BlackPearl-{ParseVersion(offer.Version)}.wgt" || !PhoneRemoteProtocol.IsHex(offer.Sha256, 64))
+            offer.Package != $"BlackPearl-{ParseVersion(offer.Version)}.wgt" + (offer.Encrypted ? ".enc" : "") || !PhoneRemoteProtocol.IsHex(offer.Sha256, 64))
             throw new InvalidDataException("Wrong app, channel, host version, package name or expiry.");
         return offer;
+    }
+
+    // Encrypted private feeds keep the Samsung distributor data out of public release storage.
+    // The pinned RSA signature authenticates the *plaintext* digest independently of the read key.
+    public byte[] OpenPackage(byte[] download, string? feedKey)
+    {
+        if (Encrypted != (feedKey != null)) throw new InvalidDataException("Unexpected TV feed format.");
+        var widget = download;
+        if (Encrypted)
+        {
+            var key = Convert.FromBase64String(feedKey!);
+            try
+            {
+                if (key.Length != 32 || download.Length <= 28) throw new InvalidDataException("Invalid private TV package.");
+                using var aes = new AesGcm(key, 16);
+                widget = new byte[download.Length - 28];
+                aes.Decrypt(download.AsSpan(0, 12), download.AsSpan(28), download.AsSpan(12, 16), widget);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+        ValidatePackage(widget);
+        return widget;
     }
 
     public void ValidatePackage(byte[] wgt)
@@ -59,7 +83,17 @@ public sealed record TvRelease(string AppId, string Channel, string Version, str
 
 public sealed partial class PhoneRemoteHost
 {
-    private sealed record TvEnrollment(string Address, string Feed, string PublicKey, string Channel, string Tizen, string Sdb);
+    internal sealed record TvEnrollment(string Address, string Feed, string PublicKey, string Channel,
+        string? Tizen = null, string? Sdb = null, string? Transport = null, string? FeedKey = null)
+    {
+        public bool BuiltIn => Transport switch
+        {
+            "builtin" when Tizen == null && Sdb == null && FeedKey != null &&
+                Convert.FromBase64String(FeedKey).Length == 32 => true,
+            null when FeedKey == null && !string.IsNullOrEmpty(Tizen) && !string.IsNullOrEmpty(Sdb) => false,
+            _ => throw new InvalidDataException("Incomplete TV enrollment.")
+        };
+    }
     private sealed record TvPreparation(PhoneRemoteSession Target, string Nonce, TaskCompletionSource Ready);
     private TvPreparation? preparing;
     private readonly SemaphoreSlim updateSlot = new(1);
@@ -105,10 +139,10 @@ public sealed partial class PhoneRemoteHost
                 var message = e switch
                 {
                     HttpRequestException or OperationCanceledException => "Cannot reach update feed. Check the connection.",
-                    TimeoutException => "TV or SDK timed out. Check Developer Mode and PC access.",
+                    TimeoutException => "TV installation timed out. Check Developer Mode and PC access.",
                     InvalidDataException or CryptographicException or JsonException or FormatException or XmlException =>
                         "Update rejected. Check package, signing key, feed and compatible PC version.",
-                    _ => "Check the TV address, SDK tools, certificates and Developer Mode."
+                    _ => "Check the TV address, certificates and Developer Mode access."
                 };
                 StatusForTv(id, message);
                 SendMessage(s, new { type = "tv-update-error", message });
@@ -147,11 +181,15 @@ public sealed partial class PhoneRemoteHost
         if (!Uri.TryCreate(enrollment.Feed, UriKind.Absolute, out var feed) ||
             !(feed.Scheme == Uri.UriSchemeHttps || (feed.IsFile && feed.Host.Length == 0 && !feed.IsUnc)) ||
             feed.UserInfo.Length != 0 || feed.Fragment.Length != 0) throw new InvalidDataException();
+        var builtIn = enrollment.BuiltIn;
+        if (builtIn && (feed.Scheme != Uri.UriSchemeHttps ||
+            ip.GetAddressBytes() is not ([10, ..] or [192, 168, ..] or [172, >= 16 and <= 31, ..])))
+            throw new InvalidDataException();
         var receipt = Path.Combine(options.TvUpdateDirectory!, id + ".installed");
         var last = File.Exists(receipt) ? TvRelease.ParseVersion(await File.ReadAllTextAsync(receipt, ct)) : current;
         if (last > current)
         {
-            StatusForTv(id, $"SDK reported {last} installed. TV still reports {current}. Confirm the version before retrying.");
+            StatusForTv(id, $"Installer reported {last} installed. TV still reports {current}. Confirm the version before retrying.");
             return;
         }
         StatusForTv(id, $"TV confirmed {current}. Checking for updates…");
@@ -163,36 +201,86 @@ public sealed partial class PhoneRemoteHost
             return;
         }
         StatusForTv(id, $"Downloading TV version {offer.Version}.");
-        var wgt = await ReadFeed(new Uri(feed, offer.Package), 32 * 1024 * 1024, ct);
-        offer.ValidatePackage(wgt);
-        var stage = Directory.CreateTempSubdirectory("BlackPearlTV-");
-        try
+        if (offer.Encrypted != builtIn) throw new InvalidDataException();
+        var download = await ReadFeed(new Uri(feed, offer.Package), 32 * 1024 * 1024 + (builtIn ? 28 : 0), ct);
+        var wgt = offer.OpenPackage(download, enrollment.FeedKey);
+        bool StillPaired() => IsCurrentHome(s) && s.Open && s.LocalPeer == enrollment.Address;
+        if (!StillPaired()) return;
+
+        async Task<bool> Prepare()
         {
-            await File.WriteAllBytesAsync(Path.Combine(stage.FullName, "BlackPearl.wgt"), wgt, ct);
-            var target = ip + ":26101";
-            await RunSdk(enrollment.Sdb, stage.FullName, "connect " + target, ct);
-            if (!IsCurrentHome(s) || !s.Open || s.LocalPeer != enrollment.Address) return;
+            if (!StillPaired()) return false;
             var prepare = new TvPreparation(s, PhoneRemoteProtocol.NewHex(16), new(TaskCreationOptions.RunContinuationsAsynchronously));
             lock (gate) preparing = prepare;
             SendMessage(s, new { type = "tv-prepare", nonce = prepare.Nonce });
             var response = await Task.WhenAny(prepare.Ready.Task, Task.Delay(5000, ct));
-            if (response != prepare.Ready.Task || !IsCurrentHome(s) || !s.Open || s.LocalPeer != enrollment.Address)
+            ct.ThrowIfCancellationRequested();
+            if (response != prepare.Ready.Task || !StillPaired())
             {
                 StatusForTv(id, "Update deferred until the TV is idle.");
-                return;
+                return false;
             }
             StatusForTv(id, $"Installing {offer.Version} on the TV.");
-            // The TV can drop its RTC link during an in-place install. Never uninstall as a fallback.
-            var result = await RunSdk(enrollment.Tizen, stage.FullName, $"install -s {target} -n BlackPearl.wgt -- .", ct);
-            if (!result.Contains("successfully", StringComparison.OrdinalIgnoreCase) &&
-                !result.Contains("install completed", StringComparison.OrdinalIgnoreCase))
-                throw new IOException("No SDK installation confirmation.");
-            await File.WriteAllTextAsync(receipt + ".tmp", offer.Version, ct);
-            File.Move(receipt + ".tmp", receipt, true);
-            StatusForTv(id, $"SDK installed {offer.Version}. Waiting for the TV to confirm.");
-            lock (gate) nextCheck.Remove(id);
+            return StillPaired();
         }
-        finally { try { stage.Delete(true); } catch (IOException) { } }
+
+        // Stage before asking for the short idle window. Never uninstall as a fallback.
+        if (builtIn)
+        {
+            SdbTcpDevice.KeyDirectory = Path.Combine(options.TvUpdateDirectory!, "device-key");
+            await using var tv = new SdbTcpDevice(ip);
+            if (!await InstallPrivateWidget(tv, wgt, Prepare, ct)) return;
+        }
+        else
+        {
+            // Existing explicit SDK enrollments retain their original transport.
+            var stage = Directory.CreateTempSubdirectory("BlackPearlTV-");
+            try
+            {
+                await File.WriteAllBytesAsync(Path.Combine(stage.FullName, "BlackPearl.wgt"), wgt, ct);
+                var target = ip + ":26101";
+                await RunSdk(enrollment.Sdb!, stage.FullName, "connect " + target, ct);
+                if (!await Prepare()) return;
+                var result = await RunSdk(enrollment.Tizen!, stage.FullName, $"install -s {target} -n BlackPearl.wgt -- .", ct);
+                if (result.Contains("not successfully", StringComparison.OrdinalIgnoreCase) ||
+                    (!result.Contains("successfully", StringComparison.OrdinalIgnoreCase) &&
+                     !result.Contains("install completed", StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException("No SDK installation confirmation.");
+            }
+            finally { try { stage.Delete(true); } catch (IOException) { } }
+        }
+        await File.WriteAllTextAsync(receipt + ".tmp", offer.Version, ct);
+        File.Move(receipt + ".tmp", receipt, true);
+        StatusForTv(id, $"Installer reported {offer.Version}. Waiting for the TV to confirm.");
+        lock (gate) nextCheck.Remove(id);
+    }
+
+    internal static async Task<bool> InstallPrivateWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = timeout.Token;
+        try
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            await tv.ConnectAsync(token);
+            // Samsung TV web-widget staging area. Only a fixed BlackPearl installation request
+            // can be sent, regardless of feed, settings or device-provided strings.
+            const string path = "/opt/usr/apps/tmp/BlackPearl.wgt";
+            using var input = new MemoryStream(widget, writable: false);
+            await tv.PushAsync(input, path, ct: token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            if (!await prepare()) return false;
+            token.ThrowIfCancellationRequested();
+            var log = await tv.ShellCommandAsync("0 vd_appinstall " + TvRelease.Id + " " + path, token);
+            if (log.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+                log.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                !log.Split(['\r', '\n'], StringSplitOptions.TrimEntries).Any(line =>
+                    line.Equals("install completed", StringComparison.OrdinalIgnoreCase) ||
+                    line.Equals("install completed[" + TvRelease.Id + "]", StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("No TV installation confirmation.");
+            return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException(); }
     }
 
     private static async Task<byte[]> ReadFeed(Uri path, int limit, CancellationToken ct)
