@@ -192,7 +192,7 @@ impl Sidecars {
     }
 }
 
-fn key_for(path: &str, size: i64, ticks: i64) -> String {
+pub(super) fn key_for(path: &str, size: i64, ticks: i64) -> String {
     hash(&format!("{}|{size}|{ticks}|5", path.to_uppercase()))[..24].to_owned()
 }
 

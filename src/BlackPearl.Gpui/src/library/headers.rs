@@ -13,17 +13,21 @@ pub(crate) struct HeaderProbe {
 
 impl MediaItem {
     pub(crate) fn missing_headers(&self) -> Option<HeaderProbe> {
-        self.header_probe(self.needs_track_headers)
+        self.header_probe(false)
     }
 
-    fn header_probe(&self, include_tracks: bool) -> Option<HeaderProbe> {
-        let only_tracks = self.file_video_width.is_some()
+    pub(crate) fn search_headers(&self) -> Option<HeaderProbe> {
+        self.header_probe(true)
+    }
+
+    fn header_probe(&self, search: bool) -> Option<HeaderProbe> {
+        let picture_known = self.file_video_width.is_some()
             && self.file_video_height.is_some()
             && self.file_runtime_minutes.is_some();
         if self.is_music()
             || self.is_virtual
             || !self.available
-            || (only_tracks && !include_tracks)
+            || (!search && picture_known && !self.needs_track_headers)
             || !Path::new(&self.path).is_absolute()
             || self.path.starts_with("//")
             || self.path.starts_with(r"\\")
@@ -36,7 +40,7 @@ impl MediaItem {
             path: self.path.clone(),
             size: self.file_size,
             modified: self.file_write_time,
-            only_tracks,
+            only_tracks: search || picture_known,
         })
     }
 }
@@ -45,6 +49,7 @@ struct Index {
     key: String,
     tracks: Option<String>,
     sidecars: String,
+    previous_sidecars: Option<String>,
 }
 
 struct Reading {
@@ -64,46 +69,59 @@ impl HeaderProbe {
         file.is_file().then_some((size, modified))
     }
 
-    fn read(&self, db: &Connection, sidecars: &mut tracks::Sidecars) -> Result<Option<Reading>> {
-        let Some(before) = self.signature() else {
-            return Ok(None);
+    fn read(
+        &self,
+        settings: &HashMap<String, String>,
+        sidecars: &mut tracks::Sidecars,
+    ) -> Option<Reading> {
+        let before = self.signature()?;
+        let path = Path::new(&self.path);
+        let key = tracks::key_for(&self.path, before.0, before.1);
+        let original = self.size.zip(self.modified);
+        let binding = settings.get(&format!("trackIndex:{}", self.id));
+        let bound = if original == Some(before) {
+            binding.is_none()
+        } else {
+            let source = original
+                .map(|(size, time)| tracks::key_for(&self.path, size, time))
+                .unwrap_or_default();
+            binding == Some(&format!("{source}:{key}"))
+                && settings.get(&format!("trackLanguageFile:{key}")) == Some(&self.path)
         };
+        let previous_sidecars = settings.get(&format!("sidecars:{}", self.id));
+        let names = sidecars.list(path, None);
+        // Search checks the signature and directory listing every time. A
+        // sidecar change or a return to a known copy requires no header I/O.
+        let verified = settings.contains_key(&format!("trackList:{key}"))
+            && !tracks::needs_headers(path, &key, settings);
+        if self.only_tracks && verified && bound && previous_sidecars == Some(&names) {
+            return None;
+        }
         let mut details = MediaItem {
             path: self.path.clone(),
             file_size: Some(before.0),
             file_write_time: Some(before.1),
             ..Default::default()
         };
-        let key = tracks::file_key(&details).unwrap();
-        let path = Path::new(&self.path);
-        // A WPF row can have its runtime and picture dimensions without
-        // ever having been indexed by Search. Prefer the cheap container
-        // reader when the picture is already known.
-        let list = if self.only_tracks {
-            let verified = if let Some(version) = tracks::container::version(path) {
-                store::setting(db, &format!("trackHeader:{key}"))?.as_deref() == Some(version)
-            } else {
-                store::setting(db, &format!("trackList:{key}"))?.is_some()
-            };
-            if verified {
-                None
-            } else {
-                tracks::container::read(path)
-                    .map(|h| h.list())
-                    .or_else(|| tracks::probe(&mut details))
-            }
-        } else {
+        let list = if !self.only_tracks {
             tracks::probe(&mut details).or_else(|| tracks::container::read(path).map(|h| h.list()))
+        } else if verified {
+            None
+        } else {
+            tracks::container::read(path)
+                .map(|h| h.list())
+                .or_else(|| tracks::probe(&mut details))
         };
-        Ok(Some(Reading {
+        Some(Reading {
             before,
             details,
             index: Index {
                 key,
                 tracks: list,
-                sidecars: sidecars.list(path, None),
+                sidecars: names,
+                previous_sidecars: previous_sidecars.cloned(),
             },
-        }))
+        })
     }
 
     fn save(
@@ -121,12 +139,12 @@ impl HeaderProbe {
         };
         // The raw row lacks the projected cache flags. Compare its identity
         // and existing dimensions with the snapshot that queued this work.
-        if current.header_probe(true).as_ref() != Some(self) {
+        if current.header_probe(self.only_tracks).as_ref() != Some(self) {
             return Ok(false);
         }
-        if !self.only_tracks
-            && (details.file_runtime_minutes.is_some() || details.file_video_width.is_some())
-        {
+        let mut changed = !self.only_tracks
+            && (details.file_runtime_minutes.is_some() || details.file_video_width.is_some());
+        if changed {
             if current.file_video_height.is_none() || current.file_video_width.is_none() {
                 current.file_video_width = details.file_video_width;
                 current.file_video_height = details.file_video_height;
@@ -145,42 +163,59 @@ impl HeaderProbe {
         if let Some(index) = index {
             if let Some(list) = &index.tracks {
                 tracks::save_list(tx, &self.path, &index.key, list)?;
+                changed = true;
             }
             let original = tracks::file_key(&current).unwrap_or_default();
+            let binding = format!("trackIndex:{}", self.id);
             if original != index.key {
-                // A WPF file stamp can be absent or refer to the previous
-                // copy. Bind this result to the original row stamp without
-                // changing the metadata used for replacement checks.
-                store::put(
-                    tx,
-                    &format!("trackIndex:{}", self.id),
-                    &format!("{original}:{}", index.key),
-                )?;
+                // The row can lack a stamp or describe an earlier copy.
+                // Even an unreadable replacement must displace the old
+                // languages. Leave its list absent so we retry next time.
+                let file = format!("trackLanguageFile:{}", index.key);
+                if index.tracks.is_none() && store::setting(tx, &file)?.as_ref() != Some(&self.path)
+                {
+                    store::put(tx, &file, &self.path)?;
+                    changed = true;
+                }
+                let value = format!("{original}:{}", index.key);
+                if store::setting(tx, &binding)?.as_ref() != Some(&value) {
+                    store::put(tx, &binding, &value)?;
+                    changed = true;
+                }
+            } else {
+                changed |= tx.execute("DELETE FROM settings WHERE key=?1", [&binding])? != 0;
             }
-            // An empty value records a completed check. Do not overwrite a
-            // newer download that finished while the background job ran.
-            tx.execute(
-                "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,?2)",
-                params![format!("sidecars:{}", self.id), index.sidecars],
-            )?;
+            // The directory listing may predate a simultaneous subtitle
+            // download. Replace only the value seen at the start of the pass.
+            let key = format!("sidecars:{}", self.id);
+            if index.previous_sidecars.as_ref() != Some(&index.sidecars)
+                && store::setting(tx, &key)? == index.previous_sidecars
+            {
+                store::put(tx, &key, &index.sidecars)?;
+                changed = true;
+            }
         }
-        Ok(true)
+        Ok(changed)
     }
 }
 
-// Carry only the subtitle names across batches, so a folder containing
-// hundreds of episodes needs a single directory enumeration per pass.
+// Share the prior cache values and subtitle listing across batches. A
+// folder containing hundreds of episodes needs only one enumeration.
 #[derive(Default)]
 pub(crate) struct HeaderBackfill {
     sidecars: tracks::Sidecars,
+    settings: Option<HashMap<String, String>>,
 }
 
 impl HeaderBackfill {
     pub(crate) fn batch(&mut self, library: &Library, probes: &[HeaderProbe]) -> Result<usize> {
-        let mut db = library.connect()?;
+        let settings = match &self.settings {
+            Some(settings) => settings,
+            None => self.settings.insert(store::playback(&library.connect()?)?),
+        };
         let mut pending = Vec::new();
         for probe in probes {
-            if let Some(reading) = probe.read(&db, &mut self.sidecars)? {
+            if let Some(reading) = probe.read(settings, &mut self.sidecars) {
                 pending.push((probe, reading));
             }
         }
@@ -189,6 +224,7 @@ impl HeaderBackfill {
         }
         // All parsing is complete before taking the write lock. Commit
         // once per small batch, rechecking each file and row as we go.
+        let mut db = library.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut count = 0;
         for (probe, reading) in pending {
@@ -427,6 +463,121 @@ mod tests {
                 }
                 assert!(item.missing_headers().is_none(), "{}", item.id);
             }
+        }
+        // Reopening the library does no filesystem work on warmed videos.
+        // Search enumerates external subtitles, even for cached empty lists.
+        fs::rename(folder.join("Fresh.fr.srt"), folder.join("Fresh.it.srt"))?;
+        fs::remove_file(folder.join("Subs/Cached.fr.srt"))?;
+        fs::create_dir(folder.join("Subtitles"))?;
+        fs::copy(
+            dir.path().join("text.srt"),
+            folder.join("Subtitles/NoSidecar.de.srt"),
+        )?;
+        let reopened = Library::open(&profile)?;
+        let items = reopened.all_with_tracking()?.0;
+        assert!(items.iter().all(|item| item.missing_headers().is_none()));
+        let probes = items
+            .iter()
+            .filter_map(MediaItem::search_headers)
+            .collect::<Vec<_>>();
+        let settings = store::playback(&raw)?;
+        let mut names = tracks::Sidecars::default();
+        for probe in &probes {
+            if let Some(reading) = probe.read(&settings, &mut names) {
+                assert!(reading.index.tracks.is_none(), "should reuse verified list");
+            }
+        }
+        assert_eq!(reopened.backfill_headers(&probes)?, 3);
+        assert_eq!(reopened.backfill_headers(&probes)?, 0);
+        for item in reopened.all_with_tracking()?.0 {
+            assert_eq!(item.audio_languages, ["ja"]);
+            match item.id.as_str() {
+                "Fresh" => assert_eq!(item.subtitle_languages, ["es", "it"]),
+                "Cached" => assert_eq!(item.subtitle_languages, ["es"]),
+                "NoSidecar" => assert_eq!(item.subtitle_languages, ["es", "de"]),
+                _ => assert_eq!(item.subtitle_languages, ["es", "fr"]),
+            }
+        }
+        // A download recorded after the folder was read must survive.
+        let stale = probes.iter().find(|probe| probe.id == "Fresh").unwrap();
+        let reading = stale.read(&settings, &mut names).unwrap();
+        reopened.set_setting("sidecars:Fresh", "it;pt")?;
+        assert!(!stale.save(&raw, reading.before, &reading.details, Some(&reading.index))?);
+        assert_eq!(
+            reopened.setting("sidecars:Fresh")?.as_deref(),
+            Some("it;pt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn search_follows_a_replaced_video_and_the_return_of_the_original_copy() -> Result<()> {
+        use std::{fs, time::Duration};
+        // A minimal Matroska segment with one video, audio and subtitle.
+        let video = |audio: &[u8; 3], subtitle: &[u8; 3]| {
+            [
+                b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x9d\
+              \xae\x83\x83\x81\x01\xae\x8a\x83\x81\x02\x22\xb5\x9c\x83"
+                    .as_slice(),
+                audio,
+                b"\xae\x8a\x83\x81\x11\x22\xb5\x9c\x83",
+                subtitle,
+            ]
+            .concat()
+        };
+        for stamped in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let db = Library::open(dir.path())?;
+            let path = dir.path().join("Film.mkv");
+            let saved = dir.path().join("original");
+            fs::write(&path, video(b"jpn", b"spa"))?;
+            fs::write(dir.path().join("Film.it.srt"), "text")?;
+            let modified = path.metadata()?.modified()?;
+            db.save(&MediaItem {
+                id: "film".into(),
+                path: path.to_string_lossy().into_owned(),
+                available: true,
+                file_video_width: Some(160),
+                file_video_height: Some(90),
+                file_runtime_minutes: Some(1),
+                file_size: Some(path.metadata()?.len() as i64),
+                file_write_time: stamped.then(|| scan::ticks(modified)),
+                ..Default::default()
+            })?;
+            let item = || -> Result<MediaItem> { Ok(db.all_with_tracking()?.0.remove(0)) };
+            let refresh =
+                || -> Result<usize> { db.backfill_headers(&[item()?.search_headers().unwrap()]) };
+            assert_eq!(
+                db.backfill_headers(&[item()?.missing_headers().unwrap()])?,
+                1
+            );
+            assert_eq!(item()?.audio_languages, ["ja"]);
+            assert_eq!(item()?.subtitle_languages, ["es", "it"]);
+            fs::rename(&path, &saved)?;
+            // Same size, different timestamp. No rescan or metadata rewrite.
+            fs::write(&path, video(b"deu", b"por"))?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified + Duration::from_secs(10))?;
+            assert!(item()?.missing_headers().is_none());
+            assert_eq!(refresh()?, 1);
+            assert_eq!(item()?.audio_languages, ["de"]);
+            assert_eq!(item()?.subtitle_languages, ["pt", "it"]);
+            assert_eq!(refresh()?, 0);
+            // A partial replacement must not inherit the former languages.
+            fs::write(&path, b"partial")?;
+            assert_eq!(refresh()?, 1);
+            assert!(item()?.audio_languages.is_empty());
+            assert_eq!(item()?.subtitle_languages, ["it"]);
+            assert!(!item()?.tracks_known);
+            fs::remove_file(&path)?;
+            fs::rename(&saved, &path)?;
+            assert_eq!(refresh()?, 1);
+            assert_eq!(item()?.audio_languages, ["ja"]);
+            assert_eq!(item()?.subtitle_languages, ["es", "it"]);
+            assert_eq!(refresh()?, 0);
+            assert_eq!(db.setting("trackIndex:film")?.is_none(), stamped);
         }
         Ok(())
     }

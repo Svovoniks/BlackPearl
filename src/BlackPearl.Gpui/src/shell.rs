@@ -86,6 +86,8 @@ pub struct Shell {
     folder_watch: FolderWatch,
     scan_pending: bool,
     load_revision: u64,
+    loading_collection: bool,
+    search_languages_pending: bool,
     added_title: Option<Arc<crate::lookup::providers::Title>>,
     pending_progress: crate::phone::PendingProgress,
 }
@@ -255,6 +257,8 @@ impl Shell {
             folder_watch,
             scan_pending: false,
             load_revision: 0,
+            loading_collection: false,
+            search_languages_pending: false,
             added_title: None,
             pending_progress: Default::default(),
         };
@@ -313,6 +317,9 @@ impl Shell {
             }
         }
         self.page = to;
+        if to == Page::Browse(BrowsePage::Search) {
+            self.refresh_search_languages(window, cx);
+        }
         window.focus(&self.focus, cx);
         match to {
             Page::Browse(page) => self.browse.update(cx, |b, cx| b.navigate(page, window, cx)),
@@ -333,6 +340,9 @@ impl Shell {
             }
             self.save_playback(false, cx);
             self.page = self.return_page;
+            if self.page == Page::Browse(BrowsePage::Search) {
+                self.refresh_search_languages(window, cx);
+            }
             window.focus(&self.focus, cx);
             cx.notify();
         } else {

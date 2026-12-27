@@ -393,6 +393,12 @@ impl Library {
             if let (Some(list), Some(file_key)) = (found.tracks, tracks::file_key(&item)) {
                 tracks::save_list(&tx, &item.path, &file_key, &list)?;
             }
+            // A scan has recorded the current signature on the media row.
+            // Drop any Search override, including when an old copy returns.
+            let binding = format!("trackIndex:{}", item.id);
+            if item.file_write_time.is_some() && settings.contains_key(&binding) {
+                tx.execute("DELETE FROM settings WHERE key=?1", [&binding])?;
+            }
             let sidecar_key = format!("sidecars:{}", item.id);
             if !item.is_music() && settings.get(&sidecar_key) != Some(&found.sidecars) {
                 store::put(&tx, &sidecar_key, &found.sidecars)?;

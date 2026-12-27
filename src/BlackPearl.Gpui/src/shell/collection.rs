@@ -30,6 +30,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.load_revision += 1;
+        self.loading_collection = true;
         self.pending_progress.start();
         let revision = self.load_revision;
         let db = self.library.clone();
@@ -61,6 +62,7 @@ impl Shell {
             let snapshot = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
+                    s.loading_collection = false;
                     match snapshot {
                         Ok((mut items, tracking, folders, rooms, missing, startup_refresh)) => {
                             s.pending_progress.finish(&mut items);
@@ -96,10 +98,8 @@ impl Shell {
                                 })
                                 .detach();
                             }
-                            if !missing.is_empty() {
-                                s.backfill_headers(missing, window, cx);
-                            }
                             s.items = items;
+                            s.backfill_headers(missing, window, cx);
                             let added = s.added_title.take();
                             s.browse.update(cx, |b, cx| {
                                 b.set_items(s.items.clone(), tracking, cx);
@@ -136,14 +136,35 @@ impl Shell {
         .detach();
     }
 
+    // Search validates file versions and external subtitles on entry, not
+    // on every keystroke. Coalesce navigation during a load or scan.
+    pub(super) fn refresh_search_languages(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.search_languages_pending = true;
+        if !self.loading_collection {
+            self.backfill_headers(Vec::new(), window, cx);
+        }
+    }
+
     // Probe in small batches after the initial library has rendered. A
     // newer snapshot or a closed window cancels the rest of this pass.
     fn backfill_headers(
-        &self,
-        missing: Vec<crate::library::HeaderProbe>,
+        &mut self,
+        mut missing: Vec<crate::library::HeaderProbe>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scan.is_some() {
+            return;
+        }
+        let search = self.search_languages_pending && missing.is_empty();
+        if search {
+            missing.extend(self.items.iter().filter_map(MediaItem::search_headers));
+        }
+        if missing.is_empty() {
+            self.search_languages_pending = false;
+            return;
+        }
+        self.loading_collection = true;
         let revision = self.load_revision;
         let library = self.library.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -171,13 +192,19 @@ impl Shell {
                     Err(_) => break,
                 }
             }
-            if changed {
-                let _ = this.update_in(cx, |s, w, cx| {
-                    if revision == s.load_revision {
-                        s.load_snapshot(false, None, false, w, cx);
+            let _ = this.update_in(cx, |s, w, cx| {
+                if revision == s.load_revision {
+                    s.loading_collection = false;
+                    if search {
+                        s.search_languages_pending = false;
                     }
-                });
-            }
+                    if changed {
+                        s.load_snapshot(false, None, false, w, cx);
+                    } else if s.search_languages_pending {
+                        s.backfill_headers(Vec::new(), w, cx);
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -409,7 +436,11 @@ impl Shell {
             PageChanged(page) => {
                 self.added_title = None;
                 if matches!(self.page, Page::Browse(_)) {
-                    self.page = Page::Browse(*page);
+                    let to = Page::Browse(*page);
+                    if self.page != to && *page == BrowsePage::Search {
+                        self.refresh_search_languages(window, cx);
+                    }
+                    self.page = to;
                 }
             }
             OpenFolder(id) => {
