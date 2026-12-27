@@ -428,6 +428,9 @@ impl Updates {
         if device.version.is_some() {
             device.available = None;
             device.requested = None;
+            if !device.manual {
+                device.status = Some(format!("TV confirmed {current}."));
+            }
         }
         device.version = Some(current.into());
         true
@@ -512,6 +515,7 @@ impl Update {
             return Ok(());
         }
         if !self.same_target(current, revision) {
+            self.defer_manual(current, revision, requested);
             return Ok(());
         }
         self.status(format!("TV confirmed {current}. Checking for updates…"));
@@ -544,6 +548,26 @@ impl Update {
                 .is_some_and(|d| {
                     d.version.as_deref() == Some(current) && d.enrollment_revision == revision
                 })
+    }
+
+    // The request belongs to the pairing and displayed offer. Only the
+    // permission to install belongs to a particular live session. Let a
+    // reconnected TV try again after the cooldown with a fresh handshake.
+    fn defer_manual(&self, current: &str, revision: u64, requested: Option<String>) {
+        let Some(version) = requested else { return };
+        if require_pairing(&self.host, &self.id).is_err() {
+            return;
+        }
+        let mut devices = self.host.updates.devices.lock().unwrap();
+        if let Some(device) = devices.get_mut(&self.id)
+            && device.enrollment_revision == revision
+            && device.version.as_deref() == Some(current)
+            && device.local_automatic == Some(false)
+            && device.available.as_ref() == Some(&version)
+            && device.requested.is_none()
+        {
+            device.requested = Some(version);
+        }
     }
 
     fn permits(
@@ -589,16 +613,16 @@ impl Update {
             let automatic = reply["automatic"].as_bool().ok_or(INVALID)?;
             let permitted =
                 self.permits(current, revision, offered, automatic, requested.as_deref());
-            let eligible = version(offered)? > version(current)?
+            let allowed = version(offered)? > version(current)?
                 && permitted
-                && require_pairing(&self.host, &self.id).is_ok();
-            let allowed = eligible
-                && self.ready_to_install(offered).await
-                && self.same_target(current, revision)
+                && require_pairing(&self.host, &self.id).is_ok()
+                && self.prepare().await
+                && self.permits(current, revision, offered, automatic, requested.as_deref())
                 && require_pairing(&self.host, &self.id).is_ok();
             if allowed {
+                self.status(format!("Installing {offered} on the TV."));
                 authorized = Some(offered.to_owned());
-            } else if eligible && !automatic {
+            } else if !automatic && requested.as_deref() == Some(offered) {
                 deferred = requested;
             }
             reply = exchange(input, output, &json!({"allow":allowed})).await?;
@@ -623,21 +647,14 @@ impl Update {
             return Err(INVALID.into());
         }
         let automatic = reply["automatic"].as_bool().ok_or(INVALID)?;
-        // A missed ready handshake defers an approved install. Keep the cooldown
-        // and require a fresh handshake for exactly the same offer and pairing.
-        let retry = deferred.is_some()
-            && !automatic
-            && deferred.as_deref() == available
-            && self.same_target(current, revision)
-            && require_pairing(&self.host, &self.id).is_ok();
+        if !automatic && deferred.as_deref() == available {
+            self.defer_manual(current, revision, deferred);
+        }
         let mut devices = self.host.updates.devices.lock().unwrap();
         if let Some(device) = devices.get_mut(&self.id)
             && device.version.as_deref() == Some(current)
             && device.enrollment_revision == revision
         {
-            if retry && device.available == deferred && device.requested.is_none() {
-                device.requested = deferred;
-            }
             device.local_automatic = Some(automatic);
             device.available = available.map(str::to_owned);
             if device.next.is_some() {
@@ -735,7 +752,12 @@ mod tests {
         assert!(check.permits("1.2.3", 2, "1.2.5", true, None));
         updates.saved(&check.host, id, &local).unwrap();
         assert!(!check.permits("1.2.3", 2, "1.2.5", true, None));
+        check.status("TV confirmed 1.2.3. Checking for updates…");
         updates.report_version(id, "1.2.4");
+        assert_eq!(
+            updates.devices.lock().unwrap()[id].status.as_deref(),
+            Some("TV confirmed 1.2.4.")
+        );
         assert!(!check.same_target("1.2.3", 3));
         check.host.tv.disconnect(id, &check.session);
         assert!(!check.same_target("1.2.4", 3));
@@ -769,8 +791,19 @@ mod tests {
             .available = Some("1.2.4".into());
         TvController(check.host.clone()).install(id, "1.2.4");
         let receipt = dir.path().join("tv.installed");
-        for ready in [false, true] {
+        enum Attempt {
+            Timeout,
+            LostWhileStaging,
+            LostDuringPrepare,
+            Ready,
+        }
+        use Attempt::*;
+        for attempt in [Timeout, LostWhileStaging, LostDuringPrepare, Ready] {
+            let ready = matches!(attempt, Ready);
             let slot = updates.reserve(id).unwrap();
+            if matches!(attempt, LostWhileStaging) {
+                assert!(check.host.tv.disconnect(id, &check.session));
+            }
             let requested = updates
                 .devices
                 .lock()
@@ -797,12 +830,21 @@ mod tests {
                 (&mut commands, &mut output),
             );
             let respond = async {
+                if matches!(attempt, LostWhileStaging) {
+                    assert!(tv.try_recv().is_err());
+                    return;
+                }
                 let msg = timeout(Duration::from_secs(2), tv.recv())
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(msg["type"], "tv-prepare");
-                if ready {
+                if matches!(attempt, LostDuringPrepare) {
+                    assert!(check.host.tv.disconnect(id, &check.session));
+                }
+                // Even a late reply from the disconnected session must not
+                // authorize installation. The new connection must prepare again.
+                if matches!(attempt, Ready | LostDuringPrepare) {
                     updates.on_ready(id, &check.session, msg["nonce"].as_str().unwrap());
                 }
             };
@@ -814,6 +856,10 @@ mod tests {
             assert_eq!(sent[0]["requested"], "1.2.4");
             assert_eq!(sent[1], json!({"allow":ready}));
             drop(slot);
+            if matches!(attempt, LostWhileStaging | LostDuringPrepare) {
+                check.session = protocol::random_hex::<16>();
+                tv = check.host.test_tv(id, &check.session);
+            }
             if !ready {
                 assert!(!receipt.exists());
                 assert!(updates.reserve(id).is_none());
