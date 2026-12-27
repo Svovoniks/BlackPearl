@@ -746,13 +746,15 @@ Updates are off by default. Pair the TV first, then follow the [TV enrollment gu
 
 The per-TV settings in `%LOCALAPPDATA%\BlackPearlTV\<TV ID>.json` must select `"transport":"builtin"` and include the TV address, HTTPS feed, channel, pinned RSA public key and private feed read key. Protect this file. Remove it to stop future checks. The PC checks when the paired TV app is open and idle, at most every ten minutes unless a check is requested. It installs only a newer version from a signed, unexpired manifest. The encrypted package contains a 12-byte nonce, 16-byte authentication tag and AES-256-GCM ciphertext. The signed SHA-256 digest covers the decrypted widget. The TV enforces Samsung signatures and device eligibility. Reopen the app to confirm the new version. BlackPearl never removes the app to force an upgrade.
 
+From Windows version 0.3.197, the official feed uses [GitHub Releases](https://github.com/Svovoniks/BlackPearlTizen/releases). The PC recognizes the previous official branch URL automatically. It retrieves the latest stable manifest and pins the encrypted package download to the signed version. Only the official GitHub URLs permit release redirects. Other feeds still require direct links. Leave the TV library visible without input for 90 seconds, even for a manual check.
+
 The enrollment script writes this format, replacing the example values with the TV's LAN address and the keys from the private enrollment bundle. The filename uses **Copy TV update ID** from the paired TV. Keep the signing private key on the release side.
 
 ```json
 {
   "address": "192.168.1.50",
   "transport": "builtin",
-  "feed": "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json",
+  "feed": "https://github.com/Svovoniks/BlackPearlTizen/releases/latest/download/manifest.json",
   "channel": "private",
   "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
   "feedKey": "<base64 of the 32-byte read key>"
