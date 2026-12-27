@@ -15,12 +15,12 @@ namespace BlackPearl.Desktop;
 // The app's window serves this while it is open (PhonePlayback.cs), and the background phone host while the app is
 // closed (PhoneHost.cs). Neither needs the other: whatever only the window can do comes in through the hooks below.
 // Requests run on the owner's dispatcher thread; media reads on others.
-internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> current, Action<Action> post, CancellationToken lifetime)
+internal sealed partial class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> current, Action<Action> post, CancellationToken lifetime)
 {
     public const int PageSize = 40;
     // missing: a browse with "missing" lists missing and upcoming episodes and films (placeholders) as the PC does.
     // versions: a show's versions (several files of its episodes) are listed, and one chosen, with versions and choose-version.
-    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing", "versions"];
+    public static readonly string[] Features = ["library", "watch", "queues", "unwatched", "mark-watched", "hide-continue", "missing", "versions", "tv-targets-v1"];
     public static string StreamCacheDirectory => Path.Combine(Path.GetTempPath(), "BlackPearl", "stream-cache");
 
     // The library's videos, read on the dispatcher thread.
@@ -404,25 +404,6 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         return null;
     }
 
-    // The picture at most width pixels wide, as JPEG, never enlarged, or why there is none.
-    private static (byte[]? Bytes, string Problem) Picture(string path, int width)
-    {
-        if (!File.Exists(path)) return (null, "missing-file");
-        try
-        {
-            using var file = File.OpenRead(path);
-            var frame = System.Windows.Media.Imaging.BitmapDecoder.Create(file, System.Windows.Media.Imaging.BitmapCreateOptions.DelayCreation, System.Windows.Media.Imaging.BitmapCacheOption.None).Frames[0];
-            file.Position = 0;
-            var bitmap = new System.Windows.Media.Imaging.BitmapImage(); bitmap.BeginInit();
-            bitmap.DecodePixelWidth = Math.Min(width, frame.PixelWidth); bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad; bitmap.StreamSource = file; bitmap.EndInit(); bitmap.Freeze();
-            var encoder = new System.Windows.Media.Imaging.JpegBitmapEncoder { QualityLevel = 85 };
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            using var output = new MemoryStream(); encoder.Save(output);
-            return (output.ToArray(), "");
-        }
-        catch (Exception ex) { return (null, "unreadable:" + ex.GetType().Name); }
-    }
-
     // The phone asks to play a video. takeOver: the video is the one playing here, and the phone continues it, so this
     // PC saves where it was and stops. The phone hears back where to start and how to read the video: the file itself,
     // or a conversion of it at a lower bitrate for a slow link.
@@ -455,12 +436,15 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         var item = Items().FirstOrDefault(x => x.Id == id && x.Available && !x.IsVirtual);
         if (item is null || !File.Exists(item.Path)) { fail("gone", "That video isn't available on the PC. Its drive may be disconnected."); return; }
         var wanted = Text(message, "quality") ?? "auto";
+        // A TV can read only converted pieces, never a file resource. Even small or local videos need HLS.
+        if (session.Television && (wanted == "auto" || wanted == StreamQuality.OriginalId)) wanted = "1080p";
         var home = Text(message, "network") == "home";
         // At home the file plays as it is, and the probe only lists the qualities the file allows; it starts now, so a
         // video taken over from the PC isn't left stopped while it runs.
+        if (session.Television && item.IsMusic) { fail("unsupported", "TV playback requires a video."); return; }
         var ffmpeg = item.IsMusic ? null : Ffmpeg.Find();
         if (ffmpeg is not null && (wanted == StreamQuality.OriginalId || wanted == "auto" && home)) _ = Probe(ffmpeg, item, TimeSpan.Zero);
-        var taken = Flag(message, "takeOver") && TakeOver is { } takeOver ? await takeOver(item) : null;
+        var taken = !session.Television && Flag(message, "takeOver") && TakeOver is { } takeOver ? await takeOver(item) : null;
         if (streams.TryRemove(session.PhoneId, out var previous)) previous.Dispose();
         // A phone asks for the video it is watching again to get past a stall, at another quality, or back after a long
         // drop: that goes on with the same viewing, a rewatch or not as it began. A video taken over from the PC goes on
@@ -483,11 +467,12 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
             ? (knownWidth, knownHeight) : (0, 0);
         if (wanted != StreamQuality.OriginalId && !(wanted == "auto" && home) && !item.IsMusic)
         {
-            var (converted, why, smaller) = await ConvertVideo(item, file, wanted == "auto" ? "720p" : wanted, Number(message, "audio"), Number(message, "subtitle"), TrackHint(message, "audio"), TrackHint(message, "subtitle"), qualities, Flag(message, "convertAnyway"), replaced);
+            var (converted, why, smaller) = await ConvertVideo(item, file, wanted == "auto" ? "720p" : wanted, Number(message, "audio"), Number(message, "subtitle"), TrackHint(message, "audio"), TrackHint(message, "subtitle"), qualities, session.Television || Flag(message, "convertAnyway"), replaced);
             if (Stale()) { converted?.Dispose(); return; }
             if (converted is not null) { stream = converted; durationMs = converted.Converter!.Stream.DurationMs; }
             else
             {
+                if (session.Television) { fail("conversion", "The PC could not convert this video for TV playback. Check FFmpeg and free disk space."); return; }
                 (note, convertible) = (why, smaller);
                 // The phone plays the file after all: ffmpeg has just read it for the conversion that wasn't made, and
                 // found the picture's size if the library hadn't.
@@ -820,6 +805,8 @@ internal sealed class PhoneLibrary(LibraryStore library, Func<PhoneRemoteHost?> 
         // (LibraryWatchProgress.RewatchPrefix). Its reports, final or not (the phone also reports as it goes to the
         // background, and on after the end), count until the rewatch is seen to the end; a stream of a video watched for the
         // first time never does.
+        if (session.Television && (!streams.TryGetValue(session.PhoneId, out var activeTv) || activeTv.Item.Id != item.Id ||
+            activeTv.Converter?.Stream.Id != Text(message, "streamId"))) return;
         if (streams.TryGetValue(session.PhoneId, out var stream) && stream.Item.Id == item.Id && stream.Rewatch && WasWatched(item.Id) && progress.Played)
         {
             saved.Add(KeyValuePair.Create(LibraryWatchProgress.RewatchPrefix + item.Id, (progress.Ended ? 0 : Math.Max(0, position)).ToString(CultureInfo.InvariantCulture)));

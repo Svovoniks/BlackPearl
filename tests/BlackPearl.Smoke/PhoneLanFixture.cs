@@ -25,6 +25,90 @@ static class PhoneLanFixture
         return ((IPEndPoint)probe.LocalEndpoint).Port;
     }
 
+    public static async Task Television(Action<bool, string> check)
+    {
+        var phone = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Phone", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now);
+        var store = new MemoryStore(phone);
+        using var host = new PhoneRemoteHost(new PhoneRemoteOptions
+        {
+            Server = $"http://127.0.0.1:{FreePort()}", HostKey = PersistentRooms.NewKey(), PcName = "PC", AppVersion = "1.0.0",
+            Store = store, Lan = new PhoneLanOptions { LoopbackOnly = true, Port = FreePort() }, TvUpdateDirectory = null
+        });
+        host.Start();
+        check(await Until(() => host.Lan is { State: "listening" }, 5000), "a home listener starts for TV pairing");
+        var lan = $"http://127.0.0.1:{host.Lan!.Port}";
+        var hello = new { type = "hello", protocol = 1 };
+        await using var controller = await FakePhone.Connect(lan, host.PcId, phone.Id, phone.Secret);
+        check(await controller.Opened(), "the phone connects for TV control");
+        controller.Send(hello);
+        await controller.Welcome.WaitAsync(TimeSpan.FromSeconds(5));
+        check(host.Connected.Single().LocalPeer == null, "an ordinary phone does not scan interfaces for TV access at startup");
+        var code = PhoneRemoteProtocol.NewHex(16);
+        var enroll = new { type = "tv-enroll", request = 1, code };
+        controller.Send(enroll);
+        check(await controller.Next("error") is { } denied && denied.GetProperty("code").GetString() == "tv",
+            "a phone has no TV access by default");
+        host.AllowTvControl(phone.Id, true);
+        controller.Send(enroll);
+        check(await controller.Next("done") != null, "a permitted phone authorizes a TV invitation");
+        await using var tv = await FakePhone.Connect(lan, "", "pair", code, television: true);
+        check(await tv.Opened(), "a TV connects by its own one-use code");
+        tv.Send(hello);
+        await tv.Welcome.WaitAsync(TimeSpan.FromSeconds(5));
+        tv.Send(new { type = "pair", name = "Cinema" });
+        var paired = await tv.Next("paired");
+        var id = paired?.GetProperty("phoneId").GetString();
+        check(id != null && store.Saved.Any(p => p.Id == id && p.Television && !p.ControlTv),
+            "the saved pairing is a TV without manual edit permission");
+        tv.Send(new { type = "command", action = "toggle" });
+        check(await tv.Next("error") is { } refused && refused.GetProperty("code").GetString() == "not-allowed",
+            "the TV cannot control the PC player");
+        tv.Send(new { type = "tv-state", revision = 1, state = new { title = "Example" } });
+        // An ordered reply on this channel ensures the state has arrived before the phone asks for it.
+        tv.Send(new { type = "watch", takeOver = true, request = 2 });
+        check(await tv.Next("error") is { } blocked && blocked.GetProperty("request").GetInt32() == 2,
+            "the TV cannot take the PC player over");
+        controller.Send(new { type = "tv-targets", request = 3 });
+        var targets = await controller.Next("done");
+        var display = targets!.Value.GetProperty("targets")[0];
+        var session = display.GetProperty("session").GetString();
+        check(session != null && display.GetProperty("state").GetProperty("title").GetString() == "Example",
+            "the phone sees the active TV session and its playback state");
+        controller.Send(new { type = "tv-command", request = 4, id, session = "old", action = "toggle" });
+        check(await controller.Next("error") != null, "a stale target cannot receive a command");
+        controller.Send(new { type = "tv-command", request = 5, id, session, action = "toggle" });
+        var command = await tv.Next("tv-command");
+        var token = command!.Value.GetProperty("controller").GetString();
+        tv.Send(new { type = "tv-result", request = 5, controller = token });
+        check(await controller.Next("done") is { } ack && ack.GetProperty("target").GetString() == session,
+            "the TV acknowledges the phone's command for the selected session");
+        check(host.HasPlayerStateRecipients, "a phone beside a TV receives PC player updates");
+        var nextCode = PhoneRemoteProtocol.NewHex(16);
+        check(host.EnrollTv(nextCode), "the PC invites a second display");
+        host.AllowTvControl(id!, false);
+        await using var second = await FakePhone.Connect(lan, "", "pair", nextCode, television: true);
+        check(await second.Opened(), "changing another display's edit permission keeps the PC invitation");
+        second.Send(hello);
+        await second.Welcome.WaitAsync(TimeSpan.FromSeconds(5));
+        second.Send(new { type = "pair", name = "Second" });
+        check(await second.Next("paired") != null, "the second display can finish pairing");
+        var lastCode = PhoneRemoteProtocol.NewHex(16);
+        controller.Send(new { type = "tv-enroll", request = 6, code = lastCode });
+        check(await controller.Next("done") != null, "the phone starts a new invitation");
+        host.AllowTvControl(phone.Id, false);
+        await using (var revoked = await FakePhone.Connect(lan, "", "pair", lastCode, television: true))
+            check(!await revoked.Opened(1500), "revoking a phone cancels its outstanding invitation");
+        controller.Send(new { type = "tv-targets", request = 7 });
+        check(await controller.Next("error") != null, "revoking TV control takes effect immediately");
+        host.AllowTvControl(phone.Id, true);
+        controller.Send(new { type = "tv-enroll", request = 8, code = lastCode });
+        check(await controller.Next("done") != null, "the phone can invite again after reauthorization");
+        host.Forget(phone.Id);
+        check(!host.HasPlayerStateRecipients && host.Connected.Count == 2, "TV-only sessions need no PC player state");
+        await using var forgotten = await FakePhone.Connect(lan, "", "pair", lastCode, television: true);
+        check(!await forgotten.Opened(1500), "forgetting a phone cancels its outstanding invitation");
+    }
+
     public static async Task Run(Action<bool, string> check)
     {
         var hostKey = PersistentRooms.NewKey();
