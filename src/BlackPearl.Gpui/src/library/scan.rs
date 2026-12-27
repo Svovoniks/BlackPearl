@@ -257,7 +257,7 @@ impl Library {
                 let sidecars = if music {
                     String::new()
                 } else {
-                    subtitles.list(path, &mut files)
+                    subtitles.list(path, Some(&mut files))
                 };
                 if parsed.is_extra && old.is_none() {
                     continue;
@@ -394,12 +394,7 @@ impl Library {
                 tracks::save_list(&tx, &item.path, &file_key, &list)?;
             }
             let sidecar_key = format!("sidecars:{}", item.id);
-            if settings
-                .get(&sidecar_key)
-                .map(String::as_str)
-                .unwrap_or_default()
-                != found.sidecars
-            {
+            if !item.is_music() && settings.get(&sidecar_key) != Some(&found.sidecars) {
                 store::put(&tx, &sidecar_key, &found.sidecars)?;
             }
             if prior.as_ref() != Some(&item) {

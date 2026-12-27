@@ -206,59 +206,94 @@ impl Reader {
         None
     }
 
+    fn mp4_media(&mut self, mut media: Range<u64>) -> Option<([u8; 4], Option<String>)> {
+        let (mut handler, mut legacy, mut extended) = ([0; 4], None, None);
+        while !media.is_empty() {
+            let (field, part) = self.mp4_box(&mut media)?;
+            let size = part.end - part.start;
+            match &field {
+                b"hdlr" if size >= 12 => {
+                    self.seek(part.start + 8)?;
+                    handler = self.bytes()?;
+                }
+                b"elng" if size > 4 => {
+                    self.seek(part.start + 4)?;
+                    extended = self.text(size - 4).filter(|s| !s.is_empty());
+                }
+                b"mdhd" if size > 0 => {
+                    let offset = if self.bytes::<1>()?[0] == 1 { 32 } else { 20 };
+                    if size < offset + 2 {
+                        return None;
+                    }
+                    self.seek(part.start + offset)?;
+                    let code = u16::from_be_bytes(self.bytes()?);
+                    if (0x400..0x7fff).contains(&code) {
+                        legacy = Some(
+                            [10, 5, 0]
+                                .into_iter()
+                                .map(|n| char::from(((code >> n) & 31) as u8 + 0x60))
+                                .collect(),
+                        );
+                    }
+                }
+                _ => (),
+            }
+        }
+        Some((handler, extended.or(legacy)))
+    }
+
     fn mp4(&mut self, file: Range<u64>) -> Option<Headers> {
         let mut boxes = self.find(file, b"moov")?;
         let mut result = Headers::default();
         let mut position = 0;
+        let mut chapters = std::collections::HashSet::new();
+        let mut subtitles = Vec::new();
         while !boxes.is_empty() {
-            let (name, track) = self.mp4_box(&mut boxes)?;
+            let (name, mut track) = self.mp4_box(&mut boxes)?;
             if &name != b"trak" {
                 continue;
             }
-            let mut media = self.find(track, b"mdia")?;
-            let (mut handler, mut legacy, mut extended) = ([0; 4], None, None);
-            while !media.is_empty() {
-                let (field, part) = self.mp4_box(&mut media)?;
+            let mut number = None;
+            let (mut handler, mut language) = ([0; 4], None);
+            while !track.is_empty() {
+                let (id, part) = self.mp4_box(&mut track)?;
                 let size = part.end - part.start;
-                match &field {
-                    b"hdlr" if size >= 12 => {
-                        self.seek(part.start + 8)?;
-                        handler = self.bytes()?;
-                    }
-                    b"elng" if size > 4 => {
-                        self.seek(part.start + 4)?;
-                        extended = self.text(size - 4).filter(|s| !s.is_empty());
-                    }
-                    b"mdhd" if size > 0 => {
-                        let offset = if self.bytes::<1>()?[0] == 1 { 32 } else { 20 };
-                        if size < offset + 2 {
-                            return None;
-                        }
-                        self.seek(part.start + offset)?;
-                        let code = u16::from_be_bytes(self.bytes()?);
-                        if (0x400..0x7fff).contains(&code) {
-                            legacy = Some(
-                                [10, 5, 0]
-                                    .into_iter()
-                                    .map(|n| char::from(((code >> n) & 31) as u8 + 0x60))
-                                    .collect(),
-                            );
+                match &id {
+                    b"tkhd" if size >= 16 => {
+                        let offset = if self.bytes::<1>()?[0] == 1 { 20 } else { 12 };
+                        if size >= offset + 4 {
+                            self.seek(part.start + offset)?;
+                            number = Some(u32::from_be_bytes(self.bytes()?));
                         }
                     }
+                    b"tref" => {
+                        if let Some(ids) = self.find(part, b"chap") {
+                            // Core reads up to 64 bytes of chapter track IDs.
+                            for _ in 0..((ids.end - ids.start) / 4).min(16) {
+                                chapters.insert(u32::from_be_bytes(self.bytes()?));
+                            }
+                        }
+                    }
+                    b"mdia" => (handler, language) = self.mp4_media(part)?,
                     _ => (),
                 }
             }
-            let tag = Tag {
-                position,
-                language: extended.or(legacy),
-            };
+            let tag = Tag { position, language };
             match &handler {
                 b"soun" => result.audio.push(tag),
-                b"sbtl" | b"subt" | b"text" => result.subtitles.push(tag),
+                b"sbtl" | b"subt" | b"text" => subtitles.push((number, tag)),
                 _ => (),
             }
             position += 1;
         }
+        // A text track can carry chapter titles. References use tkhd IDs
+        // and can come after the target. Preserve the original positions
+        // for language-cache keys, even when a chapter precedes subtitles.
+        result.subtitles = subtitles
+            .into_iter()
+            .filter(|(number, _)| !number.is_some_and(|id| chapters.contains(&id)))
+            .map(|(_, tag)| tag)
+            .collect();
         Some(result)
     }
 }
@@ -275,8 +310,12 @@ fn format(path: &Path) -> Option<Format> {
     }
 }
 
-pub(super) fn supported(path: &Path) -> bool {
-    format(path).is_some()
+pub(in crate::library) fn version(path: &Path) -> Option<&'static str> {
+    match format(path)? {
+        Format::Matroska => Some("1"),
+        // The first MP4 reader included QuickTime chapter-title tracks.
+        Format::Mp4 => Some("2"),
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Option<Headers> {
@@ -338,12 +377,57 @@ mod tests {
         Ok(())
     }
 
+    fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = ((body.len() + 8) as u32).to_be_bytes();
+        [size.as_slice(), name, body].concat()
+    }
+
+    #[test]
+    fn quicktime_chapter_ids_skip_only_referenced_tracks_without_renumbering() -> anyhow::Result<()>
+    {
+        fn track(id: u32, version: u8, kind: &[u8; 4], refs: &[u32]) -> Vec<u8> {
+            let mut header = vec![0; if version == 1 { 20 } else { 12 }];
+            header[0] = version;
+            header.extend(id.to_be_bytes());
+            let mut track = atom(b"tkhd", &header);
+            let mut handler = vec![0; 8];
+            handler.extend(kind);
+            track.extend(atom(b"mdia", &atom(b"hdlr", &handler)));
+            if !refs.is_empty() {
+                let numbers = refs
+                    .iter()
+                    .flat_map(|n| n.to_be_bytes())
+                    .collect::<Vec<_>>();
+                track.extend(atom(b"tref", &atom(b"chap", &numbers)));
+            }
+            atom(b"trak", &track)
+        }
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("chapters.mp4");
+        let entries = [
+            track(31, 1, b"text", &[]),
+            track(44, 0, b"soun", &[31, 99]),
+            track(7, 0, b"text", &[]),
+            track(99, 0, b"sbtl", &[]),
+            track(8, 1, b"subt", &[]),
+        ]
+        .concat();
+        fs::write(&path, atom(b"moov", &entries))?;
+        assert_eq!(super::read(&path).unwrap().list(), "a1=;s2=;s4=");
+        let db = Library::open(root.path())?;
+        let key = current_file(&path)?;
+        db.set_setting(&format!("trackList:{key}"), "s0=;a1=;s2=;s3=;s4=")?;
+        db.set_setting(&format!("trackHeader:{key}"), "1")?;
+        db.set_setting(&format!("trackLanguage:{key}:s4"), "fr")?;
+        assert_eq!(db.track_language(&path, false, 2)?.as_deref(), Some("fr"));
+        let tags = db.conversion_languages(&path);
+        assert_eq!(tags.get(false, 2, 0, 2, Some("eng")), None);
+        assert_eq!(tags.get(false, 2, 1, 4, Some("eng")), Some("fr"));
+        Ok(())
+    }
+
     #[test]
     fn quicktime_zero_is_unknown_and_extended_tags_win_over_packed_codes() -> anyhow::Result<()> {
-        fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
-            let size = ((body.len() + 8) as u32).to_be_bytes();
-            [size.as_slice(), name, body].concat()
-        }
         fn audio(code: u16, extended: &[u8]) -> Vec<u8> {
             let mut media = atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
             let mut header = [0; 22];

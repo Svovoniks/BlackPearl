@@ -148,6 +148,7 @@ impl Shell {
         let library = self.library.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut changed = false;
+            let mut pass = crate::library::HeaderBackfill::default();
             for chunk in missing.chunks(8) {
                 if !this
                     .update(cx, |s, _| s.load_revision == revision && s.scan.is_none())
@@ -157,10 +158,14 @@ impl Shell {
                 }
                 let library = library.clone();
                 let batch = chunk.to_vec();
-                let result = cx
+                let (next, result) = cx
                     .background_executor()
-                    .spawn(async move { library.backfill_headers(&batch) })
+                    .spawn(async move {
+                        let result = pass.batch(&library, &batch);
+                        (pass, result)
+                    })
                     .await;
+                pass = next;
                 match result {
                     Ok(count) => changed |= count > 0,
                     Err(_) => break,

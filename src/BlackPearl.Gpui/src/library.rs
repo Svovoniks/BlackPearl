@@ -17,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 mod export;
 mod grouping;
 mod headers;
-pub(crate) use headers::HeaderProbe;
+pub(crate) use headers::{HeaderBackfill, HeaderProbe};
 mod import;
 pub(crate) use import::import_profile;
 pub(crate) mod order;

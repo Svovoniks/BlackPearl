@@ -441,8 +441,8 @@ impl Library {
         }
         tx.commit()?;
         // WPF only stored write times on tracks and transport streams. For
-        // earlier video rows prefer a unique cached key to probing a drive on
-        // every startup. Ambiguous entries wait for the next scan.
+        // earlier video rows prefer a unique cached key until the post-render
+        // backfill records which file version is present on the local drive.
         let mut by_path = HashMap::<String, String>::new();
         for (key, path) in &settings {
             if let Some(file) = key.strip_prefix("trackLanguageFile:") {
@@ -495,7 +495,7 @@ pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = db.prepare("SELECT key, value FROM settings WHERE key GLOB 'watched:*' OR key GLOB 'position:*'
         OR key GLOB 'played:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
         OR key GLOB 'version:*' OR key GLOB 'duration:*' OR key GLOB 'trackList:*' OR key GLOB 'trackLanguage:*'
-        OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'trackHeader:*' OR key GLOB 'sidecars:*'")?;
+        OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'trackHeader:*' OR key GLOB 'trackIndex:*' OR key GLOB 'sidecars:*'")?;
     Ok(stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
@@ -886,6 +886,7 @@ pub(crate) fn remove(db: &Connection, id: &str, forget: bool) -> Result<()> {
             "added",
             "duration",
             "sidecars",
+            "trackIndex",
         ] {
             db.prepare_cached("DELETE FROM settings WHERE key=?1")?
                 .execute([format!("{key}:{id}")])?;

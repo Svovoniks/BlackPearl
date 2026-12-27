@@ -112,6 +112,17 @@ fn is_subtitle(path: &Path) -> bool {
     )
 }
 
+fn subtitles_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (is_subtitle(&path) && entry.file_type().is_ok_and(|ty| ty.is_file())).then_some(path)
+        })
+}
+
 pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
     let Some(dir) = file.parent() else {
         return vec![];
@@ -119,15 +130,9 @@ pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
     let prefix = normalized(stem(file));
     let mut files = Vec::new();
     for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if is_subtitle(&path)
-                && normalized(stem(&path)).starts_with(&prefix)
-                && entry.file_type().is_ok_and(|ty| ty.is_file())
-            {
-                files.push(path);
-            }
-        }
+        files.extend(
+            subtitles_in(&folder).filter(|path| normalized(stem(path)).starts_with(&prefix)),
+        );
     }
     // Pair only siblings. A DVD index can use a different letter case
     // from its .sub data, even on a case-sensitive filesystem.
@@ -146,17 +151,26 @@ pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
 pub(super) struct Sidecars(HashMap<PathBuf, Vec<(String, Option<&'static str>)>>);
 
 impl Sidecars {
-    pub(super) fn list(&mut self, file: &Path, files: &mut local::Files) -> String {
+    pub(super) fn list(&mut self, file: &Path, mut files: Option<&mut local::Files>) -> String {
         let Some(dir) = file.parent() else {
             return String::new();
         };
         let names = self.0.entry(dir.to_owned()).or_insert_with(|| {
             let mut names = Vec::new();
             for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
-                for path in files.entries(&folder) {
-                    if is_subtitle(path) {
-                        names.push((normalized(stem(path)), subtitle_language(path)));
-                    }
+                let name = |p: &Path| (normalized(stem(p)), subtitle_language(p));
+                if let Some(files) = files.as_deref_mut() {
+                    names.extend(
+                        files
+                            .entries(&folder)
+                            .iter()
+                            .filter(|p| is_subtitle(p))
+                            .map(|p| name(p)),
+                    );
+                } else {
+                    // Backfill has no scan listing to reuse. Skip parsing
+                    // episode numbers and unrelated filenames in this pass.
+                    names.extend(subtitles_in(&folder).map(|p| name(&p)));
                 }
             }
             names.sort_unstable();
@@ -209,14 +223,19 @@ fn embedded_track(list: &str, prefix: char, ordinal: i64) -> Option<(&str, &str)
 // Old Rust scans stored FFmpeg's implied English in trackList. Keep the
 // existing file key so that migrating a list preserves the detections.
 pub(super) fn needs_headers(path: &Path, key: &str, settings: &HashMap<String, String>) -> bool {
-    container::supported(path) && !settings.contains_key(&format!("trackHeader:{key}"))
+    container::version(path).is_some_and(|version| {
+        settings
+            .get(&format!("trackHeader:{key}"))
+            .map(String::as_str)
+            != Some(version)
+    })
 }
 
 pub(super) fn save_list(db: &Connection, path: &str, key: &str, list: &str) -> Result<()> {
     store::put(db, &format!("trackList:{key}"), list)?;
     store::put(db, &format!("trackLanguageFile:{key}"), path)?;
-    if container::supported(Path::new(path)) {
-        store::put(db, &format!("trackHeader:{key}"), "1")?;
+    if let Some(version) = container::version(Path::new(path)) {
+        store::put(db, &format!("trackHeader:{key}"), version)?;
     }
     Ok(())
 }
@@ -224,7 +243,10 @@ pub(super) fn save_list(db: &Connection, path: &str, key: &str, list: &str) -> R
 // Called only by background workers. A file can be played or opened in
 // Details before the post-startup pass has reached its old cache entry.
 pub(super) fn refresh_headers(db: &mut Connection, path: &Path, key: &str) -> Result<bool> {
-    if !container::supported(path) || store::setting(db, &format!("trackHeader:{key}"))?.is_some() {
+    let Some(version) = container::version(path) else {
+        return Ok(false);
+    };
+    if store::setting(db, &format!("trackHeader:{key}"))?.as_deref() == Some(version) {
         return Ok(false);
     }
     let Some(tags) = container::read(path) else {
@@ -364,13 +386,29 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
             list.push(lang.to_owned());
         }
     };
-    if let Some(key) = file_key(item).or_else(|| {
+    let stamp = file_key(item);
+    let indexed = settings
+        .get(&format!("trackIndex:{}", item.id))
+        .and_then(|s| s.split_once(':'))
+        .filter(|(source, key)| {
+            *source == stamp.as_deref().unwrap_or_default()
+                && settings.get(&format!("trackLanguageFile:{key}")) == Some(&item.path)
+        })
+        .map(|(_, key)| key.to_owned());
+    let key = indexed.or(stamp).or_else(|| {
         settings
             .get(&format!("trackFileByPath:{}", item.path))
             .filter(|s| !s.is_empty())
             .cloned()
-    }) {
-        item.needs_track_headers = needs_headers(Path::new(&item.path), &key, settings);
+    });
+    let sidecars = settings.get(&format!("sidecars:{}", item.id));
+    let path = Path::new(&item.path);
+    item.needs_track_headers = sidecars.is_none()
+        || key.as_ref().map_or_else(
+            || container::version(path).is_some(),
+            |key| needs_headers(path, key, settings),
+        );
+    if let Some(key) = key {
         let ordinals = settings
             .get(&format!("trackOrdinals:{key}"))
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
@@ -415,10 +453,7 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
             }
         }
     }
-    if let Some(sidecars) = settings
-        .get(&format!("sidecars:{}", item.id))
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(sidecars) = sidecars.filter(|v| !v.is_empty()) {
         item.has_subtitles = true;
         for language in sidecars.split(';') {
             append(&mut item.subtitle_languages, language);
