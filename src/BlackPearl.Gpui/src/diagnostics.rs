@@ -165,7 +165,19 @@ fn append(dir: &Path, line: &Value, limit: u64) -> io::Result<()> {
         .read(true)
         .write(true)
         .open(dir.join(".diagnostics.lock"))?;
+    append_with_lock(lock, dir, line, limit)
+}
+
+fn append_with_lock(lock: File, dir: &Path, line: &Value, limit: u64) -> io::Result<()> {
     lock.try_lock().map_err(io::Error::other)?;
+    // On Unix a child spawned during the write can still hold the file
+    // description until exec. Release explicitly before the next message,
+    // including after an I/O failure. Another writer still never blocks us.
+    let result = write_line(dir, line, limit);
+    result.and(lock.unlock())
+}
+
+fn write_line(dir: &Path, line: &Value, limit: u64) -> io::Result<()> {
     let name = |i: usize| {
         if i == 0 {
             dir.join("diagnostics.jsonl")
@@ -195,6 +207,19 @@ fn append(dir: &Path, line: &Value, limit: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn another_descriptor_cannot_extend_a_completed_log_write() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock = File::create(dir.path().join(".diagnostics.lock"))?;
+        // A concurrent fork briefly shares the open file description.
+        let inherited = lock.try_clone()?;
+        append_with_lock(lock, dir.path(), &json!({"n":0}), 12)?;
+        append(dir.path(), &json!({"n":1}), 12)?;
+        drop(inherited);
+        Ok(())
+    }
+
     #[test]
     fn log_rotates_between_complete_lines() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
