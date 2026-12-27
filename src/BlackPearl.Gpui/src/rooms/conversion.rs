@@ -299,8 +299,10 @@ pub(super) struct Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        // Once published, a converter can still be serving viewers while
+        // its replacement starts. Pipe::share stops it at the last detach.
         if let Some(task) = self.task.take() {
+            self.cancel.store(true, Ordering::Release);
             task.abort();
         }
     }

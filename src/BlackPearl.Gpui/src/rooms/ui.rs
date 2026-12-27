@@ -485,7 +485,8 @@ impl Rooms {
                 |d| d.child(self.voice_summary(cx)),
             )
             .when(
-                live && self.state.media.is_some() && (self.streaming() || self.converted()),
+                live && self.state.media.is_some()
+                    && (self.streaming() || self.state.stream.is_some()),
                 |d| {
                     let mut quality = row().flex_wrap();
                     let selected = self.quality();

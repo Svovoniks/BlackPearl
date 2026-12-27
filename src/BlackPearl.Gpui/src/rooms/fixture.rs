@@ -921,6 +921,58 @@ async fn reconnect_reuses_membership_and_paused_media_then_stops_on_rejection() 
 }
 
 #[tokio::test]
+async fn slow_conversion_opens_the_original_after_one_startup_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slow.mkv");
+    std::fs::write(&path, b"fixture video").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(service(listener));
+    let alice = Client::new(&address, true).await;
+    let bob = Client::new(&address, false).await;
+    bob.until(|s| s.host() == Some(ALICE)).await;
+    alice.send(Command::Quality("480p")).await;
+    let start = Instant::now();
+    alice
+        .send(Command::Start(
+            path.to_str().unwrap().into(),
+            "Slow".into(),
+            0,
+        ))
+        .await;
+    let initial = bob.until(|s| s.media.is_some()).await;
+    assert!(initial.stream.as_ref().is_some_and(|s| s.preparing));
+    // Keep changing the selection within the encoder debounce. No external
+    // tools or platform-specific slow files are needed for this case.
+    let mut change = tokio::time::interval(Duration::from_millis(80));
+    let mut quality = "720p";
+    timeout(Duration::from_secs(9), async {
+        loop {
+            tokio::select! {
+                _ = alice.next() => {}
+                _ = change.tick() => {
+                    alice.send(Command::Quality(quality)).await;
+                    quality = if quality == "720p" { "480p" } else { "720p" };
+                }
+                update = bob.next() => match update {
+                    Update::Open { converted, source, .. } => {
+                        assert!(start.elapsed() >= Duration::from_secs(5));
+                        assert!(!converted);
+                        assert!(source.ends_with("video.mkv"));
+                        break;
+                    }
+                    Update::Stop => panic!("stopped while waiting for conversion"),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("each change restarted the startup wait");
+    fixture.abort();
+}
+
+#[tokio::test]
 async fn converted_video_and_sidecar_over_loopback() {
     // Smaller FFmpeg distributions may lack libass or a software encoder.
     let Ok(tool) = conversion::ffmpeg() else {
@@ -1009,8 +1061,14 @@ async fn converted_video_and_sidecar_over_loopback() {
         );
         alice.send(Command::Quality("480p")).await;
         let progress = loop {
-            if let Update::Buffer(progress) = bob.next().await {
-                break progress;
+            match bob.next().await {
+                // WPF closes the original and reports buffering on this notice.
+                Update::State(_, state, _) => assert!(
+                    !state.stream.is_some_and(|stream| stream.preparing),
+                    "a quality change must not tell viewers to stop the original"
+                ),
+                Update::Buffer(progress) => break progress,
+                _ => {}
             }
         };
         // The paused guest needs the probe piece and the exact pause
@@ -1022,9 +1080,11 @@ async fn converted_video_and_sidecar_over_loopback() {
                 position_ms: start,
                 playing,
                 prepared,
+                converted,
                 ..
             } = bob.next().await
             {
+                assert!(converted);
                 assert!(prepared.is_some());
                 assert_eq!((start, playing), (4250, false));
                 break source;
@@ -1139,7 +1199,16 @@ async fn converted_video_and_sidecar_over_loopback() {
                 .unwrap()[..],
             text
         );
-        assert!(bob.opened().await.ends_with("video.avi"));
+        loop {
+            if let Update::Open {
+                source, converted, ..
+            } = bob.next().await
+            {
+                assert!(!converted);
+                assert!(source.ends_with("video.avi"));
+                break;
+            }
+        }
         fixture.abort();
     })
     .await

@@ -520,6 +520,9 @@ impl Bridge {
     pub fn progress(&self) -> Arc<Progress> {
         self.resources.progress.clone()
     }
+    pub fn converted(&self) -> bool {
+        self.resources.stream.is_some()
+    }
     pub fn matches(&self, media: &Media, stream: Option<&Stream>) -> bool {
         self.resources.media.id == media.id && self.resources.stream.as_ref() == stream
     }

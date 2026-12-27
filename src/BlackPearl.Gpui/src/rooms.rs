@@ -113,6 +113,7 @@ pub struct Rooms {
     guest_rate: Option<i64>,
     offer: conversion::Offer,
     player_ready: bool,
+    playing_converted: bool,
     duration_ms: i64,
     notices: notices::Notices,
     buffer: Option<std::sync::Arc<cache::Progress>>,
@@ -279,6 +280,7 @@ impl Rooms {
             queue_edits: vec![],
             assets: vec![],
             player_ready: false,
+            playing_converted: false,
             duration_ms: 0,
             notices: Default::default(),
             buffer: None,
@@ -462,7 +464,9 @@ impl Rooms {
         cx.notify();
     }
     pub fn converted(&self) -> bool {
-        !self.streaming() && self.state.stream.is_some()
+        // A stream offer can precede the actual decoder switch by several
+        // seconds, or be skipped entirely near the end of the file.
+        !self.streaming() && self.playing_converted
     }
     pub fn can_change_tracks(&self) -> bool {
         self.can_control() && !self.converted() && (!self.connected() || self.state.media.is_some())
@@ -730,6 +734,7 @@ impl Rooms {
             cx.emit(RoomEvent::Stop);
         }
         self.player_ready = false;
+        self.playing_converted = false;
         self.seek_task = None;
         self.resume_task = None;
         self.duration_ms = 0;
@@ -1254,7 +1259,9 @@ impl Rooms {
                 playing,
                 prepared,
                 streaming,
+                converted,
             } => {
+                self.playing_converted = converted;
                 // Open precedes State on a role change. The player needs the
                 // current role now to build its own album/episode/queue controls.
                 if let Some(me) = self.joined.as_mut() {
@@ -1338,6 +1345,7 @@ impl Rooms {
                 self.buffer = None;
                 self.assets.clear();
                 self.player_ready = false;
+                self.playing_converted = false;
                 self.duration_ms = 0;
                 self.seek_task = None;
                 self.resume_task = None;

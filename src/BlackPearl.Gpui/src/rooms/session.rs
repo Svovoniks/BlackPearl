@@ -286,6 +286,7 @@ pub(super) enum Update {
         playing: bool,
         prepared: Option<SwitchLead>,
         streaming: bool,
+        converted: bool,
     },
     Stop,
     Status(String),
@@ -326,6 +327,7 @@ pub(super) async fn run(
         queues: Default::default(),
         catalog: Default::default(),
         conversion: None,
+        prepare_until: Instant::now(),
         recovery: None,
         last_discovery: Instant::now(),
         restore: None,
@@ -378,6 +380,13 @@ pub(super) async fn run(
                 let (socket, me, roster)=result?;
                 session.reconnected(socket, me, roster).await?;
             },
+            // Let guests start on the file if the encoder or subtitle extraction
+            // is slow. The same job can still offer a smooth switch later.
+            _=tokio::time::sleep_until(session.prepare_until.into()),
+                if session.me.host && session.host.state.stream.as_ref().is_some_and(|s| s.preparing)=>{
+                session.host.state.stream = None;
+                session.publish().await?;
+            },
             result=async {session.conversion.as_mut().unwrap().task.as_mut().unwrap().await},
                 if session.me.host && session.conversion.as_ref().is_some_and(|job|job.task.is_some())=>{
                 session.conversion.as_mut().unwrap().task=None;
@@ -396,7 +405,7 @@ pub(super) async fn run(
                     &session.clock,
                     &session.lead,
                 ).await
-            }, if session.switch.is_some()=>{
+            }, if session.switch.as_ref().is_some_and(|s| s.matches_tracks(session.state.tracks.as_ref()))=>{
                 session.bridge = Some(session.switch.take().unwrap().bridge);
                 let playback = session.state.playback.as_ref().unwrap();
                 session.open_media(
@@ -432,6 +441,7 @@ pub(super) struct Session {
     pub(super) queues: queues::Queues,
     pub(super) catalog: Catalog,
     conversion: Option<conversion::Job>,
+    prepare_until: Instant,
     recovery: Option<Recovery>,
     last_discovery: Instant,
     restore: Option<Restore>,
@@ -579,7 +589,14 @@ impl Session {
             Command::Quality(quality) => {
                 // Selecting a conversion that failed is an explicit retry.
                 // Keep the saved preference for later videos in the meantime.
-                if self.me.host && quality != "original" && self.host.state.stream.is_none() {
+                if self.me.host
+                    && quality != "original"
+                    && self.host.state.stream.is_none()
+                    && self
+                        .conversion
+                        .as_ref()
+                        .is_some_and(|job| job.task.is_none())
+                {
                     self.conversion = None;
                 }
                 self.entry.quality = quality;
@@ -715,6 +732,11 @@ impl Session {
         if let Some((file, position, _)) = self.pending.take() {
             self.host
                 .selected(file.media.clone(), position, self.clock.now());
+            // Only a new video can ask viewers to wait. Legacy guests stop
+            // the decoder and report buffering on a preparing offer.
+            self.host.state.stream =
+                conversion::Selection::new(&file, self.entry.quality, None).preparing();
+            self.prepare_until = Instant::now() + Duration::from_secs(5);
             self.local = Some(file);
         }
     }
@@ -1119,15 +1141,19 @@ impl Session {
                 .as_ref()
                 .is_some_and(|job| job.selection == wanted)
             {
-                Arc::make_mut(local).converter = None;
-                self.host.state.stream = wanted.preparing();
-                self.conversion = Some(conversion::Job::start(wanted, local.clone()));
-                let note = self
-                    .host
-                    .state
-                    .stream
+                // Keep serving the current source while preparing a new
+                // quality or track mix. A track change never extends startup.
+                let preparing = wanted.preparing();
+                let note = preparing
                     .as_ref()
                     .map(|_| "Preparing the converted video…".to_owned());
+                if preparing.is_none() {
+                    Arc::make_mut(local).converter = None;
+                    self.host.state.stream = None;
+                } else if self.host.state.stream.as_ref().is_some_and(|s| s.preparing) {
+                    self.host.state.stream = preparing;
+                }
+                self.conversion = Some(conversion::Job::start(wanted, local.clone()));
                 self.update(Update::Quality(u32::MAX, note, false)).await?;
             }
         }
@@ -1218,7 +1244,7 @@ impl Session {
                             .as_ref()
                             .is_some_and(|b| b.matches(media, None) && b.ready())
                     {
-                        self.switch = Some(Switch::new(bridge));
+                        self.switch = Some(Switch::new(bridge, state.tracks.clone()));
                         open = false;
                     } else {
                         self.bridge = Some(bridge);
@@ -1270,6 +1296,7 @@ impl Session {
             playing,
             prepared,
             streaming: self.me.host,
+            converted: self.bridge.as_ref().is_some_and(Bridge::converted),
         })
         .await
     }

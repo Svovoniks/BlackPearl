@@ -194,6 +194,7 @@ impl Rooms {
                             approved: true,
                             ..Default::default()
                         });
+                        self.playing_converted = true;
                         self.state.stream = Some(protocol::Stream {
                             id: "test-stream".into(),
                             media_id: "test-video".into(),

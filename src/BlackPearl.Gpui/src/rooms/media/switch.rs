@@ -2,7 +2,7 @@
 //! The session polls this alongside the control channel, so a changed offer can
 //! drop the bridge and its pending reads, and a seek can change the target.
 use super::*;
-use crate::rooms::protocol::{Clock, Playback};
+use crate::rooms::protocol::{Clock, Playback, Track, Tracks};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
@@ -64,6 +64,7 @@ impl Target {
 
 pub(in crate::rooms) struct Switch {
     pub bridge: Bridge,
+    tracks: Option<Tracks>,
     started: Instant,
     revision: i64,
     skipped: bool,
@@ -73,9 +74,10 @@ pub(in crate::rooms) struct Switch {
 }
 
 impl Switch {
-    pub fn new(bridge: Bridge) -> Self {
+    pub fn new(bridge: Bridge, tracks: Option<Tracks>) -> Self {
         Self {
             bridge,
+            tracks,
             started: Instant::now(),
             revision: 0,
             skipped: false,
@@ -83,6 +85,19 @@ impl Switch {
             fetching: JoinSet::new(),
             fetched: Default::default(),
         }
+    }
+
+    // The host can keep the previous mix available to existing viewers
+    // while it prepares the replacement. Do not switch off a working file
+    // onto segments with stale audio or burnt-in captions.
+    pub fn matches_tracks(&self, tracks: Option<&Tracks>) -> bool {
+        fn mix(tracks: Option<&Tracks>) -> (Option<&Track>, Option<&Track>) {
+            (
+                tracks.and_then(|t| t.audio.as_ref()),
+                tracks.and_then(|t| t.subtitles.as_ref()),
+            )
+        }
+        mix(self.tracks.as_ref()) == mix(tracks)
     }
 
     // Some is a warmed-up start time. None reverts to a normal open (the
@@ -237,7 +252,22 @@ mod tests {
         let next = Bridge::new(media, Some(stream.clone()), pipe, store.clone())
             .await
             .unwrap();
-        let mut switch = Switch::new(next);
+        let mut switch = Switch::new(next, None);
+        let mut tracks = Tracks {
+            revision: 2,
+            ..Default::default()
+        };
+        assert!(switch.matches_tracks(Some(&tracks)));
+        tracks.subtitles = Some(Track {
+            index: 0,
+            asset_id: Some("french".into()),
+        });
+        assert!(!switch.matches_tracks(Some(&tracks)));
+        switch.tracks = Some(tracks.clone());
+        tracks.revision += 1;
+        assert!(switch.matches_tracks(Some(&tracks)));
+        tracks.audio = Some(Default::default());
+        assert!(!switch.matches_tracks(Some(&tracks)));
         let mut playback = Playback {
             playing: true,
             position_ms: 5500,
