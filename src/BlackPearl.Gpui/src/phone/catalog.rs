@@ -46,16 +46,39 @@ pub(super) fn request(host: &Host, phone: &str, msg: &Value) -> Option<Value> {
     request_for(host, phone, msg, None)
 }
 
+#[cfg(test)]
 pub(super) fn request_for(
     host: &Host,
     phone: &str,
     msg: &Value,
     tv_session: Option<&str>,
 ) -> Option<Value> {
+    queued(
+        host,
+        phone,
+        msg,
+        tv_session,
+        &host
+            .media
+            .accept(phone, msg["type"].as_str().unwrap_or_default()),
+    )
+}
+
+fn replaced() -> Value {
+    error("replaced", "The phone asked for another video.")
+}
+
+pub(super) fn queued(
+    host: &Host,
+    phone: &str,
+    msg: &Value,
+    tv_session: Option<&str>,
+    watch: &media::Watch,
+) -> Option<Value> {
     if host.stopped.load(Ordering::Acquire) {
         return None;
     }
-    let mut response = match handle(host, phone, msg, tv_session) {
+    let mut response = match handle(host, phone, msg, tv_session, watch) {
         Ok(value) => value?,
         Err(_) if matches!(msg["type"].as_str(), Some("progress" | "stream-stop")) => return None,
         Err(_) => error("failed", "The PC couldn't do that. Try again."),
@@ -94,7 +117,11 @@ fn handle(
     phone: &str,
     msg: &Value,
     tv_session: Option<&str>,
+    watch: &media::Watch,
 ) -> Result<Option<Value>> {
+    if watch.replaced() {
+        return Ok(Some(replaced()));
+    }
     let kind = msg["type"].as_str().unwrap_or_default();
     if tv_session.is_some_and(|s| !host.tv.allowed(phone, s, msg)) {
         return Ok(Some(error(
@@ -103,7 +130,7 @@ fn handle(
         )));
     }
     if kind == "stream-stop" {
-        host.media.stop(phone);
+        host.media.end_stream(phone);
         return Ok(None);
     }
     if kind == "progress" {
@@ -171,7 +198,7 @@ fn handle(
         return Ok(Some(missing()));
     }
     let result = match kind {
-        "play" | "watch" => ctx.stream(phone, index, msg, tv_session)?,
+        "play" | "watch" => ctx.stream(phone, index, msg, tv_session, watch)?,
         "hide-continue" => {
             let Some(hidden) = msg.get("hidden").map_or(Some(true), Value::as_bool) else {
                 return Ok(Some(invalid()));
@@ -655,7 +682,11 @@ impl Listing<'_> {
         index: usize,
         msg: &Value,
         tv_session: Option<&str>,
+        watch: &media::Watch,
     ) -> Result<Value> {
+        if watch.replaced() {
+            return Ok(replaced());
+        }
         let m = &self.db.items[index];
         if tv_session.is_some() && m.is_music() {
             return Ok(error("unsupported", "TV playback requires a video."));
@@ -721,7 +752,7 @@ impl Listing<'_> {
                     "The PC isn't ready. Ask again in a moment.",
                 ));
             }
-            self.host.media.stop(phone);
+            self.host.media.end_stream(phone);
             return Ok(done());
         }
         let playable_step = |i: usize, place: Option<usize>| {
@@ -813,8 +844,18 @@ impl Listing<'_> {
             "length":metadata.len(),"extension":extension,"quality":"original","qualities":["original"],"note":note,
             "convertible":false,"previous":previous,"next":next,"first":first,"tracks":tracks,"queue":queue,
             "width":if sized{m.file_video_width}else{None},"height":if sized{m.file_video_height}else{None}});
-        let conversion =
-            convert::Conversion::plan(m, metadata.len(), msg, &mut reply, tv_session.is_some());
+        let conversion = convert::Conversion::plan(
+            &self.host.db,
+            m,
+            metadata.len(),
+            msg,
+            &mut reply,
+            tv_session.is_some(),
+            watch,
+        );
+        if watch.replaced() || self.host.stopped.load(Ordering::Acquire) {
+            return Ok(replaced());
+        }
         if let Some(session) = tv_session {
             // TV clients understand HLS pieces only. Never fall back to
             // sending a raw file, even on the home network.
@@ -828,46 +869,75 @@ impl Listing<'_> {
                 return Ok(missing());
             }
         }
-        self.host
+        if self
+            .host
             .media
-            .start(phone, m, file, conversion, desktop_rewatch);
-        Ok(reply)
+            .start(phone, m, file, conversion, desktop_rewatch, watch)
+        {
+            Ok(reply)
+        } else {
+            Ok(replaced())
+        }
     }
 }
 
-fn preferences(db: &Library) -> Result<Value> {
-    let codes = |key| -> Result<Vec<String>> {
-        Ok(db
-            .setting(key)?
-            .unwrap_or_default()
-            .split(',')
+pub(super) fn preferences(db: &Library) -> Result<Value> {
+    use crate::library::language;
+
+    fn codes(text: &str, subtitles: bool) -> Option<Vec<&'static str>> {
+        let mut result = Vec::new();
+        for value in text
+            .split([',', ';', '\r', '\n'])
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 8)
-            .map(str::to_lowercase)
-            .take(32)
-            .collect())
-    };
-    let rules: Vec<Value> =
-        serde_json::from_str(&db.setting("subtitleLanguageRules")?.unwrap_or_default())
-            .unwrap_or_default();
-    let rules: Vec<_> = rules
-        .iter()
-        .filter_map(|rule| {
-            let audio = rule["audioLanguage"].as_str().filter(|s| s.len() <= 8)?;
-            let languages: Vec<_> = rule["languages"]
+            .filter(|s| !s.is_empty())
+        {
+            let code = if subtitles && value.eq_ignore_ascii_case("off") {
+                "off"
+            } else {
+                language(value)?
+            };
+            if !result.contains(&code) {
+                result.push(code);
+                if result.len() == 32 {
+                    break;
+                }
+            }
+        }
+        Some(result)
+    }
+
+    fn rules(text: &str) -> Option<Vec<Value>> {
+        let saved: Vec<Value> = serde_json::from_str(text).ok()?;
+        let mut rules = Vec::<Value>::new();
+        for rule in saved.iter().take(32) {
+            let audio = language(
+                rule.get("audioLanguage")
+                    .or_else(|| rule.get("AudioLanguage"))?
+                    .as_str()?,
+            )?;
+            if rules.iter().any(|r| r["audio"] == audio) {
+                return None;
+            }
+            let list = rule
+                .get("languages")
+                .or_else(|| rule.get("Languages"))?
                 .as_array()?
                 .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| s.len() <= 8)
-                .take(32)
-                .collect();
-            Some(json!({"audio":audio,"languages":languages}))
-        })
-        .take(32)
-        .collect();
-    Ok(
-        json!({"audio":codes("audioLanguages")?,"subtitles":codes("subtitleLanguages")?,"rules":rules}),
-    )
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()?;
+            let languages = codes(&list.join(","), true)?;
+            rules.push(json!({"audio":audio,"languages":languages}));
+        }
+        Some(rules)
+    }
+
+    let audio =
+        codes(&db.setting("audioLanguages")?.unwrap_or_default(), false).unwrap_or_default();
+    let subtitles =
+        codes(&db.setting("subtitleLanguages")?.unwrap_or_default(), true).unwrap_or_default();
+    let rules =
+        rules(&db.setting("subtitleLanguageRules")?.unwrap_or_default()).unwrap_or_default();
+    Ok(json!({"audio":audio,"subtitles":subtitles,"rules":rules}))
 }
 
 fn page_of<T>(page: usize, location: &str, items: &[T], entry: impl FnMut(&T) -> Value) -> Value {

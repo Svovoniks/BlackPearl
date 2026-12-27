@@ -111,10 +111,12 @@ impl Probe {
             } else if line.contains(": Audio: ") {
                 p.audio += 1;
             } else if let Some((_, codec)) = line.split_once(": Subtitle: ") {
-                p.images.push(matches!(
-                    codec.split_ascii_whitespace().next(),
-                    Some("hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub")
-                ));
+                p.images.push(
+                    codec
+                        .split_ascii_whitespace()
+                        .next()
+                        .is_some_and(crate::media_tools::image_subtitle),
+                );
             } else if (line.contains(": Attachment: ttf") || line.contains(": Attachment: otf"))
                 && let Some(index) = line
                     .split("#0:")
@@ -335,17 +337,14 @@ impl Prepared {
             return Ok(());
         };
         let dir = tempfile::Builder::new().prefix("bp-stream-").tempdir()?;
-        let mut graph = format!("[0:V:0]scale=-2:{}:flags=bicubic", stream.height);
-        if probe.hdr {
-            graph.push_str(",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv");
-        }
+        use crate::media_tools::DrawSubtitle;
+        let mut subtitle = None;
         if let Some(track) = &wanted.subtitles
             && track.index >= 0
         {
             let index = track.index as usize;
             if track.asset_id.is_none() && probe.images.get(index) == Some(&true) {
-                let factor = stream.height as f64 / probe.height as f64;
-                graph.push_str(&format!("[v];[0:s:{index}]scale=iw*{factor}:ih*{factor}[s];[v][s]overlay=(W-w)/2:(H-h)/2:eof_action=pass"));
+                subtitle = Some(DrawSubtitle::Image(index));
             } else {
                 // Use constant filter filenames. User paths only occur as
                 // input arguments, never inside FFmpeg's filter language.
@@ -372,7 +371,9 @@ impl Prepared {
                     )?,
                     "Could not convert the selected subtitles."
                 );
-                graph.push_str(",subtitles=filename=subtitle.ass");
+                subtitle = Some(DrawSubtitle::Text {
+                    fonts: !probe.fonts.is_empty(),
+                });
                 if !probe.fonts.is_empty() {
                     let fonts = dir.path().join("fonts");
                     fs::create_dir(&fonts)?;
@@ -386,12 +387,16 @@ impl Prepared {
                         &cancel,
                         30,
                     )?;
-                    graph.push_str(":fontsdir=fonts");
                 }
             }
         }
-        graph
-            .push_str(",scale=trunc(ih*dar/2+0.5)*2:ih:flags=bicubic,setsar=1,format=yuv420p[out]");
+        let graph = crate::media_tools::video_filter(
+            None,
+            probe.height,
+            stream.height,
+            probe.hdr,
+            subtitle,
+        );
         let audio = usize::try_from(wanted.audio.unwrap_or(0))
             .ok()
             .filter(|_| probe.audio > 0)

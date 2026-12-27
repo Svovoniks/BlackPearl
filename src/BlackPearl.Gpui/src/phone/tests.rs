@@ -2,6 +2,9 @@
 //! protocol's test vectors, and every database is created in a tempdir.
 use super::{protocol::*, *};
 
+mod languages;
+mod subtitles;
+
 struct Fixture {
     root: tempfile::TempDir,
     host: Host,
@@ -32,6 +35,37 @@ impl Fixture {
             duration_seconds: Some(1200),
             ..Default::default()
         })
+    }
+    fn ffmpeg(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = crate::media_tools::command("ffmpeg")
+            .current_dir(self.root.path())
+            .args(["-nostdin", "-v", "error"])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    }
+    fn video(&self, args: &[&str]) -> Result<u64> {
+        self.ffmpeg(args)?;
+        let name = *args.last().unwrap();
+        let path = self.root.path().join(name);
+        self.host.db.save(&MediaItem {
+            id: name.into(),
+            path: path.to_string_lossy().into_owned(),
+            title: "Local Movie".into(),
+            ..Default::default()
+        })?;
+        Ok(path.metadata()?.len())
+    }
+    fn watch(&self, client: &str, msg: Value) -> Value {
+        let session = (client == "tv").then_some("first");
+        let stream = catalog::request_for(&self.host, client, &msg, session).unwrap();
+        assert_eq!(stream["kind"], "hls", "{client}: {stream}");
+        stream
     }
     fn save_film_copies(&self) -> Result<()> {
         for id in ["HD", "UHD"] {
@@ -1213,6 +1247,101 @@ fn tv_cannot_fall_back_to_files_take_over_the_pc_or_write_unrelated_progress() -
     ask(json!({"type":"progress","id":"invalid","positionMs":18000,"ended":true}));
     assert!(f.host.db.setting("watched:invalid")?.is_none());
     assert!(f.host.db.setting("position:invalid")?.is_none());
+    Ok(())
+}
+
+fn has_conversion_tools(features: &[(&str, &str)]) -> Result<bool> {
+    if ["ffmpeg", "ffprobe"]
+        .iter()
+        .any(|tool| crate::media_tools::location(tool).is_none())
+    {
+        return Ok(false);
+    }
+    for &(list, name) in std::iter::once(&("-encoders", "libx264")).chain(features) {
+        let output = crate::media_tools::command("ffmpeg")
+            .args(["-hide_banner", list])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(name))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn small_xvid_converted_anyway_or_for_tv_stays_close_to_the_file_size() -> Result<()> {
+    if !has_conversion_tools(&[("-encoders", "libmp3lame")])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    // Leave room in the second piece for MP3 padding. The source is smaller
+    // than 480p, even with the XviD encoder's B-frames and AVI overhead.
+    let size = f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x480:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000",
+        "-t",
+        "7.8",
+        "-c:v",
+        "mpeg4",
+        "-threads",
+        "1",
+        "-vtag",
+        "XVID",
+        "-bf",
+        "2",
+        "-b:v",
+        "640k",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "96k",
+        "-ac",
+        "1",
+        "small.avi",
+    ])?;
+    let mut request = json!({"type":"watch","id":"small.avi","quality":"480p"});
+    let original = f.ask(request.clone());
+    assert_eq!(original["kind"], "file");
+    assert_eq!(original["convertible"], true);
+
+    let _out = f.host.test_tv("tv", "first");
+    for client in ["device", "tv"] {
+        request["convertAnyway"] = json!(client == "device");
+        let stream = f.watch(client, request.clone());
+        assert_eq!(stream["audioTrack"], 0);
+        assert_eq!(stream["segments"], 2);
+        let id = stream["streamId"].as_str().unwrap();
+        let mut total = 0;
+        for i in 0..2 {
+            let (length, bytes) = f
+                .host
+                .media
+                .read(client, &format!("stream/{id}/{i}"), 0, 188)
+                .unwrap();
+            assert_eq!(bytes.len(), 188);
+            total += length;
+        }
+        // Allow for AAC and MPEG-TS overhead, as in the desktop phone check.
+        eprintln!("{client} sent {total} bytes for a {size}-byte XviD file");
+        assert!(
+            total * 2 < size * 3,
+            "{client} sent {total} bytes for a {size}-byte file"
+        );
+    }
     Ok(())
 }
 

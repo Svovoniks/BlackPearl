@@ -20,20 +20,52 @@ struct Stream {
     disconnected: Option<Instant>,
 }
 
+/// Created as soon as a watch is accepted, before it enters the serial
+/// worker. A queued replacement can interrupt probing or font extraction.
+#[derive(Clone, Default)]
+pub(super) struct Watch(Option<Arc<AtomicBool>>);
+
+impl Watch {
+    pub fn replaced(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Resources {
+    preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
     streams: Mutex<HashMap<String, Stream>>,
     art: Mutex<HashMap<String, PathBuf>>,
     images: Mutex<HashMap<String, Arc<Vec<u8>>>>,
 }
 
 impl Resources {
+    pub fn accept(&self, id: &str, kind: &str) -> Watch {
+        if !matches!(kind, "watch" | "stream-stop" | "play") {
+            return Watch::default();
+        }
+        let mut pending = self.preparing.lock().unwrap();
+        if let Some(old) = pending.remove(id) {
+            old.store(true, Ordering::Release);
+        }
+        if kind == "watch" {
+            let token = Arc::new(AtomicBool::new(false));
+            pending.insert(id.to_owned(), token.clone());
+            Watch(Some(token))
+        } else {
+            Watch::default()
+        }
+    }
     pub fn connected(&self, id: &str) {
+        self.accept(id, "stream-stop");
         if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
             stream.disconnected = None;
         }
     }
     pub fn disconnected(&self, id: &str) {
+        self.accept(id, "stream-stop");
         if let Some(stream) = self.streams.lock().unwrap().get_mut(id) {
             stream.disconnected = Some(Instant::now());
         }
@@ -45,6 +77,12 @@ impl Resources {
         });
     }
     pub fn stop(&self, id: &str) {
+        self.accept(id, "stream-stop");
+        self.end_stream(id);
+    }
+    // Requests in the serial queue already cancelled the previous watch on
+    // receipt. Do not also cancel a later watch waiting behind the stop.
+    pub fn end_stream(&self, id: &str) {
         self.streams.lock().unwrap().remove(id);
     }
     pub fn start(
@@ -54,7 +92,13 @@ impl Resources {
         file: File,
         conversion: Option<convert::Conversion>,
         desktop_rewatch: Option<bool>,
-    ) {
+        watch: &Watch,
+    ) -> bool {
+        // Serialize the last validity check and publication with acceptance.
+        let _pending = self.preparing.lock().unwrap();
+        if watch.replaced() {
+            return false;
+        }
         let mut streams = self.streams.lock().unwrap();
         // Takeover continues the PC's viewing. A quality change or reconnect
         // continues the phone's viewing. Only a new viewing uses today's mark.
@@ -74,6 +118,7 @@ impl Resources {
                 disconnected: None,
             },
         );
+        true
     }
     // Phone progress may outlive playback. A TV can only update the
     // exact conversion it is currently watching, even on a rewatch.

@@ -1,7 +1,10 @@
 //! On-demand MPEG-TS pieces for BlackPearl Mobile. Inputs and stream indexes
 //! come from the selected local library file and its probe, never the phone.
 //! Each piece has its own keyframe, a 4 s clock and the desktop's +10 s origin.
+mod languages;
+
 use super::*;
+use crate::media_tools::{self, DrawSubtitle, image_subtitle};
 use std::{
     collections::VecDeque,
     io::{Read, Seek},
@@ -27,7 +30,10 @@ fn tool(name: &str) -> Command {
 
 // Avoid a blocked pipe on large frames. The scratch file has no persistent
 // path and the child is reaped on both timeout and oversized output.
-fn run(cmd: &mut Command, seconds: u64, cap: u64) -> Option<Vec<u8>> {
+fn run(cmd: &mut Command, seconds: u64, cap: u64, watch: &media::Watch) -> Option<Vec<u8>> {
+    if watch.replaced() {
+        return None;
+    }
     let mut out = tempfile::tempfile().ok()?;
     let mut child = cmd.stdout(out.try_clone().ok()?).spawn().ok()?;
     let start = Instant::now();
@@ -35,7 +41,8 @@ fn run(cmd: &mut Command, seconds: u64, cap: u64) -> Option<Vec<u8>> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(None)
-                if start.elapsed() < Duration::from_secs(seconds)
+                if !watch.replaced()
+                    && start.elapsed() < Duration::from_secs(seconds)
                     && out.metadata().is_ok_and(|m| m.len() <= cap) =>
             {
                 std::thread::sleep(Duration::from_millis(15));
@@ -61,6 +68,7 @@ static ENCODER: LazyLock<bool> = LazyLock::new(|| {
         tool("ffmpeg").args(["-hide_banner", "-encoders"]),
         3,
         1024 * 1024,
+        &media::Watch::default(),
     )
     .is_some_and(|s| {
         String::from_utf8_lossy(&s)
@@ -73,7 +81,7 @@ struct Track {
     stream: u64,
     label: Value,
 }
-fn tracks(probe: &Value, kind: &str) -> Vec<Track> {
+fn tracks(probe: &Value, kind: &str, fonts: bool) -> Vec<Track> {
     let mut result = Vec::new();
     for stream in probe["streams"]
         .as_array()
@@ -86,14 +94,10 @@ fn tracks(probe: &Value, kind: &str) -> Vec<Track> {
             continue;
         };
         let codec = stream["codec_name"].as_str().unwrap_or_default();
-        if kind == "subtitle"
-            && !matches!(
-                codec,
-                "subrip" | "ass" | "ssa" | "mov_text" | "webvtt" | "text"
-            )
-        {
-            continue;
-        }
+        // Never filter a stream out of the list. The wire index, FFmpeg's
+        // subtitle ordinal and the desktop's saved detections must agree.
+        let burn = kind == "subtitle"
+            && (image_subtitle(codec) || (fonts && matches!(codec, "ass" | "ssa")));
         let language = stream["tags"]["language"]
             .as_str()
             .filter(|s| s.len() <= 16 && *s != "und");
@@ -102,7 +106,7 @@ fn tracks(probe: &Value, kind: &str) -> Vec<Track> {
             .map(|s| s.chars().take(100).collect::<String>());
         let label = json!({"index":result.len(),"language":language,"title":title,"codec":codec,
             "layout":stream["channel_layout"],"default":stream["disposition"]["default"]==1,
-            "forced":stream["disposition"]["forced"]==1,"burn":false});
+            "forced":stream["disposition"]["forced"]==1,"burn":burn});
         result.push(Track {
             stream: index,
             label,
@@ -111,57 +115,57 @@ fn tracks(probe: &Value, kind: &str) -> Vec<Track> {
     result
 }
 
-fn language(value: &Value) -> Option<&str> {
-    let code = value.as_str()?.split(['-', '_']).next()?;
-    isolang::Language::from_639_3(code)
-        .and_then(|lang| lang.to_639_1())
-        .or(Some(code))
-}
-
-fn choose(tracks: &[Track], msg: &Value, key: &str, prefs: &Value) -> Option<usize> {
-    if let Some(index) = msg[key].as_i64() {
-        if index == -1 && key == "subtitle" {
-            return None;
-        }
-        if (0..tracks.len() as i64).contains(&index) {
-            return Some(index as usize);
-        }
+// Extract the selected styled track and its fonts once, before serving
+// pieces. Attachment names from the container never become file paths.
+fn prepare_text(
+    path: &std::path::Path,
+    fonts: &[&Value],
+    track: &Track,
+    watch: &media::Watch,
+) -> Option<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("bp-subtitles-")
+        .tempdir()
+        .ok()?;
+    std::fs::create_dir(dir.path().join("fonts")).ok()?;
+    let mut cmd = tool("ffmpeg");
+    cmd.current_dir(dir.path()).args([
+        "-nostdin",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        FORMATS,
+        "-copyts",
+    ]);
+    let mut remaining = 64 * 1024 * 1024_u64;
+    for font in fonts.iter().take(64) {
+        let index = font["index"].as_u64()?;
+        remaining = remaining.checked_sub(font["extradata_size"].as_u64()?)?;
+        cmd.args([
+            format!("-dump_attachment:{index}"),
+            format!("fonts/font{index}"),
+        ]);
     }
-    let hinted = language(&msg[format!("{key}Language")]);
-    let title = &msg[format!("{key}Title")];
-    let by_lang = |code: &str| {
-        tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| {
-                language(&track.label["language"]).is_some_and(|s| s.eq_ignore_ascii_case(code))
-            })
-            .min_by_key(|(_, track)| &track.label["title"] != title)
-            .map(|(i, _)| i)
-    };
-    if let Some(i) = hinted.and_then(by_lang) {
-        return Some(i);
-    }
-    for pref in prefs.as_array().into_iter().flatten().filter_map(language) {
-        if pref == "off" && key == "subtitle" {
-            return None;
-        }
-        if let Some(i) = by_lang(pref) {
-            return Some(i);
-        }
-    }
-    tracks
-        .iter()
-        .position(|t| t.label["default"] == true)
-        .or_else(|| (key == "audio" && !tracks.is_empty()).then_some(0))
+    cmd.arg("-i").arg(path).args([
+        "-map",
+        &format!("0:{}", track.stream),
+        "-c:s",
+        "copy",
+        "-f",
+        "ass",
+        "pipe:1",
+    ]);
+    let ass = run(&mut cmd, 25, 16 * 1024 * 1024, watch)?;
+    std::fs::write(dir.path().join("subtitle.ass"), ass).ok()?;
+    Some(dir)
 }
 
 pub(super) struct Conversion {
     pub(super) id: String,
     path: PathBuf,
-    height: u32,
+    graph: String,
+    directory: Option<tempfile::TempDir>,
     kbps: u32,
-    video: u64,
     audio: Option<u64>,
     subtitles: Vec<Track>,
     segments: u64,
@@ -171,19 +175,21 @@ pub(super) struct Conversion {
 
 impl Conversion {
     pub fn plan(
+        library: &Library,
         m: &MediaItem,
         len: u64,
         msg: &Value,
         reply: &mut Value,
         television: bool,
+        watch: &media::Watch,
     ) -> Option<Self> {
-        if len < 512 || m.is_music() || !*ENCODER {
+        if watch.replaced() || len < 512 || m.is_music() || !*ENCODER {
             return None;
         }
         let probe:Value=serde_json::from_slice(&run(tool("ffprobe").args([
             "-protocol_whitelist","file","-format_whitelist",FORMATS,"-probesize","3000000","-analyzeduration","3000000",
-            "-of","json","-show_entries","format=duration:stream=index,codec_type,width,height,codec_name,channel_layout:stream_tags=language,title:stream_disposition=default,forced,attached_pic","-i"
-        ]).arg(&m.path),3,1024*1024)?).ok()?;
+            "-of","json","-show_entries","format=duration:stream=index,codec_type,width,height,codec_name,channel_layout,color_transfer,extradata_size:stream_tags=language,title:stream_disposition=default,forced,attached_pic","-i"
+        ]).arg(&m.path),3,1024*1024,watch)?).ok()?;
         let video = probe["streams"]
             .as_array()?
             .iter()
@@ -224,40 +230,61 @@ impl Conversion {
         let &(quality, h, kbps) = QUALITIES
             .iter()
             .find(|(q, h, _)| *h <= requested && qualities.contains(q))?;
-        if !television
-            && len.saturating_mul(8) / duration <= u64::from(kbps + 160)
-            && msg["convertAnyway"] != true
-        {
+        let file_kbps = len.saturating_mul(8) / duration;
+        if !television && file_kbps <= u64::from(kbps + 160) && msg["convertAnyway"] != true {
             reply["convertible"] = json!(true);
             reply["note"] = json!("The original file is already smaller than this conversion.");
             return None;
         }
-        let audio = tracks(&probe, "audio");
-        let subtitles = tracks(&probe, "subtitle");
-        let prefs = &reply["tracks"];
-        let chosen = choose(&audio, msg, "audio", &prefs["audio"]);
-        let rule = chosen
-            .and_then(|i| language(&audio[i].label["language"]))
-            .and_then(|lang| {
-                prefs["rules"]
-                    .as_array()?
-                    .iter()
-                    .find(|rule| language(&rule["audio"]) == Some(lang))
-            });
-        let subtitle = choose(
-            &subtitles,
-            msg,
-            "subtitle",
-            rule.map_or(&prefs["subtitles"], |r| &r["languages"]),
+        // A phone can explicitly request conversion even when it saves
+        // no bandwidth. TVs always need conversion. Cap these encodes at
+        // the source bitrate, with the same 300 kbps floor as WPF.
+        let kbps = file_kbps.clamp(300, u64::from(kbps)) as u32;
+        let fonts: Vec<_> = probe["streams"]
+            .as_array()?
+            .iter()
+            .filter(|s| {
+                s["codec_type"] == "attachment"
+                    && matches!(s["codec_name"].as_str(), Some("ttf" | "otf"))
+            })
+            .collect();
+        let mut audio = tracks(&probe, "audio", false);
+        let mut subtitles = tracks(&probe, "subtitle", !fonts.is_empty());
+        languages::apply(library, m, &mut audio, &mut subtitles);
+        let (chosen, mut subtitle) = languages::choose(&audio, &subtitles, msg, &reply["tracks"]);
+        let path = std::path::absolute(&m.path).ok()?;
+        let mut directory = None;
+        let mut draw = None;
+        if let Some(index) = subtitle
+            && subtitles[index].label["burn"] == true
+        {
+            let track = &subtitles[index];
+            if track.label["codec"].as_str().is_some_and(image_subtitle) {
+                draw = Some(DrawSubtitle::Image(index));
+            } else if let Some(dir) = prepare_text(&path, &fonts, track, watch) {
+                directory = Some(dir);
+                draw = Some(DrawSubtitle::Text { fonts: true });
+            } else {
+                subtitle = None;
+            }
+        }
+        let target =
+            ((height as f64 * h as f64 / class.max(h) as f64).round_ties_even() as u32 / 2 * 2)
+                .max(2);
+        let hdr = matches!(
+            video["color_transfer"].as_str(),
+            Some("smpte2084" | "arib-std-b67")
         );
+        let graph =
+            media_tools::video_filter(Some(video["index"].as_u64()?), height, target, hdr, draw);
         let id = protocol::random_hex::<16>();
         let segments = duration.div_ceil(SEGMENT_MS);
         let conversion = Self {
             id: id.clone(),
-            path: PathBuf::from(&m.path),
-            height: (height * h / class.max(h) / 2 * 2).max(2),
+            path,
+            graph,
+            directory,
             kbps,
-            video: video["index"].as_u64()?,
             audio: chosen.map(|i| audio[i].stream),
             subtitles,
             segments,
@@ -302,27 +329,36 @@ impl Conversion {
         ]);
         if kind == "stream" && index < self.segments {
             let start = index * 4;
-            cmd.args(["-ss", &start.to_string(), "-i"])
+            if let Some(dir) = &self.directory {
+                cmd.current_dir(dir.path());
+            }
+            // Preserve source PTS for subtitles in pieces requested after a
+            // seek. With -copyts the duration limit belongs on the input.
+            cmd.args(["-ss", &start.to_string(), "-t", "4", "-copyts", "-i"])
                 .arg(&self.path)
                 .args([
-                    "-t",
-                    "4",
+                    "-filter_complex_threads",
+                    "2",
+                    "-filter_complex",
+                    &self.graph,
                     "-map",
-                    &format!("0:{}", self.video),
+                    "[out]",
                     "-map_metadata",
                     "-1",
                     "-map_chapters",
                     "-1",
-                    "-vf",
-                    &format!("scale=-2:{},format=yuv420p", self.height),
+                    "-sn",
+                    "-dn",
                     "-c:v",
                     "libx264",
                     "-preset",
                     "veryfast",
                     "-threads",
                     "2",
-                    "-b:v",
-                    &format!("{}k", self.kbps),
+                    "-crf",
+                    "22",
+                    "-sc_threshold",
+                    "0",
                     "-maxrate",
                     &format!("{}k", self.kbps),
                     "-bufsize",
@@ -344,7 +380,7 @@ impl Conversion {
             }
             cmd.args([
                 "-output_ts_offset",
-                &(10 + start).to_string(),
+                "10",
                 "-muxdelay",
                 "0",
                 "-muxpreload",
@@ -357,24 +393,30 @@ impl Conversion {
             ]);
         } else if kind == "subtitle" {
             let track = self.subtitles.get(usize::try_from(index).ok()?)?;
-            let format = if track.label["codec"] == "ass" {
-                "ass"
-            } else {
-                "srt"
-            };
+            if track.label["burn"] == true {
+                return None;
+            }
+            let styled = matches!(track.label["codec"].as_str(), Some("ass" | "ssa"));
             cmd.arg("-i").arg(&self.path).args([
                 "-map",
                 &format!("0:{}", track.stream),
                 "-map_metadata",
                 "-1",
+                "-c:s",
+                if styled { "copy" } else { "srt" },
                 "-f",
-                format,
+                if styled { "ass" } else { "srt" },
                 "pipe:1",
             ]);
         } else {
             return None;
         }
-        let bytes = Arc::new(run(&mut cmd, 20, 16 * 1024 * 1024)?);
+        let bytes = Arc::new(run(
+            &mut cmd,
+            20,
+            16 * 1024 * 1024,
+            &media::Watch::default(),
+        )?);
         while cache.len() >= 8
             || cache.iter().map(|(_, data)| data.len()).sum::<usize>() + bytes.len()
                 > 24 * 1024 * 1024

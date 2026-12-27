@@ -182,6 +182,8 @@ impl Connection {
     }
 }
 
+type Request = (String, Value, media::Watch);
+
 struct Session {
     host: Arc<Host>,
     identity: Arc<Mutex<String>>,
@@ -338,7 +340,7 @@ impl Session {
         offer: &Signal,
         key: &str,
         ice: &Value,
-        requests: &mpsc::Sender<(String, Value)>,
+        requests: &mpsc::Sender<Request>,
     ) -> Result<()> {
         ensure!(self.live(), "Session ended");
         let kind = msg["type"].as_str().unwrap_or_default();
@@ -480,7 +482,8 @@ impl Session {
                     // Cancel on receipt. The serial worker can still be waiting
                     // for the previous provider when a new search arrives.
                     titles::supersede(&self.host, &phone, kind);
-                    permit.send((phone, msg));
+                    let watch = self.host.media.accept(&phone, kind);
+                    permit.send((phone, msg, watch));
                 } else {
                     self.send(json!({"type":"error","code":"busy","request":msg["request"],"message":"The PC is busy. Ask again."})).await?;
                 }
@@ -621,12 +624,12 @@ async fn session(
     let mut timer = tokio::time::interval(Duration::from_secs(30));
     timer.tick().await;
     let mut pings = 0;
-    let (requests, mut queue) = mpsc::channel::<(String, Value)>(32);
+    let (requests, mut queue) = mpsc::channel::<Request>(32);
     let (responses, mut replies) = mpsc::channel(32);
     let mut jobs = JoinSet::new();
     let job_session = tv_session.clone();
     jobs.spawn(async move {
-        while let Some((id, msg)) = queue.recv().await {
+        while let Some((id, msg, watch)) = queue.recv().await {
             let host = host.clone();
             let tv_session = job_session.clone();
             let response = tokio::task::spawn_blocking(move || {
@@ -643,7 +646,7 @@ async fn session(
                         "acquire-options" | "acquire-browse" | "acquire-start" | "title-search"
                         | "title-details" | "title-add",
                     ) => titles::request(&host, &id, &msg),
-                    _ => catalog::request_for(&host, &id, &msg, tv_session.as_deref()),
+                    _ => catalog::queued(&host, &id, &msg, tv_session.as_deref(), &watch),
                 }
             })
             .await;
@@ -762,7 +765,7 @@ mod tests {
         let id = session.authorized.borrow().clone().unwrap();
         assert_eq!(queue.try_recv()?.0, id);
         for kind in ["title-search", "acquire-options"] {
-            let (phone, request) = queue.try_recv()?;
+            let (phone, request, _) = queue.try_recv()?;
             assert_eq!(phone, id);
             assert_eq!(request["type"], kind);
         }
@@ -772,7 +775,48 @@ mod tests {
         );
         assert!(host.code().is_none());
         assert_eq!(host.connected.load(Ordering::Acquire), 1);
+        // Queue both before letting the worker run. Request 50 must still
+        // get its numbered response without replacing request 51's file.
+        let video = root.path().join("clip.mkv");
+        std::fs::write(&video, [1, 2, 3, 4])?;
+        let item = MediaItem {
+            id: "clip".into(),
+            path: video.to_string_lossy().into_owned(),
+            title: "Clip".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        host.db.save(&item)?;
+        let other = host.media.accept("another", "watch");
+        for (number, subtitle) in [(50, 1), (51, -1)] {
+            session.message(json!({"type":"watch","request":number,"id":"clip","subtitle":subtitle,"quality":"480p"}),&offer,&key,&ice,&requests).await?;
+        }
+        let (_, first, old) = queue.try_recv()?;
+        let (_, second, new) = queue.try_recv()?;
+        let early = catalog::queued(&host, &id, &first, None, &old).unwrap();
+        assert_eq!(early["request"], 50);
+        assert_eq!(early["code"], "replaced");
+        let latest = catalog::queued(&host, &id, &second, None, &new).unwrap();
+        assert_eq!(latest["request"], 51);
+        assert_eq!(latest["type"], "stream");
+        // A job which was already preparing at the time of cancellation
+        // must also fail its final publication check.
+        let stale = MediaItem {
+            id: "other".into(),
+            ..item
+        };
+        assert!(
+            !host
+                .media
+                .start(&id, &stale, File::open(&video)?, None, None, &old)
+        );
+        assert!(host.media.read(&id, "file/clip", 0, 4).is_some());
+        assert!(!other.replaced());
+        assert!(!new.replaced());
+        let pending = host.media.accept(&id, "watch");
         drop(session);
+        assert!(pending.replaced());
+        assert!(!other.replaced());
         assert_eq!(host.connected.load(Ordering::Acquire), 0);
         Ok(())
     }

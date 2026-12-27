@@ -2,6 +2,8 @@ use super::names::{extension, stem};
 use super::*;
 use std::process::Stdio;
 
+mod container;
+
 pub(crate) fn language(s: &str) -> Option<&'static str> {
     use isolang::Language;
     let input = s.trim().split(['-', '_']).next()?.to_lowercase();
@@ -204,7 +206,74 @@ fn embedded_track(list: &str, prefix: char, ordinal: i64) -> Option<(&str, &str)
         .nth(index)
 }
 
+// Phone conversions already know FFmpeg's absolute stream indexes. The old
+// desktop stored detections under container positions, even before a track
+// list was cached. New detections can also precede a scan and use ordinals.
+#[derive(Default)]
+pub(crate) struct ConversionLanguages {
+    headers: container::Headers,
+    detected: HashMap<String, String>,
+    ordinals: BTreeMap<String, String>,
+}
+
+impl ConversionLanguages {
+    pub(crate) fn get<'a>(
+        &'a self,
+        audio: bool,
+        count: usize,
+        index: usize,
+        stream: u64,
+        probe: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let tracks = if audio {
+            &self.headers.audio
+        } else {
+            &self.headers.subtitles
+        };
+        let (id, tag) = if tracks.len() == count {
+            let track = tracks.get(index)?;
+            (track.position, track.language.as_deref())
+        } else {
+            (stream, probe)
+        };
+        if tag.and_then(language).is_some() {
+            return tag;
+        }
+        let prefix = if audio { 'a' } else { 's' };
+        self.detected
+            .get(&format!("{prefix}{id}"))
+            .or_else(|| self.ordinals.get(&format!("{prefix}{}", index + 1)))
+            .and_then(|s| language(s))
+    }
+}
+
 impl Library {
+    pub(crate) fn conversion_languages(&self, path: &Path) -> ConversionLanguages {
+        let mut result = ConversionLanguages {
+            headers: container::read(path).unwrap_or_default(),
+            ..Default::default()
+        };
+        // Read one file's cache in one connection, without trusting the file
+        // size, timestamp or ffprobe language defaults from an earlier scan.
+        if let (Ok(key), Ok(db)) = (current_file(path), self.connect()) {
+            result.ordinals =
+                store::get_json(&db, &format!("trackOrdinals:{key}")).unwrap_or_default();
+            let prefix = format!("trackLanguage:{key}:");
+            if let Ok(mut query) = db.prepare("SELECT key,value FROM settings WHERE key GLOB ?1")
+                && let Ok(rows) = query.query_map([format!("{prefix}*")], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+            {
+                for (name, code) in rows.flatten() {
+                    if let Some(id) = name.strip_prefix(&prefix) {
+                        result.detected.insert(id.to_owned(), code);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     pub fn cache_track_language(
         &self,
         path: &Path,
