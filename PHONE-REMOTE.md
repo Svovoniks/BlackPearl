@@ -745,3 +745,16 @@ The PC associates `television` and `controlTv` with the stored pairing. Both def
 Updates are off by default. Pair the TV first, then follow the [TV enrollment guide](https://github.com/Svovoniks/BlackPearlTizen#updates) on the PC that runs BlackPearl. The built-in option needs no separate SDK. It requires the TV to permit that PC in Developer Mode. Choosing **Check for TV update** alone does not enroll a TV.
 
 The per-TV settings in `%LOCALAPPDATA%\BlackPearlTV\<TV ID>.json` must select `"transport":"builtin"` and include the TV address, HTTPS feed, channel, pinned RSA public key and private feed read key. Protect this file. Remove it to stop future checks. The PC checks when the paired TV app is open and idle, at most every ten minutes unless a check is requested. It installs only a newer version from a signed, unexpired manifest. The encrypted package contains a 12-byte nonce, 16-byte authentication tag and AES-256-GCM ciphertext. The signed SHA-256 digest covers the decrypted widget. The TV enforces Samsung signatures and device eligibility. Reopen the app to confirm the new version. BlackPearl never removes the app to force an upgrade.
+
+The enrollment script writes this format, replacing the example values with the TV's LAN address and the keys from the private enrollment bundle. The filename uses **Copy TV update ID** from the paired TV. Keep the signing private key on the release side.
+
+```json
+{
+  "address": "192.168.1.50",
+  "transport": "builtin",
+  "feed": "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json",
+  "channel": "private",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+  "feedKey": "<base64 of the 32-byte read key>"
+}
+```

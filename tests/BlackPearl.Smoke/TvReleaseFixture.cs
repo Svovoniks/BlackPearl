@@ -82,7 +82,17 @@ static class TvReleaseFixture
             () => Task.FromResult(idle && device.Staged.SequenceEqual(bytes)), CancellationToken.None);
         check(!await Install(false) && device.Installs == 0, "a busy TV gets no install request");
         check(await Install(true) && device.Installs == 1, "an idle TV receives one in-place install of the staged widget");
-        foreach (var reply in new[] { "", "installing[100]", "install completed\ninstall failed", "install completed[other]" })
+        device.Reply = $"app_id[{TvRelease.Id}] installing[22]\r\napp_id[{TvRelease.Id}] install completed\r\ncmd_ret:0\r\n";
+        check(await Install(true), "the TV can acknowledge the exact app in its installation log");
+        device.Directory = "/home/owner/share/tmp/sdk_tools";
+        check(await Install(true), "a TV can select its supported SDK staging directory");
+        device.Directory = "/other";
+        try { await Install(true); check(false, "expected unsupported staging directory rejection"); }
+        catch (IOException) { check(true, "an unknown device path cannot become an installation argument"); }
+        device.Directory = "/opt/usr/apps/tmp";
+        foreach (var reply in new[] { "", "installing[100]", "install completed\ninstall failed", "install completed[other]",
+            "app_id[other] install completed", $"app_id[{TvRelease.Id}] install failed[118]\ncmd_ret:0",
+            $"app_id[{TvRelease.Id}] install completed\ncmd_ret:1" })
         {
             device.Reply = reply;
             try { await Install(true); check(false, "expected install rejection"); }
@@ -107,11 +117,12 @@ static class TvReleaseFixture
         public string DeviceId => "fixture";
         public byte[] Staged = [];
         public int Installs;
+        public string Directory = "/opt/usr/apps/tmp";
         public string Reply = "install completed\r\n";
         public Task ConnectAsync(CancellationToken ct) { Staged = []; return Task.CompletedTask; }
         public Task PushAsync(Stream stream, string path, IProgress<double>? progress, CancellationToken ct)
         {
-            if (path != "/opt/usr/apps/tmp/BlackPearl.wgt") throw new InvalidOperationException();
+            if (path != Directory + "/BlackPearl.wgt") throw new InvalidOperationException();
             using var buffer = new MemoryStream();
             stream.CopyTo(buffer);
             Staged = buffer.ToArray();
@@ -119,7 +130,7 @@ static class TvReleaseFixture
         }
         public Task<string> ShellCommandAsync(string command, CancellationToken ct)
         {
-            if (command != "0 vd_appinstall BPearlTV01.BlackPearl /opt/usr/apps/tmp/BlackPearl.wgt")
+            if (command != "0 vd_appinstall BPearlTV01.BlackPearl " + Directory + "/BlackPearl.wgt")
                 throw new InvalidOperationException();
             Installs++;
             return Task.FromResult(Reply);
@@ -128,7 +139,8 @@ static class TvReleaseFixture
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         public Task<SdbChannel> OpenAsync(string service, CancellationToken ct) => throw new NotSupportedException();
         public Task<int> ShellCommandAsync(string command, Stream output, CancellationToken ct) => throw new NotSupportedException();
-        public Task<Dictionary<string, string>> CapabilityAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<Dictionary<string, string>> CapabilityAsync(CancellationToken ct) =>
+            Task.FromResult(new Dictionary<string, string> { ["sdk_toolpath"] = Directory });
         public Task PullAsync(string path, Stream stream, IProgress<double>? progress, CancellationToken ct) => throw new NotSupportedException();
         public Task<IAsyncDisposable> ForwardAsync(int local, int remote, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SdbVerbProbeResult>> ProbeShellVerbsAsync(IEnumerable<string>? commands, CancellationToken ct) => throw new NotSupportedException();

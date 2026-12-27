@@ -265,18 +265,26 @@ public sealed partial class PhoneRemoteHost
             await tv.ConnectAsync(token);
             // Samsung TV web-widget staging area. Only a fixed BlackPearl installation request
             // can be sent, regardless of feed, settings or device-provided strings.
-            const string path = "/opt/usr/apps/tmp/BlackPearl.wgt";
+            var capabilities = await tv.CapabilityAsync(token);
+            var path = capabilities.GetValueOrDefault("sdk_toolpath")?.TrimEnd('\r', '\0') switch
+            {
+                "/opt/usr/apps/tmp" => "/opt/usr/apps/tmp/BlackPearl.wgt",
+                "/home/owner/share/tmp/sdk_tools" => "/home/owner/share/tmp/sdk_tools/BlackPearl.wgt",
+                _ => throw new IOException("Unknown TV staging directory.")
+            };
             using var input = new MemoryStream(widget, writable: false);
             await tv.PushAsync(input, path, ct: token);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             if (!await prepare()) return false;
             token.ThrowIfCancellationRequested();
             var log = await tv.ShellCommandAsync("0 vd_appinstall " + TvRelease.Id + " " + path, token);
+            // cmd_ret:0 alone can accompany a failed installation.
+            var lines = log.TrimEnd('\0').Split(['\r', '\n'], StringSplitOptions.TrimEntries);
             if (log.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
                 log.Contains("error", StringComparison.OrdinalIgnoreCase) ||
-                !log.Split(['\r', '\n'], StringSplitOptions.TrimEntries).Any(line =>
-                    line.Equals("install completed", StringComparison.OrdinalIgnoreCase) ||
-                    line.Equals("install completed[" + TvRelease.Id + "]", StringComparison.OrdinalIgnoreCase)))
+                lines.Any(line => line.StartsWith("cmd_ret:", StringComparison.OrdinalIgnoreCase) && line != "cmd_ret:0") ||
+                !lines.Any(line => line == $"app_id[{TvRelease.Id}] install completed" ||
+                    line == "install completed" || line == $"install completed[{TvRelease.Id}]"))
                 throw new IOException("No TV installation confirmation.");
             return true;
         }
