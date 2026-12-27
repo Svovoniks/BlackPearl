@@ -10,6 +10,21 @@ pub(in crate::lookup) fn refresh_wanted(
     library: &Library,
     show: &Wanted,
 ) -> Result<Wanted> {
+    let choice = wanted_choice(p, show)?;
+    let mut db = library.connect()?;
+    let group = Snapshot::tracked(&mut db, &library.root, &show.id, &p.options)?;
+    let mut details = p.details(&choice)?;
+    listing(p, &group, &mut details)?;
+    group
+        .write(&mut db, &p.net.stop, false, |tx| {
+            reconcile(tx, p, &group, &details, &group.entries)?;
+            store::clean_hierarchy(tx)?;
+            Wanted::load(tx, &show.id)
+        })?
+        .ok_or_else(|| anyhow::anyhow!("The show changed. Refresh its metadata to retry."))
+}
+
+fn wanted_choice(p: &Providers, show: &Wanted) -> Result<Title> {
     let provider = match show.provider.as_str() {
         "tmdb" => {
             ensure!(p.net.has_tmdb(), "Add a TMDB key in Settings › Metadata.");
@@ -22,22 +37,12 @@ pub(in crate::lookup) fn refresh_wanted(
         p.options.order().contains(&provider),
         "Enable the show's provider in Settings › Metadata."
     );
-    let mut db = library.connect()?;
-    let group = Snapshot::tracked(&mut db, &library.root, &show.id, &p.options)?;
-    let mut details = p.details(&Title {
+    Ok(Title {
         provider,
         id: show.provider_id,
         tv: true,
         ..Default::default()
-    })?;
-    listing(p, &group, &mut details)?;
-    group
-        .write(&mut db, &p.net.stop, false, |tx| {
-            reconcile(tx, p, &group, &details, &group.entries)?;
-            store::clean_hierarchy(tx)?;
-            Wanted::load(tx, &show.id)
-        })?
-        .ok_or_else(|| anyhow::anyhow!("The show changed. Refresh its metadata to retry."))
+    })
 }
 
 fn listing(p: &Providers, group: &Snapshot, details: &mut Title) -> Result<()> {
@@ -425,8 +430,7 @@ fn retry(
 }
 
 fn complete(i: &MediaItem) -> bool {
-    i.metadata_locked
-        || !i.available && !i.is_virtual
+    !Snapshot::editable(i)
         || i.metadata_fetched_at > 0
             && (locked(i, "Poster") || usable(&i.poster) || usable(&i.series_poster))
             && (locked(i, "Overview") || i.overview.as_ref().is_some_and(|s| !s.trim().is_empty()))
@@ -662,9 +666,7 @@ fn run(
     for (index, group) in groups.into_iter().enumerate() {
         stop.check()?;
         let entries = &group.entries;
-        let Some(first) = matching::primary(entries) else {
-            continue;
-        };
+        let first = matching::primary(entries).unwrap_or(&entries[0]);
         let mut issue = |reason: &str| {
             let name = if report_names && reason == "unmatched" && !first.is_virtual {
                 first
@@ -678,15 +680,14 @@ fn run(
             };
             issues.push((reason.to_owned(), name));
         };
-        if keyless
+        let needs_key = keyless
             && entries.iter().any(|i| {
                 i.metadata_provider.as_deref() == Some("tmdb")
                     || i.provider_id("tmdb").is_some()
                     || matching::legacy(i).is_some_and(|(p, _, _)| p == "tmdb")
-            })
-        {
+            });
+        if needs_key {
             issue("no-tmdb-key");
-            continue;
         }
         let expired = max_age > 0
             && entries.iter().any(|i| {
@@ -714,16 +715,44 @@ fn run(
         {
             continue;
         }
+        let tracked_show = group.wanted().is_some() && first.series.is_some();
         let recheck_show = recheck
+            && !tracked_show
             && (options.import_missing || options.import_upcoming)
             && first.series.is_some();
-        if mode == Mode::Fill && !recheck_show && entries.iter().all(complete) {
+        // The show has its own provider, ID and refresh interval. An arrived
+        // file may retain a different provider even after linking by IMDb.
+        let tracked = if global && tracked_show {
+            group
+                .wanted()
+                .and_then(|raw| Wanted::read(&group.key, raw).ok())
+        } else {
+            None
+        };
+        let due = tracked
+            .as_ref()
+            .filter(|show| {
+                request == 1
+                    || relocalize
+                    || now().saturating_sub(show.fetched_at) > max_age.max(DAY)
+            })
+            .and_then(|show| wanted_choice(providers, show).ok());
+        let refresh_files = !needs_key
+            && entries.iter().any(Snapshot::editable)
+            && (mode != Mode::Fill || recheck_show || !entries.iter().all(complete))
+            && tracked.as_ref().is_none_or(|show| {
+                entries.iter().all(|i| {
+                    i.metadata_provider
+                        .as_ref()
+                        .is_none_or(|source| source == &show.provider)
+                })
+            });
+        if !refresh_files && due.is_none() {
             continue;
         }
         // A failed listing leaves the global missing-episode check pending.
         // Tracked shows ignore those import flags. Respect their own retry
         // deadline while the group and provider settings are unchanged.
-        let tracked_show = group.wanted().is_some() && first.series.is_some();
         if automatic
             && (tracked_show || !relocalize && !recheck_show)
             && deferred(&db, providers, &group)?
@@ -735,12 +764,28 @@ fn run(
             index + 1,
             first.shown_title()
         ));
-        let resolved = matching::automatic(
-            providers,
-            entries,
-            mode == Mode::Retry,
-            &known.history(&group, first)?,
-        );
+        let resolved = if refresh_files {
+            matching::automatic(
+                providers,
+                entries,
+                mode == Mode::Retry,
+                &known.history(&group, first)?,
+            )
+        } else {
+            Ok(None)
+        };
+        // Reuse an exact file match. Otherwise only reconcile the selected
+        // seasons, without applying new metadata or renumbering real files.
+        let (resolved, listing_only) = match (resolved, due) {
+            (Ok(found), Some(choice))
+                if found.as_ref().is_none_or(|t| {
+                    !t.tv || t.provider != choice.provider || t.id != choice.id
+                }) =>
+            {
+                (providers.details(&choice).map(Some), true)
+            }
+            (other, _) => (other, false),
+        };
         let resolved = match resolved {
             Ok(None) if first.series.is_some() => {
                 match shorts::prepare(providers, &db, &group, mode) {
@@ -844,6 +889,19 @@ fn run(
         let entries = projected.as_deref().unwrap_or(entries);
         let episode_error =
             details.tv && !numbered && listing(providers, &group, &mut details).is_err();
+        if listing_only && !episode_error {
+            let saved = group.write(&mut db, stop, automatic, |tx| {
+                let added = reconcile(tx, providers, &group, &details, entries)?;
+                retry(tx, providers, &group, entries, 0)?;
+                Ok(added)
+            })?;
+            if let Some(added) = saved {
+                missing += added;
+            } else {
+                skipped += 1;
+            }
+            continue;
+        }
         let weighed = if !numbered && !episode_error && details.tv && mode != Mode::Retry {
             let marked =
                 store::setting(&db, &format!("show-holds-copies:{}", group.key))?.is_some();

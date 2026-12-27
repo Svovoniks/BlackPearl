@@ -492,6 +492,174 @@ fn season_edit_without_a_tmdb_key_keeps_tracking_and_never_falls_back() -> Resul
     Ok(())
 }
 
+fn arrived_show(f: &Fixture, state: &str) -> Result<String> {
+    let mut add = f.add()?;
+    add.details.seasons.remove(&2);
+    let id = add.details.wanted_id();
+    add.save(&f.library, f.dir.path(), &Stop::default())?;
+    for episode in 1..=3 {
+        let mut file = f.file(episode);
+        if state == "tmdb" {
+            file.metadata_provider = Some("tmdb".into());
+            file.metadata_id = Some(81);
+            file.metadata_type = Some("tv".into());
+            file.provider_ids.insert("imdb".into(), "tt123".into());
+        }
+        if state == "fresh" {
+            file.locked_fields = ["Poster", "Overview", "EpisodeTitle", "EpisodePoster"]
+                .map(str::to_owned)
+                .into();
+        }
+        f.library.save(&file)?;
+    }
+    f.library.reconcile_wanted()?;
+    let db = f.library.connect()?;
+    let old = now() - 80 * 86_400_000;
+    db.execute(
+        "UPDATE settings SET value=json_set(value,'$.fetchedAt',?1) WHERE key GLOB 'wanted:*'",
+        [old],
+    )?;
+    db.execute(
+        "UPDATE media SET json=json_set(json,'$.metadataFetchedAt',?1,
+            '$.available',json(?2),'$.metadataLocked',json(?3))",
+        rusqlite::params![
+            if state == "fresh" { now() } else { old },
+            if state == "offline" { "false" } else { "true" },
+            if state == "locked" { "true" } else { "false" },
+        ],
+    )?;
+    let items = f.library.all()?;
+    assert_eq!(items.len(), 3);
+    assert!(
+        items
+            .iter()
+            .all(|i| i.show_key() == id && !i.is_virtual && i.watched)
+    );
+    Ok(id)
+}
+
+#[test]
+fn followed_show_discovers_seasons_after_all_files_arrive() -> Result<()> {
+    for request in [1, 4] {
+        for state in ["offline", "locked", "tmdb", "ordinary", "fresh"] {
+            let f = Fixture::new()?;
+            let id = arrived_show(&f, state)?;
+            f.library
+                .set_setting("missing-episodes-checked", "2:True:False")?;
+            let db = f.library.connect()?;
+            let before = (1..=3)
+                .map(|n| store::raw_item(&db, &format!("file-{n}")))
+                .collect::<Result<Vec<_>>>()?;
+            let message = refresh(&f.p, &f.library, request, |_| {})?;
+            let items = f.library.all()?;
+            assert_eq!(
+                items.len(),
+                4,
+                "request={request}, state={state}: {message}"
+            );
+            assert!(message.contains("1 missing episode added"), "{message}");
+            let future = items.iter().find(|i| i.is_virtual).unwrap();
+            assert_eq!(future.show_key(), id);
+            assert_eq!((future.season, future.episode), (Some(2), Some(1)));
+            assert!(!future.watched);
+            assert_eq!(items.iter().filter(|i| i.watched).count(), 3);
+            let wanted = Wanted::load(&db, &id)?;
+            assert_eq!(wanted.seasons, [1, 2].into());
+            assert!(wanted.add_new_seasons);
+            assert!(wanted.fetched_at > now() - 86_400_000);
+            for old in before.into_iter().flatten() {
+                let file = store::raw_item(&db, &old.id)?.unwrap();
+                if state == "ordinary" || state == "fresh" && request == 1 {
+                    assert!(file.metadata_fetched_at > now() - 86_400_000);
+                    assert_eq!(file.metadata_provider.as_deref(), Some("tvmaze"));
+                } else {
+                    assert_eq!(file, old, "request={request}, state={state}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn arrived_show_ignores_artwork_retry_and_disabled_provider() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = arrived_show(&f, "offline")?;
+    let key = format!("wanted:{id}");
+    let saved = f.library.setting(&key)?;
+    refresh(&f.p, &f.library, 3, |_| {
+        panic!("artwork retry fetched a listing")
+    })?;
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["wikipedia"]}"#)?;
+    let disabled = Fixture::providers(&f.library)?;
+    refresh(&disabled, &f.library, 1, |_| {
+        panic!("used disabled provider")
+    })?;
+    assert_eq!(f.library.setting(&key)?, saved);
+    assert_eq!(f.library.all()?.len(), 3);
+    f.library
+        .set_setting("metadata-options", r#"{"providers":["tvmaze"]}"#)?;
+    let enabled = Fixture::providers(&f.library)?;
+    f.library.connect()?.execute(
+        "UPDATE settings SET value=json_set(value,'$.fetchedAt',?1) WHERE key=?2",
+        rusqlite::params![now(), key],
+    )?;
+    refresh(&enabled, &f.library, 4, |_| {
+        panic!("fresh listing fetched again")
+    })?;
+    refresh(&enabled, &f.library, 1, |_| {})?;
+    assert_eq!(f.library.all()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn arrived_show_retries_partial_listing_and_keeps_edits() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = arrived_show(&f, "locked")?;
+    let key = format!("wanted:{id}");
+    let saved = f.library.setting(&key)?;
+    let before = f.library.all()?;
+    let partial = partial_listing(&f, only_second_season())?;
+    let result = refresh(&partial, &f.library, 4, |_| {})?;
+    assert!(result.contains("1 provider failure"), "{result}");
+    assert_eq!(f.library.setting(&key)?, saved);
+    assert_eq!(f.library.all()?, before);
+    refresh(&f.p, &f.library, 4, |_| {
+        panic!("retried partial list before deadline")
+    })?;
+    let complete = Fixture::providers(&f.library)?;
+    let result = refresh(&complete, &f.library, 1, |_| {
+        f.library.update_wanted_seasons(&id, &[1], false).unwrap();
+    })?;
+    assert!(result.contains("1 changed title skipped"), "{result}");
+    refresh(&complete, &f.library, 1, |_| {})?;
+    let current = Wanted::load(&f.library.connect()?, &id)?;
+    assert!(!current.add_new_seasons);
+    assert_eq!(current.seasons, [1].into());
+    assert!(current.known_seasons.iter().any(|s| s.number == 2));
+    assert_eq!(f.library.all()?, before);
+    assert!(
+        f.library
+            .setting(&format!("metadata-retry-gpui:{id}"))?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn partial_listing(f: &Fixture, episodes: Value) -> Result<Providers> {
+    let mut partial = Providers::new(&f.library, Stop::default(), String::new(), true)?;
+    partial.net.offline(
+        false,
+        [
+            ("/shows/9", json!({"id":9,"name":"Example"})),
+            ("/shows/9/seasons", json!([{"number":1},{"number":2}])),
+            ("/shows/9/episodes", episodes),
+        ],
+    );
+    Ok(partial)
+}
+
 fn incomplete_wanted(f: &Fixture, episodes: Value) -> Result<(Wanted, Providers)> {
     let add = f.add()?;
     let id = add.details.wanted_id();
@@ -507,16 +675,7 @@ fn incomplete_wanted(f: &Fixture, episodes: Value) -> Result<(Wanted, Providers)
         "UPDATE settings SET value=json_set(value,'$.fetchedAt',?1) WHERE key GLOB 'wanted:*'",
         [old],
     )?;
-    let mut partial = Providers::new(&f.library, Stop::default(), String::new(), true)?;
-    partial.net.offline(
-        false,
-        [
-            ("/shows/9", json!({"id":9,"name":"Example"})),
-            ("/shows/9/seasons", json!([{"number":1},{"number":2}])),
-            ("/shows/9/episodes", episodes),
-        ],
-    );
-    Ok((Wanted::load(&db, &id)?, partial))
+    Ok((Wanted::load(&db, &id)?, partial_listing(f, episodes)?))
 }
 
 fn only_second_season() -> Value {

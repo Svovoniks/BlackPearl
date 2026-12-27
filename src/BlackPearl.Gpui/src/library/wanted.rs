@@ -25,6 +25,8 @@ pub(crate) struct Wanted {
     pub known_seasons: Vec<WantedSeason>,
     #[serde(default, deserialize_with = "null_default")]
     pub add_new_seasons: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub fetched_at: i64,
     pub candidate: Option<WantedCandidate>,
     #[serde(default, deserialize_with = "null_default")]
     rejected: BTreeSet<String>,

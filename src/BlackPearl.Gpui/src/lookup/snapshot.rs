@@ -171,6 +171,10 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn editable(item: &MediaItem) -> bool {
+        !item.metadata_locked && (item.available || item.is_virtual)
+    }
+
     /// A season edit targets one tracked show, including one with only a
     /// title card or locked files. Do not expire or scan unrelated titles.
     pub fn tracked(
@@ -240,10 +244,12 @@ impl Snapshot {
         }
         let mut result = Vec::new();
         for (key, mut entries) in groups {
+            // A tracked show still needs its episode list after every file
+            // has arrived, even with no editable online metadata.
             if only.is_none()
-                && entries
-                    .iter()
-                    .all(|i| (!i.available && !i.is_virtual) || i.metadata_locked)
+                && !entries.iter().any(Self::editable)
+                && (entries[0].series.is_none()
+                    || store::setting(&tx, &format!("wanted:{key}"))?.is_none())
             {
                 continue;
             }

@@ -671,6 +671,21 @@ impl Catalog {
             .and_then(|i| self.title_for.get(i))
             .and_then(|i| self.titles.get(*i))
     }
+    pub(super) fn title_location(&self, id: &str) -> Option<Location> {
+        // Add can find an offline episode first. Use the same list of
+        // visible versions and seasons as opening the title from Library.
+        let title = self.title(id)?;
+        let mut library = Location::new(BrowsePage::Library);
+        let card = if let Some(visible) = self.visible_title(title, Category::All) {
+            library.category = Category::for_kind(&self.items[visible.main].kind);
+            visible
+        } else {
+            library.category = Category::Unavailable;
+            self.visible_title(title, Category::Unavailable)?
+        };
+        Some(library.open(&self.items[card.main], Level::Title))
+    }
+
     pub fn extras(&self, c: &Card) -> Vec<usize> {
         let mut extras: Vec<_> = c
             .members
@@ -1546,6 +1561,51 @@ mod tests {
                 assert!(db.browse(&loc).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn picker_opens_visible_seasons_even_if_the_first_match_is_offline() {
+        let mut offline = ep("disconnected", "Example", 1, 1);
+        offline.available = false;
+        let online = ep("playable", "Example", 2, 1);
+        let mut missing = placeholder("tracked", "Example", 3, 1, "2020-01-01");
+        missing.wanted = true;
+        for active in [online, missing] {
+            let mut items = vec![offline.clone(), active.clone()];
+            for _ in 0..2 {
+                let db = Catalog::new(items.clone());
+                for id in [&offline.id, &active.id] {
+                    let route = db.title_location(id).unwrap();
+                    assert_eq!(route.category, Category::Shows);
+                    let seasons = db.browse(&route);
+                    assert_eq!(seasons.len(), 1);
+                    assert_eq!(seasons[0].level, Level::Season(active.season.unwrap()));
+                }
+                items.reverse();
+            }
+        }
+        let db = Catalog::new(vec![offline]);
+        let route = db.title_location("disconnected").unwrap();
+        assert_eq!(route.category, Category::Unavailable);
+        assert_eq!(db.browse(&route)[0].level, Level::Season(1));
+    }
+
+    #[test]
+    fn picker_opens_the_available_movie_copy() {
+        let film = |id: &str, available| MediaItem {
+            id: id.into(),
+            title: "Same film".into(),
+            kind: "Movie".into(),
+            path: format!("{id}.mkv"),
+            available,
+            metadata_provider: Some("tmdb".into()),
+            metadata_id: Some(22),
+            ..Default::default()
+        };
+        let db = Catalog::new(vec![film("offline", false), film("online", true)]);
+        let route = db.title_location("offline").unwrap();
+        assert_eq!(route.category, Category::Movies);
+        assert_eq!(route.detail.as_deref(), Some("online"));
     }
 
     #[test]
