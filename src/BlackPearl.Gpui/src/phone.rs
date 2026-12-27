@@ -15,6 +15,7 @@ mod titles;
 mod transport;
 pub(crate) use transport::LanState;
 mod tv_updates;
+pub(crate) use tv_updates::local::{TvController, TvInfo, TvSetup};
 
 use crate::library::{Library, MediaItem, SavedQueue, store};
 use anyhow::{Result, ensure};
@@ -384,9 +385,10 @@ impl Host {
         }
         // Do not take over a library after the other window disabled access
         // or changed its server while this one was waiting.
-        if self.current_phones().is_err() {
+        let Ok(phones) = self.current_phones() else {
             return;
-        }
+        };
+        self.updates.start(&self, phones);
         self.ready.store(true, Ordering::Release);
         self.status("Connecting to the room server…");
         transport::run(self).await;

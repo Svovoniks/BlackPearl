@@ -1,5 +1,8 @@
 use super::*;
-use crate::phone::Phone;
+use crate::phone::{Phone, TvController, TvInfo};
+use std::collections::HashSet;
+
+mod tv_setup;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -11,6 +14,9 @@ pub(super) struct Panel {
     message: Option<String>,
     updates_unavailable: Option<&'static str>,
     devices: Vec<Device>,
+    controller: Option<TvController>,
+    saving: HashSet<String>,
+    pub(super) wizard: Option<tv_setup::Wizard>,
 }
 
 // Read only the fields displayed in Settings. Pairing secrets and session
@@ -27,6 +33,8 @@ struct Device {
     relayed: Option<bool>,
     #[serde(skip)]
     update: Option<String>,
+    #[serde(skip)]
+    info: TvInfo,
 }
 
 impl Device {
@@ -54,6 +62,20 @@ impl Settings {
         self.remote.address = phone.tv_address();
         self.remote.loopback = phone.lan_loopback_only();
         self.remote.updates_unavailable = phone.tv_updates_unavailable();
+        let controller = phone.tv_controller();
+        if self.remote.controller != controller {
+            self.remote.controller = controller;
+            self.remote.saving.clear();
+            if self.remote.wizard.take().is_some() {
+                self.message(
+                    "Phone remote restarted. Reopen Samsung TV setup to continue.",
+                    cx,
+                );
+            }
+        }
+        if let Some(wizard) = &mut self.remote.wizard {
+            wizard.refresh(self.remote.address.as_deref(), cx);
+        }
         if self.remote.address.is_none() {
             self.clear_tv_code(cx);
         }
@@ -71,6 +93,9 @@ impl Settings {
                 device.relayed = phone.connected(&device.id);
                 if device.television {
                     device.update = phone.tv_update_status(&device.id);
+                    if let Some(controller) = &self.remote.controller {
+                        device.info = controller.info(&device.id);
+                    }
                 }
             }
         }
@@ -101,8 +126,43 @@ impl Settings {
     }
 
     pub fn tv_message(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.remote.message = Some(text.into());
+        if let Some(wizard) = &mut self.remote.wizard {
+            wizard.pair_message(text);
+        } else {
+            self.remote.message = Some(text.into());
+        }
         cx.notify();
+    }
+
+    fn tv_automatic(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
+        let Some(controller) = self.remote.controller.clone() else {
+            return;
+        };
+        if !self.remote.saving.insert(id.clone()) {
+            return;
+        }
+        let work = cx.background_executor().spawn({
+            let controller = controller.clone();
+            let id = id.clone();
+            async move { controller.automatic(&id, enabled).await }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |s, cx| {
+                if s.remote.controller.as_ref() != Some(&controller) {
+                    return;
+                }
+                s.remote.saving.remove(&id);
+                if let Some(device) = s.remote.devices.iter_mut().find(|d| d.id == id) {
+                    device.info = controller.info(&id);
+                    if let Err(message) = result {
+                        s.message(message, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn samsung_tv(&self, cx: &Context<Self>) -> Div {
@@ -115,6 +175,11 @@ impl Settings {
                     row.child(title(address).text_color(self.theme.accent))
                 }),
         );
+        if !self.checked("phoneRemote") {
+            return card.child(self.hint(
+                "Enable Phone remote above to install or pair a Samsung TV on this network.",
+            ));
+        }
         if self.remote.address.is_none() {
             return card.child(self.hint(if self.remote.loopback {
                 "This build listens only on this PC. Enable home-network access to pair a TV."
@@ -122,7 +187,16 @@ impl Settings {
                 "Connect the PC to a private home network and wait for the phone remote to start listening to pair a TV."
             }));
         }
-        card.child(self.hint(
+        card.when(self.remote.controller.is_some(), |card| {
+            card.child(self.hint("Install BlackPearl on a TV at home using your Samsung signing profile."))
+                .child(row().mt(px(8.)).mb(px(12.)).child(self.primary_button(
+                    "add-samsung-tv", "Add Samsung TV", true, cx, |s, w, cx| {
+                        s.open_tv_setup(None, w, cx);
+                        Ok(())
+                    }
+                )))
+        })
+        .child(self.hint(
             "Enter this address in BlackPearl on the TV. Scan its code in Mobile → Play on → Pair a TV, or type it below."
         ))
         .child(row().flex_wrap().mt(px(10.)).gap(px(10.))
@@ -137,9 +211,11 @@ impl Settings {
     pub(super) fn paired_devices(&self, cx: &Context<Self>) -> Div {
         let mut paired = self.card().child(title("Paired phones and TVs"));
         if self.remote.devices.is_empty() {
-            return paired.child(self.hint(
-                "No phones or TVs yet. Choose Pair a phone and scan the code with BlackPearl Mobile.",
-            ));
+            return paired.child(self.hint(if self.remote.controller.is_some() && self.remote.address.is_some() {
+                "No devices paired yet. Choose Pair a phone or Add Samsung TV to get started."
+            } else {
+                "No phones or TVs yet. Choose Pair a phone and scan the code with BlackPearl Mobile."
+            }));
         }
         for (index, device) in self.remote.devices.iter().enumerate() {
             let id = device.id.clone();
@@ -160,42 +236,94 @@ impl Settings {
                     ),
             );
             if device.television {
+                if let Some(version) = &device.info.version {
+                    entry = entry.child(self.hint(format!("TV app {version}")));
+                }
                 let copy = device.id.clone();
                 let id = device.id.clone();
-                entry = entry
-                    .child(
-                        row()
-                            .mt(px(8.))
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .child(self.button(
-                                ("copy-tv", index),
-                                "Copy TV update ID",
-                                true,
+                let mut actions = row()
+                    .mt(px(8.))
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(self.button(
+                        ("copy-tv", index),
+                        "Copy TV update ID",
+                        true,
+                        cx,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                            cx.emit(SettingsEvent::Status("TV update ID copied.".into()));
+                            Ok(())
+                        },
+                    ))
+                    .child(self.button(
+                        ("check-tv", index),
+                        "Check for TV update",
+                        self.remote.active && self.remote.updates_unavailable.is_none(),
+                        cx,
+                        move |_, _, cx| {
+                            cx.emit(SettingsEvent::CheckTvUpdate(id.clone()));
+                            Ok(())
+                        },
+                    ));
+                if self.remote.controller.is_some() && self.remote.address.is_some() {
+                    let id = device.id.clone();
+                    let enabled = !self.remote.saving.contains(&id);
+                    actions = actions.child(self.button(
+                        ("manage-tv", index),
+                        "Manage TV",
+                        enabled,
+                        cx,
+                        move |s, w, cx| {
+                            s.open_tv_setup(Some(id.clone()), w, cx);
+                            Ok(())
+                        },
+                    ));
+                    if let Some(version) = &device.info.available
+                        && device.info.local
+                        && !device.info.automatic
+                    {
+                        let id = device.id.clone();
+                        let version = version.clone();
+                        actions = actions.child(self.primary_button(
+                            ("install-tv", index),
+                            format!("Install {version}"),
+                            enabled,
+                            cx,
+                            move |s, _, _| {
+                                if let Some(controller) = &s.remote.controller {
+                                    controller.install(&id, &version);
+                                }
+                                Ok(())
+                            },
+                        ));
+                    }
+                }
+                if device.info.local {
+                    let id = device.id.clone();
+                    entry = entry
+                        .child(
+                            self.switch(
+                                ("automatic-tv", index),
+                                "Install TV updates automatically",
+                                device.info.automatic,
+                                !self.remote.saving.contains(&id),
                                 cx,
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy.clone(),
-                                    ));
-                                    cx.emit(SettingsEvent::Status("TV update ID copied.".into()));
+                                move |s, enabled, cx| {
+                                    s.tv_automatic(id.clone(), enabled, cx);
                                     Ok(())
                                 },
-                            ))
-                            .child(self.button(
-                                ("check-tv", index),
-                                "Check for TV update",
-                                self.remote.active && self.remote.updates_unavailable.is_none(),
-                                cx,
-                                move |_, _, cx| {
-                                    cx.emit(SettingsEvent::CheckTvUpdate(id.clone()));
-                                    Ok(())
-                                },
-                            )),
-                    )
-                    .when_some(
-                        device.update.as_deref().or(self.remote.updates_unavailable),
-                        |entry, text| entry.child(self.hint(text.to_owned()).mt(px(6.))),
-                    );
+                            )
+                            .mt(px(8.)),
+                        )
+                        .child(self.hint(
+                            "Updates wait for the TV library to be open and idle for 90 seconds.",
+                        ));
+                }
+                entry = entry.child(actions).when_some(
+                    device.update.as_deref().or(self.remote.updates_unavailable),
+                    |entry, text| entry.child(self.hint(text.to_owned()).mt(px(6.))),
+                );
             }
             let id = device.id.clone();
             paired = paired.child(

@@ -200,7 +200,9 @@ impl Settings {
             );
         }
         page.child(main)
-            .when(enabled, |page| page.child(self.samsung_tv(cx)))
+            .when(enabled || cfg!(windows), |page| {
+                page.child(self.samsung_tv(cx))
+            })
             .child(self.paired_devices(cx))
     }
     fn change_metadata(

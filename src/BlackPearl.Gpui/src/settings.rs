@@ -385,6 +385,7 @@ impl Settings {
         self.folders.manual = None;
         self.voice.stop();
         self.close_pairing(cx);
+        self.remote.wizard = None;
         self.clear_tv_code(cx);
         cx.notify();
     }
@@ -628,6 +629,9 @@ impl Render for Settings {
         );
         if let Some(menu) = &self.menu {
             page = page.child(self.popup(menu, window, cx));
+        }
+        if let Some(wizard) = &self.remote.wizard {
+            page = page.relative().child(wizard.overlay(self, window, cx));
         }
         page
     }

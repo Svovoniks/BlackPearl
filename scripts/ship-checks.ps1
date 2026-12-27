@@ -78,17 +78,17 @@ try {
     $serverBuild = [pscustomobject]@{ name='BlackPearl-Server-0.3.18-linux-x64.tar.gz'; size=10; digest="sha256:$('b' * 64)"; browser_download_url='https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.18/BlackPearl-Server-0.3.18-linux-x64.tar.gz' }
     $release = [pscustomobject]@{ tag_name='v0.3.18'; draft=$false; prerelease=$false; assets=@($asset, [pscustomobject]@{name='SHA256SUMS.txt';browser_download_url='https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.18/SHA256SUMS.txt'}, $fileList, $serverBuild) }
     $verified = Assert-ReleaseMetadata $release '0.3.18'
-    $wpf = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.197') | ConvertFrom-Json
-    Check ((Assert-ReleaseMetadata $wpf '0.3.197').Updates.Count -eq 2) 'the last WPF release has no Linux desktop packages'
-    $desktop = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.198') | ConvertFrom-Json
-    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.198' } 'the first Rust release must include Linux'
-    foreach ($name in 'blackpearl_0.3.198_amd64.deb', 'BlackPearl-Setup-0.3.198-linux-x64.run') {
-        $desktop.assets += [pscustomobject]@{ name=$name; size=10; digest="sha256:$('c' * 64)"; browser_download_url="https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.198/$name" }
+    $wpf = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.198') | ConvertFrom-Json
+    Check ((Assert-ReleaseMetadata $wpf '0.3.198').Updates.Count -eq 2) 'the last WPF release has no Linux desktop packages'
+    $desktop = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.199') | ConvertFrom-Json
+    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.199' } 'the first Rust release must include Linux'
+    foreach ($name in 'blackpearl_0.3.199_amd64.deb', 'BlackPearl-Setup-0.3.199-linux-x64.run') {
+        $desktop.assets += [pscustomobject]@{ name=$name; size=10; digest="sha256:$('c' * 64)"; browser_download_url="https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.199/$name" }
     }
-    $linux = (Assert-ReleaseMetadata $desktop '0.3.198').Updates
+    $linux = (Assert-ReleaseMetadata $desktop '0.3.199').Updates
     Check ($linux.Count -eq 4) 'checksums and public links include both Linux packages'
     $desktop.assets[-1].digest = ''
-    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.198' } 'Linux installer without a digest is rejected'
+    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.199' } 'Linux installer without a digest is rejected'
     Check ($verified.Updates -contains $serverBuild) 'the room service build is checked against SHA256SUMS.txt with the other assets'
     $release.assets = @($release.assets | Where-Object { $_ -ne $fileList })
     Expect-Rejected { Assert-ReleaseMetadata $release '0.3.18' } 'a release without its file list cannot be reported as shipped'

@@ -109,7 +109,28 @@ impl Settings {
         cx: &Context<Self>,
         run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> Result<()> + 'static,
     ) -> Stateful<Div> {
-        let t = self.theme;
+        self.button_body(id, text, enabled, cx, run)
+            .map(self.theme.pebble(false, enabled))
+    }
+    pub(super) fn primary_button(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        enabled: bool,
+        cx: &Context<Self>,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> Result<()> + 'static,
+    ) -> Stateful<Div> {
+        self.button_body(id, text, enabled, cx, run)
+            .map(self.theme.pebble(true, enabled))
+    }
+    fn button_body(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        enabled: bool,
+        cx: &Context<Self>,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> Result<()> + 'static,
+    ) -> Stateful<Div> {
         self.action(id, enabled, cx, run)
             .flex()
             .items_center()
@@ -118,7 +139,6 @@ impl Settings {
             .rounded(px(14.))
             .px(px(14.))
             .py(px(6.))
-            .map(t.pebble(false, enabled))
             .child(text.into())
     }
     pub(super) fn glyph(

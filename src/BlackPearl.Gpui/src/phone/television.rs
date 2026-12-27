@@ -140,6 +140,7 @@ impl Phone {
             .iter()
             .position(|d| d.id == id)
             .ok_or_else(|| anyhow::anyhow!("This device is no longer paired."))?;
+        let removed_tv = allowed.is_none() && devices[index].television;
         if let Some(enabled) = allowed {
             devices[index].control_tv = enabled;
         } else {
@@ -158,6 +159,12 @@ impl Phone {
             host.event(PhoneEvent::Changed);
         } else {
             tx.commit()?;
+        }
+        if removed_tv {
+            if let Some(worker) = &self.running {
+                worker.host.updates.forget(id);
+            }
+            tv_updates::local::remove(id);
         }
         Ok(())
     }
@@ -399,6 +406,23 @@ impl Televisions {
             .as_ref()
             .filter(|i| i.until > Instant::now())
             .map(|i| i.code.clone())
+    }
+
+    pub fn address(&self, id: &str, session: Option<&str>) -> Option<IpAddr> {
+        let registry = self.registry.lock().unwrap();
+        let session = session.unwrap_or(&registry.devices.get(id)?.endpoint.session);
+        let device = registry.home(id, session)?;
+        device.television.then_some(device.endpoint.address?)
+    }
+
+    pub fn paired_at(&self, address: IpAddr) -> Option<String> {
+        let registry = self.registry.lock().unwrap();
+        registry.devices.iter().find_map(|(id, d)| {
+            (d.television
+                && d.endpoint.address == Some(address)
+                && registry.home(id, &d.endpoint.session).is_some())
+            .then(|| id.clone())
+        })
     }
 
     pub fn current(&self, id: &str, session: &str) -> bool {

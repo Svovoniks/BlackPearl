@@ -4,14 +4,9 @@ namespace BlackPearl.Core;
 
 // Also compiled into the GPUI Windows install helper. Keep the device-side request
 // and the conditions for accepting an install identical between both hosts.
-public sealed partial record TvRelease
-{
-    public const string Id = "BPearlTV01.BlackPearl";
-}
-
 public sealed partial class PhoneRemoteHost
 {
-    internal static async Task<bool> InstallPrivateWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct)
+    internal static async Task<bool> InstallPrivateWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct, string? expectedDevice = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = timeout.Token;
@@ -22,6 +17,8 @@ public sealed partial class PhoneRemoteHost
             // Samsung TV web-widget staging area. Only a fixed BlackPearl installation request
             // can be sent, regardless of feed, settings or device-provided strings.
             var capabilities = await tv.CapabilityAsync(token);
+            if (expectedDevice != null && await TvSetup.DeviceId(tv, capabilities, token) != expectedDevice)
+                throw new TvSetupException("A different TV answered at this address. Reconnect the original TV.");
             var path = capabilities.GetValueOrDefault("sdk_toolpath")?.TrimEnd('\r', '\0') switch
             {
                 "/opt/usr/apps/tmp" => "/opt/usr/apps/tmp/BlackPearl.wgt",

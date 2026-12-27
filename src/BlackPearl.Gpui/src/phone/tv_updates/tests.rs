@@ -224,7 +224,7 @@ async fn tv_feed_requires_local_file_or_https_and_limits_bytes() {
     assert_eq!(feed.read(feed.0.clone(), 4).await.unwrap().0, [0, 1, 2, 3]);
 }
 
-fn target(folder: &Path) -> Result<Update> {
+pub(super) fn target(folder: &Path) -> Result<Update> {
     let db = Library::open(folder)?;
     db.set_setting("phoneRemote", "on")?;
     let host = Arc::new(Host::load(db, folder.to_owned(), ui::sync_channel(4).0)?);
@@ -249,7 +249,7 @@ async fn tv_update_requires_local_enrollment_and_obeys_install_receipt() -> Resu
     let run = || update.run(dir.path(), "1.2.3");
     update.host.updates.request(&update.id);
     run().await.unwrap();
-    assert!(status().contains("Set up private updates"));
+    assert!(status().contains("Choose Manage TV"));
     let config = dir.path().join(format!("{}.json", update.id));
     let feed = dir.path().join("feed.json");
     let mut enrollment = json!({"address":"192.168.4.3","feed":Url::from_file_path(&feed).unwrap().as_str(),

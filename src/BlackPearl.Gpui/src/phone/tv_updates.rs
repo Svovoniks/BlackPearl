@@ -1,6 +1,7 @@
 //! Private Tizen updates run on the Windows host, including the windowless
 //! remote. Only local per-device enrollment selects the feed, keys and transport.
 //! The TV still validates Samsung's author and distributor signatures.
+pub(crate) mod local;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
@@ -407,6 +408,12 @@ impl Feed {
 struct Device {
     next: Option<Instant>,
     status: Option<String>,
+    version: Option<String>,
+    available: Option<String>,
+    local_automatic: Option<bool>,
+    enrollment_revision: u64,
+    manual: bool,
+    requested: Option<String>,
 }
 
 struct Prepare {
@@ -418,6 +425,7 @@ struct Prepare {
 
 #[derive(Default)]
 pub(super) struct Updates {
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     devices: Mutex<HashMap<String, Device>>,
     preparing: Mutex<Option<Prepare>>,
     slot: Arc<tokio::sync::Mutex<()>>,
@@ -468,13 +476,11 @@ impl Phone {
 
 impl Updates {
     fn request(&self, id: &str) {
-        self.devices.lock().unwrap().insert(
-            id.to_owned(),
-            Device {
-                next: None,
-                status: Some("Waiting for BlackPearl to be open and idle on the TV.".into()),
-            },
-        );
+        let mut devices = self.devices.lock().unwrap();
+        let device = devices.entry(id.to_owned()).or_default();
+        device.next = None;
+        device.manual = true;
+        device.status = Some("Waiting for BlackPearl to be open and idle on the TV.".into());
     }
 
     fn reserve(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -506,13 +512,19 @@ impl Updates {
         address: IpAddr,
         msg: &Value,
     ) {
-        if msg["idle"] != true || !protocol::valid_hex(id, 32) {
+        if !protocol::valid_hex(id, 32) {
             return;
         }
         let Some(folder) = directory() else { return };
         let Some(current) = msg["version"].as_str().filter(|text| version(text).is_ok()) else {
             return;
         };
+        if self.report_version(id, current) {
+            host.event(PhoneEvent::Changed);
+        }
+        if msg["idle"] != true {
+            return;
+        }
         let Some(slot) = self.reserve(id) else { return };
         let check = Update {
             host: host.clone(),
@@ -523,8 +535,8 @@ impl Updates {
         let current = current.to_owned();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(message) = check.run(&folder, &current).await {
-                check.status(message);
+            if let Err(message) = check.check_enrollment(&folder, &current).await {
+                check.status(message.clone());
                 check.host.tv.send(
                     &check.id,
                     &check.session,
@@ -602,7 +614,7 @@ impl Update {
                     .get(&self.id)
                     .is_some_and(|device| device.status.is_some())
                 {
-                    self.status("Set up private updates on this PC first.");
+                    self.status("Choose Manage TV to set up local signing on this PC first.");
                 }
                 return Ok(());
             }
@@ -619,6 +631,13 @@ impl Update {
                 "The TV address changed. Check its network settings and enroll the new address.",
             );
             return Ok(());
+        }
+        // The portable feed is reserved for Windows-protected enrollment.
+        if enrollment.channel == "portable"
+            || enrollment.feed
+                == "https://github.com/Svovoniks/BlackPearlTizen/releases/latest/download/portable.json"
+        {
+            return Err(REJECTED);
         }
         let feed = feed_url(&enrollment.feed)?;
         let transport = enrollment.transport(&feed)?;
@@ -660,20 +679,21 @@ impl Update {
             self.status(DEFERRED);
             return Ok(());
         }
+        self.record_install(&receipt, &installed).await
+    }
+
+    async fn record_install(&self, receipt: &Path, installed: &str) -> Check<()> {
         let temp = receipt.with_extension("installed.tmp");
-        fs::write(&temp, &installed).await.map_err(|_| INSTALLER)?;
+        fs::write(&temp, installed).await.map_err(|_| INSTALLER)?;
         fs::rename(temp, receipt).await.map_err(|_| INSTALLER)?;
         self.status(format!(
             "Installer reported {installed}. Waiting for the TV to confirm."
         ));
-        self.host
-            .updates
-            .devices
-            .lock()
-            .unwrap()
-            .entry(self.id.clone())
-            .or_default()
-            .next = None;
+        let mut devices = self.host.updates.devices.lock().unwrap();
+        let device = devices.entry(self.id.clone()).or_default();
+        device.next = None;
+        device.available = None;
+        device.requested = None;
         Ok(())
     }
 

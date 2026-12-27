@@ -5,6 +5,13 @@ using System.Security.Cryptography;
 using BlackPearl.Core;
 using LibVLCSharp.Shared;
 using System.Diagnostics;
+if (args.FirstOrDefault() == "--tv-updates")
+{
+    static void Test(bool ok, string note) { if (!ok) throw new Exception(note); Console.WriteLine("PASS " + note); }
+    await TvReleaseFixture.Run(Test);
+    await TvLocalFixture.Run(Test);
+    return;
+}
 
 if (args.FirstOrDefault() == "--tmdb-access")
 {
