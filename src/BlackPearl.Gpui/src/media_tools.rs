@@ -79,7 +79,7 @@ pub(crate) fn video_filter(
     graph
 }
 
-/// Indexed files can seek directly to a piece. MPEG streams can seek
+/// Indexed files seek directly or include a short AAC lead-in. MPEG streams can seek
 /// *past* the preceding keyframe, and a bitmap cue can start in a previous
 /// piece. Decode a bounded lead-in in those cases and trim on the original
 /// timeline. A seek late in a movie must not reread it from the beginning.
@@ -97,24 +97,37 @@ impl SegmentInput {
         }
     }
 
-    pub fn append(&self, cmd: &mut Command, path: &Path, graph: &str, start_ms: u64, audio: bool) {
+    pub fn append(
+        &self,
+        cmd: &mut Command,
+        path: &Path,
+        graph: &str,
+        start_ms: u64,
+        audio: Option<String>,
+    ) {
         let lead = if self.preroll {
-            start_ms.min(12_000)
+            12_000
+        } else if audio.is_some() {
+            AAC_LEAD_MS
         } else {
             0
         };
+        let lead = start_ms.min(lead);
         let seek = start_ms - lead;
         if seek > 0 {
             cmd.args(["-ss", &format!("{:.3}", seek as f64 / 1000.)]);
         }
+        // Read beyond the end of a piece to let the AAC encoder finish
+        // with real samples. The extra video never reaches the scaler.
+        let tail = if audio.is_some() { AAC_TAIL_MS } else { 0 };
         cmd.args([
             "-t",
-            &format!("{:.3}", (lead + 4000) as f64 / 1000.),
+            &format!("{:.3}", (lead + 4000 + tail) as f64 / 1000.),
             "-copyts",
             "-i",
         ])
         .arg(path);
-        if lead > 0 {
+        if lead > 0 || tail > 0 {
             // The first decoded frame after a TS seek may be later than
             // the demuxer's audio start. Bound both ends on the same clock.
             let start = self.origin + start_ms as f64 / 1000.;
@@ -123,14 +136,79 @@ impl SegmentInput {
             // still receives earlier packets and holds the active picture.
             let filtered = graph.replacen("]scale=", &format!("]trim={window},scale="), 1);
             cmd.args(["-filter_complex", &filtered]);
-            if audio {
-                cmd.args(["-af", &format!("atrim={window}")]);
-            }
         } else {
             cmd.args(["-filter_complex", graph]);
         }
         cmd.args(["-map", "[out]"]);
+        if let Some(map) = audio {
+            aac(cmd, &map, self.origin, start_ms, 4000);
+        }
     }
+}
+
+const AAC_LEAD_MS: u64 = 350;
+const AAC_TAIL_MS: u64 = 125;
+
+/// The phone's audio-only stream uses the PC player's zero-based position.
+/// Normalizing the file origin keeps its timing independent of the container.
+pub(crate) fn sound_piece(
+    cmd: &mut Command,
+    path: &Path,
+    track: usize,
+    start_ms: u64,
+    length_ms: u64,
+) {
+    let lead = start_ms.min(AAC_LEAD_MS);
+    let seek = start_ms - lead;
+    if seek > 0 {
+        cmd.args(["-ss", &format!("{:.3}", seek as f64 / 1000.)]);
+    }
+    cmd.args([
+        "-t",
+        &format!("{:.3}", (lead + length_ms + AAC_TAIL_MS) as f64 / 1000.),
+        "-copyts",
+        "-start_at_zero",
+        "-i",
+    ])
+    .arg(path);
+    aac(cmd, &format!("0:a:{track}"), 0., start_ms, length_ms);
+}
+
+/// Four seconds is 187.5 AAC frames. Assign whole frames to each piece on
+/// a common 48 kHz clock, independent of request order. Decode extra input
+/// for the resampler, warm the encoder with eight frames, and keep only
+/// packets belonging to this piece. Otherwise each fresh AAC encoder adds
+/// priming and trailing silence, overlapping the next piece by ~32 ms.
+fn aac(cmd: &mut Command, map: &str, origin: f64, start_ms: u64, length_ms: u64) {
+    const FRAME: i128 = 1024;
+    let base = (origin * 48_000.).round() as i64;
+    let boundary = |ms: u64| i128::from(base) + (i128::from(ms) * 48 + FRAME - 1) / FRAME * FRAME;
+    let first = boundary(start_ms);
+    let end = boundary(start_ms + length_ms);
+    let warm = if start_ms == 0 {
+        first
+    } else {
+        first - 8 * FRAME
+    };
+    // first_pts uses the input sample rate, so normalize it before aligning.
+    let filter = format!(
+        "aresample=48000,aresample=48000:first_pts={warm},atrim=end_pts={}",
+        end + 3 * FRAME
+    );
+    // FFmpeg's noise bitstream filter with only a drop expression discards
+    // whole encoded packets without modifying the retained samples.
+    // Keep the very first priming packet so the decoder has its overlap
+    // before playback begins. Later pieces already have that from the
+    // preceding piece and must never send the same timestamp twice.
+    let packets = if start_ms == 0 {
+        format!("noise=drop='gte(pts,{end})'")
+    } else {
+        format!("noise=drop='lt(pts,{first})+gte(pts,{end})'")
+    };
+    cmd.args([
+        "-map", map, "-af", &filter, "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
+        "-bsf:a", &packets,
+    ]);
 }
 
 pub(crate) fn image_subtitle(codec: &str) -> bool {
@@ -138,6 +216,76 @@ pub(crate) fn image_subtitle(codec: &str) -> bool {
         codec,
         "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
     )
+}
+
+// Decode a continuous test tone across piece boundaries. Checking duration
+// alone misses overlapping AAC encoder delay and silence at each restart.
+#[cfg(test)]
+pub(crate) fn check_tone(pieces: &[Vec<u8>]) -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("joined.ts");
+    std::fs::write(&path, pieces.concat())?;
+    let probe = command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "packet=pts",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()?;
+    anyhow::ensure!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let packets = info["packets"].as_array().unwrap();
+    // One 1024-sample frame at 48 kHz equals 1920 ticks at 90 kHz.
+    assert!(packets.len() >= (pieces.len() - 1) * 187);
+    for pair in packets.windows(2) {
+        assert_eq!(
+            pair[1]["pts"].as_i64().unwrap() - pair[0]["pts"].as_i64().unwrap(),
+            1920,
+            "{pair:?}"
+        );
+    }
+    let decoded = command("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        decoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    let pcm = &decoded.stdout;
+    let margin = 4800 * 2;
+    assert!(pcm.len() > (pieces.len() - 1) * 48000 * 4 * 2);
+    for (i, window) in pcm[margin..pcm.len() - margin]
+        .as_chunks::<{ 240 * 2 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            window
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|v| i16::from_le_bytes(*v).unsigned_abs() > 512),
+            "Silent 5 ms window at {} ms",
+            100 + i * 5
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

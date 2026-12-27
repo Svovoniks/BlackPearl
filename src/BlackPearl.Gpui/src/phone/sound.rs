@@ -298,37 +298,28 @@ impl Stream {
             "file",
             "-format_whitelist",
             "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,flv,avi,mpeg,mpegts,asf,ogg,mp3,flac,wav,aac",
-            "-ss",
-            &format!("{:.3}", start as f64 / 1000.),
-            "-i",
-        ])
-        .arg(&self.source.path)
-        .args([
-            "-map",
-            &format!("0:a:{audio}"),
+        ]);
+        crate::media_tools::sound_piece(
+            &mut cmd,
+            &self.source.path,
+            audio,
+            start as u64,
+            length as u64,
+        );
+        cmd.args([
             "-vn",
             "-sn",
             "-dn",
             "-map_metadata",
             "-1",
-            "-t",
-            &format!("{:.3}", length as f64 / 1000.),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
             "-output_ts_offset",
-            &format!("{:.6}", 10. + start as f64 / 1000. + 1024. / 48000.),
+            "10",
             "-muxdelay",
             "0",
             "-muxpreload",
             "0",
             "-mpegts_flags",
-            "+resend_headers",
+            "+resend_headers+initial_discontinuity",
             "-f",
             "mpegts",
             "pipe:1",
@@ -505,7 +496,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "anullsrc=r=48000:cl=stereo",
+                "sine=frequency=460:sample_rate=44100",
                 "-t",
                 "9",
                 "-map",
@@ -556,6 +547,16 @@ mod tests {
                 .parse::<f64>()
                 .unwrap();
             assert!((start - 14.).abs() < 0.03, "{start}");
+            // Leave the last piece uncached for the failure path below.
+            let pieces: Vec<_> = (0..2)
+                .map(|n| {
+                    sound
+                        .read("a", &format!("stream/{id}/{n}"), 0, 262144)
+                        .unwrap()
+                        .1
+                })
+                .collect();
+            crate::media_tools::check_tone(&pieces).unwrap();
         }
         // Conversion failure must release mute, even if the phone keeps asking for time.
         std::fs::remove_file(path).unwrap();

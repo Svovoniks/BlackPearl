@@ -385,7 +385,7 @@ impl Conversion {
                 &self.path,
                 &self.graph,
                 start,
-                self.audio.is_some(),
+                self.audio.map(|i| format!("0:{i}")),
             );
             cmd.args([
                 "-map_metadata",
@@ -408,22 +408,6 @@ impl Conversion {
                 &format!("{}k", self.kbps),
                 "-bufsize",
                 &format!("{}k", self.kbps * 2),
-            ]);
-            if let Some(audio) = self.audio {
-                cmd.args([
-                    "-map",
-                    &format!("0:{audio}"),
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "160k",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "48000",
-                ]);
-            }
-            cmd.args([
                 "-output_ts_offset",
                 "10",
                 "-muxdelay",
@@ -431,7 +415,7 @@ impl Conversion {
                 "-muxpreload",
                 "0",
                 "-mpegts_flags",
-                "+resend_headers",
+                "+resend_headers+initial_discontinuity",
                 "-f",
                 "mpegts",
                 "pipe:1",

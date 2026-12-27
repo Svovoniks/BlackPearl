@@ -40,6 +40,7 @@ fn transport_stream_has_no_gaps_between_independently_requested_pieces() -> Resu
         let id = reply["streamId"].as_str().unwrap();
         let mut frames = [0; 6];
         let mut starts = [0.; 6];
+        let mut pieces = vec![Vec::new(); 6];
         // Sequential playback, then seeks beyond the decoder lead-in.
         for i in [0, 1, 2, 5, 3, 4] {
             let resource = format!("stream/{id}/{i}");
@@ -57,7 +58,8 @@ fn transport_stream_has_no_gaps_between_independently_requested_pieces() -> Resu
                 }
             }
             let path = f.root.path().join("piece.ts");
-            fs::write(&path, bytes)?;
+            fs::write(&path, &bytes)?;
+            pieces[i] = bytes;
             let result = crate::media_tools::command("ffprobe")
                 .args([
                     "-v",
@@ -78,6 +80,7 @@ fn transport_stream_has_no_gaps_between_independently_requested_pieces() -> Resu
             starts[i] = video["start_time"].as_str().unwrap().parse::<f64>()?;
         }
         assert_eq!(frames, [96; 6], "{client} starts {starts:?}");
+        crate::media_tools::check_tone(&pieces)?;
         for pair in starts.windows(2) {
             assert!(
                 (pair[1] - pair[0] - 4.).abs() < 0.001,

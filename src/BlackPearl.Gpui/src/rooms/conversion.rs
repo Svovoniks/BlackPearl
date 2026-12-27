@@ -596,22 +596,8 @@ impl Converter {
             Path::new(&self.path),
             &self.graph,
             start,
-            self.audio.is_some(),
+            self.audio.map(|i| format!("0:a:{i}")),
         );
-        if let Some(audio) = self.audio {
-            cmd.args([
-                "-map",
-                &format!("0:a:{audio}"),
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-            ]);
-        }
         cmd.args(["-sn", "-dn", "-c:v", codec, "-threads:v", "2"]);
         if codec == "libx264" {
             cmd.args(["-preset", "veryfast", "-crf", "22", "-sc_threshold", "0"]);
@@ -641,7 +627,7 @@ impl Converter {
             "-muxpreload",
             "0",
             "-mpegts_flags",
-            "+resend_headers",
+            "+resend_headers+initial_discontinuity",
             "-f",
             "mpegts",
         ])
