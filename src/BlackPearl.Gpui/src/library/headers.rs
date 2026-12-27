@@ -8,16 +8,18 @@ pub(crate) struct HeaderProbe {
     path: String,
     size: Option<i64>,
     modified: Option<i64>,
+    only_tracks: bool,
 }
 
 impl MediaItem {
     pub(crate) fn missing_headers(&self) -> Option<HeaderProbe> {
+        let only_tracks = self.file_video_width.is_some()
+            && self.file_video_height.is_some()
+            && self.file_runtime_minutes.is_some();
         if self.is_music()
             || self.is_virtual
             || !self.available
-            || (self.file_video_width.is_some()
-                && self.file_video_height.is_some()
-                && self.file_runtime_minutes.is_some())
+            || (only_tracks && !self.needs_track_headers)
             || !Path::new(&self.path).is_absolute()
             || self.path.starts_with("//")
             || self.path.starts_with(r"\\")
@@ -30,6 +32,7 @@ impl MediaItem {
             path: self.path.clone(),
             size: self.file_size,
             modified: self.file_write_time,
+            only_tracks,
         })
     }
 }
@@ -52,15 +55,26 @@ impl HeaderProbe {
         let mut details = MediaItem {
             path: self.path.clone(),
             file_size: Some(before.0),
+            file_write_time: Some(before.1),
             ..Default::default()
         };
-        if tracks::probe(&mut details).is_none() {
-            return Ok(false);
+        let key = tracks::file_key(&details).unwrap();
+        if self.only_tracks {
+            return tracks::refresh_headers(db, Path::new(&self.path), &key);
         }
-        self.save(db, before, &details)
+        let Some(list) = tracks::probe(&mut details) else {
+            return tracks::refresh_headers(db, Path::new(&self.path), &key);
+        };
+        self.save(db, before, &details, Some((&key, &list)))
     }
 
-    fn save(&self, db: &mut Connection, before: (i64, i64), details: &MediaItem) -> Result<bool> {
+    fn save(
+        &self,
+        db: &mut Connection,
+        before: (i64, i64),
+        details: &MediaItem,
+        tracks: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if self.signature() != Some(before) {
             return Ok(false);
@@ -86,6 +100,9 @@ impl HeaderProbe {
             "UPDATE media SET json=?1 WHERE id=?2",
             params![serde_json::to_string(&current)?, self.id],
         )?;
+        if let Some((key, list)) = tracks {
+            tracks::save_list(&tx, &self.path, key, list)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -133,16 +150,16 @@ mod tests {
         // A rescan can change just the timestamp while the probe runs.
         row.file_write_time = Some(before.1 + 1);
         library.save(&row)?;
-        assert!(!probe.save(&mut db, before, &details)?);
+        assert!(!probe.save(&mut db, before, &details, None)?);
         row.file_write_time = None;
         row.title = "Edited".into();
         row.runtime_minutes = Some(102);
         row.locked_fields.push("RuntimeMinutes".into());
         library.save(&row)?;
         std::fs::write(&path, b"replacement")?;
-        assert!(!probe.save(&mut db, before, &details)?);
+        assert!(!probe.save(&mut db, before, &details, None)?);
         let updated = probe.signature().unwrap();
-        assert!(probe.save(&mut db, updated, &details)?);
+        assert!(probe.save(&mut db, updated, &details, None)?);
         let item = store::raw_item(&db, &row.id)?.unwrap();
         assert_eq!(item.title, "Edited");
         assert_eq!(
@@ -151,7 +168,7 @@ mod tests {
         );
         assert_eq!(item.file_video_height, Some(800));
         assert!(item.missing_headers().is_none());
-        assert!(!probe.save(&mut db, updated, &details)?);
+        assert!(!probe.save(&mut db, updated, &details, None)?);
         // An editor opened before the probe must also retain the header.
         library.save(&row)?;
         assert_eq!(
@@ -185,7 +202,7 @@ mod tests {
             ..Default::default()
         };
         let mut db = library.connect()?;
-        assert!(probe.save(&mut db, before, &picture)?);
+        assert!(probe.save(&mut db, before, &picture, None)?);
         let saved = store::raw_item(&db, &item.id)?.unwrap();
         assert_eq!(
             (saved.file_video_width, saved.file_video_height),

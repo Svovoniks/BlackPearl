@@ -73,6 +73,10 @@ impl DetailTracks {
                 bitmap: bitmap_subtitle(s["codec_name"].as_str().unwrap_or_default()),
             });
         }
+        if let Some(headers) = crate::library::track_headers(file) {
+            Track::apply_headers(&mut result.audio, true, &headers);
+            Track::apply_headers(&mut result.subtitles, false, &headers);
+        }
         for path in subtitle_files(file) {
             result.subtitles.push(Track {
                 id: result.subtitles.len() as i64 + 1,
@@ -91,6 +95,11 @@ impl DetailTracks {
             });
         }
         result
+    }
+
+    pub(crate) fn code(&self, audio: bool, index: usize) -> Option<&'static str> {
+        let tracks = if audio { &self.audio } else { &self.subtitles };
+        language(&tracks.get(index)?.language)
     }
 
     pub fn labels(&self) -> Option<(String, String)> {
@@ -158,3 +167,6 @@ mod tests {
         assert!(DetailTracks::default().labels().is_none());
     }
 }
+
+#[cfg(test)]
+mod container_tests;

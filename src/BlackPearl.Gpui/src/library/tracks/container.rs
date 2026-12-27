@@ -14,9 +14,53 @@ pub(super) struct Tag {
 }
 
 #[derive(Default)]
-pub(super) struct Headers {
-    pub audio: Vec<Tag>,
-    pub subtitles: Vec<Tag>,
+pub(crate) struct Headers {
+    pub(super) audio: Vec<Tag>,
+    pub(super) subtitles: Vec<Tag>,
+}
+
+impl Headers {
+    pub(super) fn track(&self, audio: bool, count: usize, index: usize) -> Option<&Tag> {
+        let tracks = if audio { &self.audio } else { &self.subtitles };
+        // Count each kind separately. Never apply a tag to a different
+        // stream when a decoder omits a track it cannot play.
+        if tracks.len() != count {
+            return None;
+        }
+        tracks.get(index)
+    }
+
+    pub(crate) fn language<'a>(
+        &'a self,
+        audio: bool,
+        count: usize,
+        index: usize,
+        fallback: &'a str,
+    ) -> &'a str {
+        self.track(audio, count, index)
+            .map_or(fallback, |t| t.language.as_deref().unwrap_or_default())
+    }
+
+    pub(in crate::library) fn list(&self) -> String {
+        let mut tracks = Vec::new();
+        for (prefix, tags) in [('a', &self.audio), ('s', &self.subtitles)] {
+            for tag in tags {
+                let id = tag.position;
+                let lang = tag
+                    .language
+                    .as_deref()
+                    .and_then(super::language)
+                    .unwrap_or_default();
+                tracks.push((id, format!("{prefix}{id}={lang}")));
+            }
+        }
+        tracks.sort_unstable_by_key(|t| t.0);
+        tracks
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>()
+            .join(";")
+    }
 }
 
 struct Reader {
@@ -219,22 +263,36 @@ impl Reader {
     }
 }
 
-pub(super) fn read(path: &Path) -> Option<Headers> {
-    let matroska = match extension(path).as_str() {
-        "mkv" | "mka" | "mks" | "webm" => true,
-        "mp4" | "m4a" | "m4v" | "mov" | "3gp" | "3g2" => false,
-        _ => return None,
-    };
+enum Format {
+    Matroska,
+    Mp4,
+}
+fn format(path: &Path) -> Option<Format> {
+    match extension(path).as_str() {
+        "mkv" | "mka" | "mks" | "webm" => Some(Format::Matroska),
+        "mp4" | "m4a" | "m4v" | "mov" | "3gp" | "3g2" => Some(Format::Mp4),
+        _ => None,
+    }
+}
+
+pub(super) fn supported(path: &Path) -> bool {
+    format(path).is_some()
+}
+
+pub(crate) fn read(path: &Path) -> Option<Headers> {
+    let format = format(path)?;
+    if path.to_string_lossy().contains("://") {
+        return None;
+    }
     let file = File::open(path).ok()?;
     let range = 0..file.metadata().ok()?.len();
     let mut reader = Reader {
         file: BufReader::new(file),
         budget: 4096,
     };
-    if matroska {
-        reader.matroska(range)
-    } else {
-        reader.mp4(range)
+    match format {
+        Format::Matroska => reader.matroska(range),
+        Format::Mp4 => reader.mp4(range),
     }
 }
 

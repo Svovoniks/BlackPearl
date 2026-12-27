@@ -495,7 +495,7 @@ pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = db.prepare("SELECT key, value FROM settings WHERE key GLOB 'watched:*' OR key GLOB 'position:*'
         OR key GLOB 'played:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
         OR key GLOB 'version:*' OR key GLOB 'duration:*' OR key GLOB 'trackList:*' OR key GLOB 'trackLanguage:*'
-        OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'sidecars:*'")?;
+        OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'trackHeader:*' OR key GLOB 'sidecars:*'")?;
     Ok(stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)

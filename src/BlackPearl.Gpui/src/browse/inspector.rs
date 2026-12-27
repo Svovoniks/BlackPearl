@@ -24,12 +24,14 @@ impl Inspector {
 }
 struct Group {
     title: String,
+    track: Option<(bool, usize)>,
     fields: Vec<(String, String)>,
 }
 impl Group {
     fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            track: None,
             fields: vec![],
         }
     }
@@ -154,10 +156,14 @@ fn inspect(path: &str, video: bool) -> (Vec<Group>, crate::player::DetailTracks)
                 } else {
                     label.to_owned()
                 };
-                if let Some(lang) = s["tags"]["language"].as_str().filter(|&s| s != "und") {
+                let embedded = video && matches!(kind, "audio" | "subtitle");
+                if !embedded
+                    && let Some(lang) = s["tags"]["language"].as_str().filter(|&s| s != "und")
+                {
                     title.push_str(&format!(" · {}", search::language(lang)));
                 }
                 let mut group = Group::new(title);
+                group.track = embedded.then_some((kind == "audio", i));
                 for (key, name) in [
                     ("codec_long_name", "Codec"),
                     ("codec_name", "Codec ID"),
@@ -277,6 +283,18 @@ impl Browse {
                         let labels = tracks.labels();
                         if this.inspector.tracks != labels {
                             this.inspector.tracks = labels;
+                            for group in &mut this.inspector.groups {
+                                if let Some((audio, index)) = group.track {
+                                    if let Some(pos) = group.title.find(" · ") {
+                                        group.title.truncate(pos);
+                                    }
+                                    if let Some(code) = tracks.code(audio, index) {
+                                        group
+                                            .title
+                                            .push_str(&format!(" · {}", search::language(code)));
+                                    }
+                                }
+                            }
                             cx.notify();
                         }
                     })

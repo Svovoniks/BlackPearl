@@ -149,6 +149,23 @@ pub struct Track {
     pub bitmap: bool,
 }
 
+impl Track {
+    // FFmpeg and libmpv can synthesize English. Correct that before
+    // formatting the label or deciding whether identification is needed.
+    pub(super) fn apply_headers(
+        tracks: &mut [Self],
+        audio: bool,
+        headers: &crate::library::TrackHeaders,
+    ) {
+        let count = tracks.iter().filter(|t| t.external.is_none()).count();
+        let embedded = tracks.iter_mut().filter(|t| t.external.is_none());
+        for (index, track) in embedded.enumerate() {
+            track.language = headers
+                .language(audio, count, index, &track.language)
+                .to_owned();
+        }
+    }
+}
 pub(super) fn bitmap_subtitle(codec: &str) -> bool {
     matches!(
         codec,
@@ -410,7 +427,8 @@ impl Client {
     fn millis(&self, key: &str) -> i64 {
         (self.property(key).parse::<f64>().unwrap_or(0.).max(0.) * 1000.).round() as i64
     }
-    fn tracks(&self, state: &mut Playback) {
+    fn tracks(&self, state: &mut Playback, headers: &crate::library::TrackHeaders) {
+        let mut channels = Vec::new();
         state.audio.clear();
         state.subtitles.clear();
         state.audio_only = true;
@@ -436,22 +454,9 @@ impl Client {
             let Ok(id) = get("id").parse::<i64>() else {
                 continue;
             };
-            let language = get("lang");
-            let title = get("title");
-            let channels = get("audio-channels");
-            let label = match (title.is_empty(), language.is_empty()) {
-                (false, false) if !title.to_lowercase().contains(&language.to_lowercase()) => {
-                    format!("{title} · {language}")
-                }
-                (false, _) => title,
-                (true, false) => language.clone(),
-                _ => format!("Track {id}"),
-            };
-            let label = match channels.as_str() {
-                "6" => format!("{label} 5.1"),
-                "8" => format!("{label} 7.1"),
-                _ => label,
-            };
+            if kind == "audio" {
+                channels.push(get("audio-channels"));
+            }
             let selected = get("selected") == "yes"
                 && (kind != "sub" || self.property("sub-visibility") != "no");
             let external = (get("external") == "yes").then(|| get("external-filename"));
@@ -460,11 +465,37 @@ impl Client {
                 status: LanguageStatus::Tagged,
                 id,
                 selected,
-                label,
-                language,
+                label: get("title"),
+                language: get("lang"),
                 external,
                 bitmap,
             });
+        }
+        Track::apply_headers(&mut state.audio, true, headers);
+        Track::apply_headers(&mut state.subtitles, false, headers);
+        for track in state.audio.iter_mut().chain(&mut state.subtitles) {
+            let language = &track.language;
+            if track.label.is_empty() {
+                track.label = if language.is_empty() {
+                    format!("Track {}", track.id)
+                } else {
+                    language.clone()
+                };
+            } else if !language.is_empty()
+                && !track
+                    .label
+                    .to_lowercase()
+                    .contains(&language.to_lowercase())
+            {
+                track.label.push_str(&format!(" · {language}"));
+            }
+        }
+        for (track, channels) in state.audio.iter_mut().zip(channels) {
+            match channels.as_str() {
+                "6" => track.label.push_str(" 5.1"),
+                "8" => track.label.push_str(" 7.1"),
+                _ => (),
+            }
         }
         if state.audio_only {
             state.artist = self.property("metadata/by-key/artist");
@@ -517,6 +548,9 @@ impl Client {
     }
     fn control(&self, path: &Path, rx: Receiver<Command>, inbox: &Inbox) -> Result<()> {
         self.command(&[c"loadfile", &path_string(path)?])?;
+        // This is the decoder worker. Read once, never on the UI thread or
+        // again for a later audio switch or added sidecar.
+        let headers = crate::library::track_headers(path).unwrap_or_default();
         let mut state = Playback::default();
         let mut loaded = false;
         let mut dirty = false;
@@ -568,7 +602,7 @@ impl Client {
                 self.execute(Command::Seek(ms))?;
             }
             if loaded && refresh_tracks {
-                self.tracks(&mut state);
+                self.tracks(&mut state, &headers);
                 refresh_tracks = false;
                 dirty = true;
             }

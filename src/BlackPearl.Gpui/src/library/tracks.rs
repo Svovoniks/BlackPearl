@@ -2,7 +2,7 @@ use super::names::{extension, stem};
 use super::*;
 use std::process::Stdio;
 
-mod container;
+pub(super) mod container;
 
 pub(crate) fn language(s: &str) -> Option<&'static str> {
     use isolang::Language;
@@ -206,6 +206,39 @@ fn embedded_track(list: &str, prefix: char, ordinal: i64) -> Option<(&str, &str)
         .nth(index)
 }
 
+// Old Rust scans stored FFmpeg's implied English in trackList. Keep the
+// existing file key so that migrating a list preserves the detections.
+pub(super) fn needs_headers(path: &Path, key: &str, settings: &HashMap<String, String>) -> bool {
+    container::supported(path) && !settings.contains_key(&format!("trackHeader:{key}"))
+}
+
+pub(super) fn save_list(db: &Connection, path: &str, key: &str, list: &str) -> Result<()> {
+    store::put(db, &format!("trackList:{key}"), list)?;
+    store::put(db, &format!("trackLanguageFile:{key}"), path)?;
+    if container::supported(Path::new(path)) {
+        store::put(db, &format!("trackHeader:{key}"), "1")?;
+    }
+    Ok(())
+}
+
+// Called only by background workers. A file can be played or opened in
+// Details before the post-startup pass has reached its old cache entry.
+pub(super) fn refresh_headers(db: &mut Connection, path: &Path, key: &str) -> Result<bool> {
+    if !container::supported(path) || store::setting(db, &format!("trackHeader:{key}"))?.is_some() {
+        return Ok(false);
+    }
+    let Some(tags) = container::read(path) else {
+        return Ok(false);
+    };
+    if current_file(path).as_deref().ok() != Some(key) {
+        return Ok(false);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    save_list(&tx, &path.to_string_lossy(), key, &tags.list())?;
+    tx.commit()?;
+    Ok(true)
+}
+
 // Phone conversions already know FFmpeg's absolute stream indexes. The old
 // desktop stored detections under container positions, even before a track
 // list was cached. New detections can also precede a scan and use ordinals.
@@ -225,17 +258,12 @@ impl ConversionLanguages {
         stream: u64,
         probe: Option<&'a str>,
     ) -> Option<&'a str> {
-        let tracks = if audio {
-            &self.headers.audio
-        } else {
-            &self.headers.subtitles
-        };
-        let (id, tag) = if tracks.len() == count {
-            let track = tracks.get(index)?;
-            (track.position, track.language.as_deref())
-        } else {
-            (stream, probe)
-        };
+        let (id, tag) = self
+            .headers
+            .track(audio, count, index)
+            .map_or((stream, probe), |track| {
+                (track.position, track.language.as_deref())
+            });
         if tag.and_then(language).is_some() {
             return tag;
         }
@@ -284,6 +312,7 @@ impl Library {
         ensure!(ordinal > 0, "Embedded track positions start at 1");
         let key = current_file(path)?;
         let mut db = self.connect()?;
+        refresh_headers(&mut db, path, &key)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prefix = if audio { 'a' } else { 's' };
         let list = store::setting(&tx, &format!("trackList:{key}"))?.unwrap_or_default();
@@ -307,7 +336,8 @@ impl Library {
     pub fn track_language(&self, path: &Path, audio: bool, ordinal: i64) -> Result<Option<String>> {
         ensure!(ordinal > 0, "Embedded track positions start at 1");
         let key = current_file(path)?;
-        let db = self.connect()?;
+        let mut db = self.connect()?;
+        refresh_headers(&mut db, path, &key)?;
         let prefix = if audio { 'a' } else { 's' };
         if let Some(list) = store::setting(&db, &format!("trackList:{key}"))?
             && let Some((id, tag)) = embedded_track(&list, prefix, ordinal)
@@ -340,40 +370,47 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
             .filter(|s| !s.is_empty())
             .cloned()
     }) {
-        if let Some(known) = settings.get(&format!("trackOrdinals:{key}"))
-            && let Ok(entries) = serde_json::from_str::<BTreeMap<String, String>>(known)
-        {
-            for (id, value) in entries {
-                if id.starts_with('a') {
-                    append(&mut item.audio_languages, &value);
-                }
-                if id.starts_with('s') {
-                    item.has_subtitles = true;
-                    append(&mut item.subtitle_languages, &value);
-                }
+        item.needs_track_headers = needs_headers(Path::new(&item.path), &key, settings);
+        let ordinals = settings
+            .get(&format!("trackOrdinals:{key}"))
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+            .unwrap_or_default();
+        let mut add = |prefix, value: &str| match prefix {
+            'a' => append(&mut item.audio_languages, value),
+            's' => {
+                item.has_subtitles = true;
+                append(&mut item.subtitle_languages, value);
             }
-        }
-
+            _ => (),
+        };
         if let Some(tracks) = settings.get(&format!("trackList:{key}")) {
             item.tracks_known = true;
+            let (mut audio, mut subtitles) = (0, 0);
             for entry in tracks.split(';') {
                 let Some((track, tag)) = entry.split_once('=') else {
                     continue;
                 };
+                let (prefix, number) = match track.chars().next() {
+                    Some('a') => ('a', &mut audio),
+                    Some('s') => ('s', &mut subtitles),
+                    _ => continue,
+                };
+                *number += 1;
                 let value = if tag.is_empty() {
                     settings
                         .get(&format!("trackLanguage:{key}:{track}"))
+                        .or_else(|| ordinals.get(&format!("{prefix}{number}")))
                         .map(String::as_str)
                         .unwrap_or_default()
                 } else {
                     tag
                 };
-                if track.starts_with('a') {
-                    append(&mut item.audio_languages, value);
-                }
-                if track.starts_with('s') {
-                    item.has_subtitles = true;
-                    append(&mut item.subtitle_languages, value);
+                add(prefix, value);
+            }
+        } else {
+            for (track, value) in ordinals {
+                if let Some(prefix) = track.chars().next() {
+                    add(prefix, &value);
                 }
             }
         }
@@ -461,5 +498,8 @@ pub(super) fn probe(item: &mut MediaItem) -> Option<String> {
     // A readable container with no video is different from an offline file.
     item.file_video_width.get_or_insert(0);
     item.file_video_height.get_or_insert(0);
-    Some(encoded.join(";"))
+    Some(
+        container::read(Path::new(&item.path))
+            .map_or_else(|| encoded.join(";"), |tags| tags.list()),
+    )
 }

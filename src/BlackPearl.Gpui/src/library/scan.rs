@@ -262,11 +262,18 @@ impl Library {
                 if parsed.is_extra && old.is_none() {
                     continue;
                 }
-                let cached = unchanged.is_some_and(|item| item.file_runtime_minutes.is_some())
-                    && tracks::file_key(&parsed)
-                        .is_some_and(|key| settings.contains_key(&format!("trackList:{key}")));
-                let tracks = if music || parsed.is_extra || write_time.is_none() || cached {
+                let cached = tracks::file_key(&parsed).filter(|key| {
+                    unchanged.is_some_and(|item| item.file_runtime_minutes.is_some())
+                        && settings.contains_key(&format!("trackList:{key}"))
+                });
+                let tracks = if music || parsed.is_extra || write_time.is_none() {
                     None
+                } else if let Some(key) = cached {
+                    if tracks::needs_headers(path, &key, &settings) {
+                        tracks::container::read(path).map(|tags| tags.list())
+                    } else {
+                        None
+                    }
                 } else {
                     tracks::probe(&mut parsed)
                 };
@@ -384,8 +391,7 @@ impl Library {
                 }
             }
             if let (Some(list), Some(file_key)) = (found.tracks, tracks::file_key(&item)) {
-                store::put(&tx, &format!("trackList:{file_key}"), &list)?;
-                store::put(&tx, &format!("trackLanguageFile:{file_key}"), &item.path)?;
+                tracks::save_list(&tx, &item.path, &file_key, &list)?;
             }
             let sidecar_key = format!("sidecars:{}", item.id);
             if settings
