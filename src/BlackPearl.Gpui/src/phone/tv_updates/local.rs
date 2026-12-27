@@ -515,9 +515,17 @@ impl Update {
             return Ok(());
         }
         self.status(format!("TV confirmed {current}. Checking for updates…"));
+        let mut helper = Helper::start()?;
         timeout(
             LIMIT,
-            self.run_local(&receipt, current, manual, requested, revision),
+            self.run_local(
+                &receipt,
+                current,
+                manual,
+                requested,
+                revision,
+                (&mut helper.input, &mut helper.output),
+            ),
         )
         .await
         .map_err(|_| INSTALLER)?
@@ -564,30 +572,36 @@ impl Update {
         manual: bool,
         requested: Option<String>,
         revision: u64,
+        (input, output): (
+            &mut (impl tokio::io::AsyncWrite + Unpin),
+            &mut (impl tokio::io::AsyncBufRead + Unpin),
+        ),
     ) -> Result<(), String> {
-        let mut helper = Helper::start()?;
-        let mut reply = helper
-            .send(
-                &json!({"op":"update","id":self.id,"address":self.address.to_string(),
-            "hostVersion":crate::VERSION,"current":current,"manual":manual,"requested":requested}),
-            )
-            .await?;
+        let request = json!({
+            "op": "update", "id": self.id, "address": self.address.to_string(),
+            "hostVersion": crate::VERSION, "current": current, "manual": manual, "requested": requested
+        });
+        let mut reply = exchange(input, output, &request).await?;
         let mut authorized = None;
+        let mut deferred = None;
         if reply["confirm"] == "install" {
             let offered = reply["version"].as_str().ok_or(INVALID)?;
             let automatic = reply["automatic"].as_bool().ok_or(INVALID)?;
             let permitted =
                 self.permits(current, revision, offered, automatic, requested.as_deref());
-            let allowed = version(offered)? > version(current)?
+            let eligible = version(offered)? > version(current)?
                 && permitted
-                && require_pairing(&self.host, &self.id).is_ok()
+                && require_pairing(&self.host, &self.id).is_ok();
+            let allowed = eligible
                 && self.ready_to_install(offered).await
                 && self.same_target(current, revision)
                 && require_pairing(&self.host, &self.id).is_ok();
             if allowed {
-                authorized = Some(offered.to_owned())
+                authorized = Some(offered.to_owned());
+            } else if eligible && !automatic {
+                deferred = requested;
             }
-            reply = helper.allow(allowed).await?;
+            reply = exchange(input, output, &json!({"allow":allowed})).await?;
         }
         if reply["ok"] != true {
             return Err(INVALID.into());
@@ -608,12 +622,23 @@ impl Update {
         {
             return Err(INVALID.into());
         }
+        let automatic = reply["automatic"].as_bool().ok_or(INVALID)?;
+        // A missed ready handshake defers an approved install. Keep the cooldown
+        // and require a fresh handshake for exactly the same offer and pairing.
+        let retry = deferred.is_some()
+            && !automatic
+            && deferred.as_deref() == available
+            && self.same_target(current, revision)
+            && require_pairing(&self.host, &self.id).is_ok();
         let mut devices = self.host.updates.devices.lock().unwrap();
         if let Some(device) = devices.get_mut(&self.id)
             && device.version.as_deref() == Some(current)
             && device.enrollment_revision == revision
         {
-            device.local_automatic = Some(reply["automatic"].as_bool().ok_or(INVALID)?);
+            if retry && device.available == deferred && device.requested.is_none() {
+                device.requested = deferred;
+            }
+            device.local_automatic = Some(automatic);
             device.available = available.map(str::to_owned);
             if device.next.is_some() {
                 device.status = Some(status.to_owned());
@@ -714,6 +739,95 @@ mod tests {
         assert!(!check.same_target("1.2.3", 3));
         check.host.tv.disconnect(id, &check.session);
         assert!(!check.same_target("1.2.4", 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_install_retries_after_tv_ready_timeout_without_another_click() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut check = target(dir.path())?;
+        check.address = Ipv4Addr::LOCALHOST.into();
+        let id = &check.id;
+        let mut tv = check.host.test_tv(id, &check.session);
+        let pairing = json!([{"id":id, "name":"TV", "secret":protocol::random_hex::<32>(),
+            "pairedAt":0, "lastSeen":0, "television":true}]);
+        check
+            .host
+            .db
+            .set_setting("phoneRemotePhones", &pairing.to_string())?;
+        let updates = &check.host.updates;
+        updates.report_version(id, "1.2.3");
+        updates
+            .saved(&check.host, id, &json!({"automatic":false}))
+            .unwrap();
+        updates
+            .devices
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .available = Some("1.2.4".into());
+        TvController(check.host.clone()).install(id, "1.2.4");
+        let receipt = dir.path().join("tv.installed");
+        for ready in [false, true] {
+            let slot = updates.reserve(id).unwrap();
+            let requested = updates
+                .devices
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .requested
+                .take();
+            let prompt = json!({"confirm":"install","version":"1.2.4","automatic":false});
+            let response = if ready {
+                json!({"ok":true,"installed":"1.2.4","automatic":false})
+            } else {
+                json!({"ok":true,"available":"1.2.4","automatic":false,"status":DEFERRED})
+            };
+            let replies = format!("{prompt}\n{response}\n");
+            let mut commands = Vec::new();
+            let mut output = replies.as_bytes();
+            let run = check.run_local(
+                &receipt,
+                "1.2.3",
+                false,
+                requested,
+                1,
+                (&mut commands, &mut output),
+            );
+            let respond = async {
+                let msg = timeout(Duration::from_secs(2), tv.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(msg["type"], "tv-prepare");
+                if ready {
+                    updates.on_ready(id, &check.session, msg["nonce"].as_str().unwrap());
+                }
+            };
+            let (result, ()) = tokio::join!(run, respond);
+            result.unwrap();
+            let sent = serde_json::Deserializer::from_slice(&commands)
+                .into_iter::<Value>()
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            assert_eq!(sent[0]["requested"], "1.2.4");
+            assert_eq!(sent[1], json!({"allow":ready}));
+            drop(slot);
+            if !ready {
+                assert!(!receipt.exists());
+                assert!(updates.reserve(id).is_none());
+                let mut devices = updates.devices.lock().unwrap();
+                let device = devices.get_mut(id).unwrap();
+                assert_eq!(device.status.as_deref(), Some(DEFERRED));
+                assert_eq!(device.requested.as_deref(), Some("1.2.4"));
+                device.next = Some(Instant::now());
+            }
+        }
+        assert_eq!(fs::read_to_string(receipt).await?, "1.2.4");
+        let devices = updates.devices.lock().unwrap();
+        assert!(devices[id].requested.is_none());
+        assert!(devices[id].available.is_none());
         Ok(())
     }
 
