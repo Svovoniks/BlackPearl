@@ -228,11 +228,11 @@ impl Settings {
         };
         let logs = self
             .button("open-logs", "Open logs folder", true, cx, |s, _, cx| {
-                let path = s
-                    .root
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("No data directory."))?
-                    .join("logs");
+                let path = crate::diagnostics::directory(
+                    s.root
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("No data directory."))?,
+                );
                 std::fs::create_dir_all(&path)?;
                 crate::diagnostics::flush();
                 cx.open_with_system(&path);

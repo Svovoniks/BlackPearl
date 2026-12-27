@@ -132,7 +132,8 @@ fn followed_example(root: &std::path::Path) -> Result<(Engine, String, Request)>
     let engine = Engine {
         lib: lib.clone(),
         root: root.to_owned(),
-        plugins: plugin::discover(root),
+        // Only execute this fixture, even with a real plugin override in the environment.
+        plugins: plugin::discover_in(&root.join("plugins")),
         stop: Stop::default(),
     };
     assert_eq!(engine.plugins.len(), 1);

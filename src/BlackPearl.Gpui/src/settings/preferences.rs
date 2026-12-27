@@ -186,6 +186,9 @@ impl Settings {
                     else{s.save_profile(cx)?;cx.emit(SettingsEvent::PairPhone);}
                     Ok(())
                 })));
+        if enabled && let Some(network) = self.home_network(cx) {
+            main = main.child(network);
+        }
         if let Some(qr) = &self.pairing {
             main = main.child(
                 col()

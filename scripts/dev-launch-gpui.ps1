@@ -69,6 +69,10 @@ $start.UseShellExecute = $false
 $start.WorkingDirectory = $folder
 $start.Environment['BLACKPEARL_DEV_LAUNCH'] = '1'
 $start.Environment['BLACKPEARL_GPUI_DATA'] = $Data
+# Plugin installs, updates and removal belong to the scratch copy too.
+foreach ($key in 'BLACKPEARL_PLUGINS', 'WATCHROOM_PLUGINS') {
+    [void]$start.Environment.Remove($key)
+}
 $start.Environment['BLACKPEARL_DISABLE_UPDATES'] = '1'
 $start.Environment['BLACKPEARL_FOLLOW_SYSTEM'] = 'off'
 $start.Environment['BLACKPEARL_PHONE_LAN'] = if ($PhoneLan) { 'on' } else { 'loopback' }

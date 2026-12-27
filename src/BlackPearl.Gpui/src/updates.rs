@@ -19,7 +19,7 @@ const VERSION: &str = crate::VERSION;
 pub fn installed() -> bool {
     if cfg!(debug_assertions)
         || !cfg!(target_arch = "x86_64")
-        || std::env::var_os("BLACKPEARL_DISABLE_UPDATES").as_deref() == Some("1".as_ref())
+        || crate::profile::setting("DISABLE_UPDATES").as_deref() == Some("1".as_ref())
         || !crate::default_profile().is_some_and(|p| crate::background_profile(&p))
     {
         return false;

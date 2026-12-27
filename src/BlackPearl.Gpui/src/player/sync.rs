@@ -12,7 +12,7 @@ impl Default for RateControl {
         Self {
             candidate: None,
             rate: 1.,
-            tuned: std::env::var("BLACKPEARL_SYNC_EXPERIMENTAL").as_deref() == Ok("1"),
+            tuned: crate::profile::setting("SYNC_EXPERIMENTAL").as_deref() == Some("1".as_ref()),
         }
     }
 }

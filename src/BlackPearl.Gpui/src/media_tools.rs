@@ -14,7 +14,7 @@ fn bundled(dir: &Path, file: &str) -> Option<PathBuf> {
 pub(crate) fn location(tool: &str) -> Option<PathBuf> {
     let file = format!("{tool}{}", env::consts::EXE_SUFFIX);
     if tool == "ffmpeg"
-        && let Some(path) = env::var_os("BLACKPEARL_FFMPEG").filter(|p| !p.is_empty())
+        && let Some(path) = crate::profile::setting("FFMPEG")
     {
         return std::path::absolute(path).ok().filter(|p| p.is_file());
     }

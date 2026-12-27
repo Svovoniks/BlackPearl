@@ -78,12 +78,12 @@ impl Policy {
 struct Source {
     endpoint: url::Url,
     key: String,
-    environment: &'static str,
+    environment: String,
 }
 impl Source {
     fn configured() -> Option<Self> {
-        let value = std::env::var("BLACKPEARL_SENTRY_DSN")
-            .ok()
+        let value = crate::profile::setting("SENTRY_DSN")
+            .and_then(|v| v.into_string().ok())
             .filter(|v| !v.trim().is_empty());
         if let Some(value) = value {
             return Self::parse(value.trim(), "development");
@@ -121,7 +121,9 @@ impl Source {
         Some(Self {
             endpoint,
             key,
-            environment,
+            environment: crate::profile::setting("SENTRY_ENVIRONMENT")
+                .and_then(|v| v.into_string().ok())
+                .unwrap_or_else(|| environment.into()),
         })
     }
 }

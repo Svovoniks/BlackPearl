@@ -97,6 +97,10 @@ impl Shell {
     }
 
     fn phone_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.page == Page::Settings {
+            self.settings.update(cx, |s, cx| s.refresh_home_network(cx));
+        }
         // Bound each pass to keep a burst of seeks from starving window events.
         for _ in 0..32 {
             let pending = if self.items.is_empty() {

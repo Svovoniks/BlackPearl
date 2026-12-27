@@ -55,14 +55,50 @@ fn normalized_type(kind: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn check_unlinked(path: &Path) -> Result<()> {
+    let info = match path.symlink_metadata() {
+        Ok(info) => info,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        info.file_attributes() & 0x400 != 0 // Includes directory junctions.
+    };
+    #[cfg(not(windows))]
+    let linked = info.is_symlink();
+    ensure!(!linked, "A symbolic link is not a plugin folder or file.");
+    Ok(())
+}
+
+// Settings, the picker, phone and scheduled checks must agree on the same
+// directory. An unusable override must never redirect edits to the profile.
+pub(crate) fn directory(profile: &Path) -> Result<PathBuf> {
+    let Some(configured) = crate::profile::setting("PLUGINS") else {
+        let plugins = profile.join("plugins");
+        check_unlinked(&plugins)?;
+        return Ok(plugins);
+    };
+    // Drop trailing separators before checking for a link to a directory.
+    let plugins: PathBuf = Path::new(&configured).components().collect();
+    for path in plugins.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        check_unlinked(path)?;
+    }
+    Ok(plugins)
+}
+
 pub(crate) fn discover(root: &Path) -> Vec<Plugin> {
-    let plugins = root.join("plugins");
-    let Ok(entries) = fs::read_dir(&plugins) else {
+    let Ok(plugins) = directory(root) else {
         return Vec::new();
     };
-    if plugins.is_symlink() {
+    discover_in(&plugins)
+}
+
+pub(super) fn discover_in(plugins: &Path) -> Vec<Plugin> {
+    let Ok(entries) = fs::read_dir(plugins) else {
         return Vec::new();
-    }
+    };
     let mut dirs: Vec<_> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -73,9 +109,8 @@ pub(crate) fn discover(root: &Path) -> Vec<Plugin> {
     dirs.into_iter()
         .filter_map(|dir| {
             let file = dir.join("plugin.json");
-            if file.is_symlink() {
-                return None;
-            }
+            check_unlinked(&dir).ok()?;
+            check_unlinked(&file).ok()?;
             let json = fs::read_to_string(file).ok()?;
             let m: Manifest = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
             let types: HashSet<_> = m

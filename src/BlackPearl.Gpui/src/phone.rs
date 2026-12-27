@@ -4,6 +4,8 @@
 pub(crate) mod background;
 mod catalog;
 mod convert;
+#[cfg(any(windows, test))]
+pub(crate) mod firewall;
 mod media;
 mod peer;
 mod protocol;
@@ -11,6 +13,7 @@ mod sound;
 mod television;
 mod titles;
 mod transport;
+pub(crate) use transport::LanState;
 mod tv_updates;
 
 use crate::library::{Library, MediaItem, SavedQueue, store};
@@ -142,6 +145,7 @@ struct Host {
     name: String,
     can_start: bool,
     status: Mutex<String>,
+    lan: Mutex<transport::LanState>,
     pairing: Mutex<Option<(String, Instant)>>,
     stopped: AtomicBool,
     background: bool,
@@ -341,6 +345,7 @@ impl Host {
             name,
             can_start,
             status: Mutex::new("Starting phone access…".into()),
+            lan: Mutex::default(),
             pairing: Mutex::default(),
             stopped: AtomicBool::new(false),
             background: false,
@@ -370,6 +375,7 @@ impl Host {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    self.wait_for_lan();
                     self.status("Your other BlackPearl window has the phone remote. This one takes over when it closes.");
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }

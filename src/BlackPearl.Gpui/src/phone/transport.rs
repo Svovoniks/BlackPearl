@@ -4,7 +4,7 @@ use super::{protocol::Signal, *};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -19,6 +19,9 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
     },
 };
+
+#[cfg(test)]
+mod tests;
 
 fn limits() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -191,64 +194,124 @@ impl Router {
 
 type Routes = Arc<Mutex<Router>>;
 
-pub(super) async fn run(host: Arc<Host>) {
-    let routes = Routes::default();
-    let lan = listener(&host).await;
-    let advertised = lan.as_ref().map(|(_, value)| value.clone());
-    let mut tasks = JoinSet::new();
-    let refresh = advertised
-        .as_ref()
-        .is_some_and(|i| i["addresses"][0] != "127.0.0.1");
-    let mut last_addresses = Instant::now();
-    host.tv.listen(advertised.clone());
-    host.event(PhoneEvent::Changed);
-    if let Some((listener, info)) = lan {
-        tasks.spawn(home(host.clone(), routes.clone(), listener, info));
-    }
-    tasks.spawn(server(host.clone(), routes.clone(), advertised));
-    loop {
-        tokio::select! {
-            _=sleep(Duration::from_secs(2))=>{
-                host.expire();
-                if refresh && last_addresses.elapsed() >= Duration::from_secs(15) {
-                    if let Some(mut lan) = host.tv.advertised() {
-                        let current = json!(addresses());
-                        if lan["addresses"] != current {
-                            lan["addresses"] = current;
-                            host.tv.listen(Some(lan));
-                            host.event(PhoneEvent::Changed);
-                        }
-                    }
-                    last_addresses = Instant::now();
-                }
-                let Ok(phones)=host.refresh_devices() else { break };
-                routes.lock().unwrap().links.retain(|_,link| {
-                    if link.task.is_finished() { return false; }
-                    let id=link.phone.lock().unwrap();
-                    // A code is consumed before "paired" is delivered. Never
-                    // drop that in-flight reply. greet() rechecks expiration
-                    // atomically and ungreeted sessions have their own timeout.
-                    if *id=="pair" { return true; }
-                    let known=phones.iter().any(|p|p.id.eq_ignore_ascii_case(&id) && p.television == link.television
-                        && (link.signed_as=="pair" || p.secret==link.key))
-                        || (link.signed_as=="pair" && host.device_secret(&id, link.television).is_some());
-                    if !known {host.media.stop(&id);}
-                    known
-                });
-                host.media.expire();
-            }
-            _=tasks.join_next()=>break,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LanState {
+    Off,
+    #[default]
+    Starting,
+    Waiting,
+    Busy,
+    Listening {
+        port: u16,
+        loopback: bool,
+        addresses: Vec<String>,
+    },
+}
+
+impl Phone {
+    pub(crate) fn lan_state(&self) -> LanState {
+        match &self.running {
+            Some(worker) if self.active() => worker.host.lan.lock().unwrap().clone(),
+            _ => LanState::Off,
         }
     }
 }
 
-async fn server(host: Arc<Host>, routes: Routes, lan: Option<Value>) {
+impl Host {
+    pub(super) fn wait_for_lan(&self) {
+        self.set_lan(if bind_address().is_some() {
+            LanState::Waiting
+        } else {
+            LanState::Off
+        });
+    }
+
+    fn set_lan(&self, next: LanState) {
+        let mut state = self.lan.lock().unwrap();
+        if *state == next {
+            return;
+        }
+        // Keep an open port visible in Settings while disconnected. Omit
+        // unusable addresses from welcomes so phones retain the last good ones.
+        self.tv.listen(match &next {
+            LanState::Listening {
+                port, addresses, ..
+            } if !addresses.is_empty() => Some(json!({ "port": port, "addresses": addresses })),
+            _ => None,
+        });
+        #[cfg(windows)]
+        if self.background
+            && let LanState::Listening {
+                port,
+                addresses,
+                loopback: false,
+            } = &next
+        {
+            // There is no Settings window to perform the initial read in tray mode.
+            // Never delay the phone worker or window handoff for a COM call.
+            let (port, address) = (*port, addresses.first().cloned());
+            let _ = std::thread::Builder::new()
+                .name("phone-firewall".into())
+                .spawn(move || {
+                    super::firewall::read(port, address.as_deref()).record(port);
+                });
+        }
+        *state = next;
+        self.event(PhoneEvent::Changed);
+    }
+}
+
+pub(super) async fn run(host: Arc<Host>) {
+    let routes = Routes::default();
+    // Host::run holds the per-library lock. Own the listener here so dropping
+    // this future closes its port before the next window can acquire the lock.
+    tokio::select! {
+        _ = lan(host.clone(), routes.clone()) => (),
+        _ = server(host.clone(), routes.clone()) => (),
+        _ = maintain(&host, &routes) => (),
+    }
+}
+
+async fn maintain(host: &Host, routes: &Routes) {
+    loop {
+        sleep(Duration::from_secs(2)).await;
+        host.expire();
+        let Ok(phones) = host.refresh_devices() else {
+            break;
+        };
+        routes.lock().unwrap().links.retain(|_, link| {
+            if link.task.is_finished() {
+                return false;
+            }
+            let id = link.phone.lock().unwrap();
+            // A code is consumed before "paired" is delivered. Never
+            // drop that in-flight reply. greet() rechecks expiration
+            // atomically and ungreeted sessions have their own timeout.
+            if *id == "pair" {
+                return true;
+            }
+            let known = phones.iter().any(|p| {
+                p.id.eq_ignore_ascii_case(&id)
+                    && p.television == link.television
+                    && (link.signed_as == "pair" || p.secret == link.key)
+            }) || (link.signed_as == "pair"
+                && host.device_secret(&id, link.television).is_some());
+            if !known {
+                host.media.stop(&id);
+            }
+            known
+        });
+        host.media.expire();
+    }
+}
+
+async fn server(host: Arc<Host>, routes: Routes) {
     let mut delay = 1;
     let mut replaced = 60;
     let socket = format!("{}/remote", host.server.replacen("http", "ws", 1));
     loop {
         let began = Instant::now();
-        let result = connect(&host, &socket, &routes, &lan, &mut delay).await;
+        let result = connect(&host, &socket, &routes, &mut delay).await;
         let wait = match result.as_deref() {
             Ok("closed") => {
                 if began.elapsed() > Duration::from_secs(3600) {
@@ -264,11 +327,7 @@ async fn server(host: Arc<Host>, routes: Routes, lan: Option<Value>) {
                 120
             }
             _ => {
-                host.status(if lan.as_ref().is_some_and(|info|info["addresses"][0]!="127.0.0.1") {
-                    "Can't reach the room server. Retrying. Home network access is still enabled."
-                } else {
-                    "Can't reach the room server. Retrying."
-                });
+                host.status("Can't reach the room server. Retrying.");
                 let wait = delay;
                 delay = (delay * 2).min(60);
                 wait
@@ -278,13 +337,7 @@ async fn server(host: Arc<Host>, routes: Routes, lan: Option<Value>) {
     }
 }
 
-async fn connect(
-    host: &Arc<Host>,
-    url: &str,
-    routes: &Routes,
-    lan: &Option<Value>,
-    delay: &mut u64,
-) -> Result<String> {
+async fn connect(host: &Arc<Host>, url: &str, routes: &Routes, delay: &mut u64) -> Result<String> {
     let (mut socket, _) = timeout(
         Duration::from_secs(15),
         connect_async_with_config(url, Some(limits()), true),
@@ -327,18 +380,10 @@ async fn connect(
                 )?);
                 *delay = 1;
                 let domain = url::Url::parse(url)?;
-                let mut status = format!(
+                host.status(&format!(
                     "Ready. Phones reach this PC through {}.",
                     domain.host_str().unwrap_or("the room server")
-                );
-                if let Some(info) = lan {
-                    if info["addresses"][0] == "127.0.0.1" {
-                        status.push_str(&format!(" Local testing only on port {}.", info["port"]));
-                    } else {
-                        status.push_str(&format!(" Home network port {}.", info["port"]));
-                    }
-                }
-                host.status(&status);
+                ));
             }
             Some("signal") => {
                 if let (Some(target), Some(ice)) = (
@@ -352,7 +397,7 @@ async fn connect(
                         issued: None,
                         television: false,
                         ice: ice.clone(),
-                        lan: lan.clone(),
+                        lan: None,
                         out: out.clone(),
                     };
                     routes.lock().unwrap().receive(host, route, &wire["data"]);
@@ -389,56 +434,113 @@ fn addresses() -> Vec<String> {
     list.into_iter().take(8).map(|a| a.to_string()).collect()
 }
 
-async fn listener(host: &Host) -> Option<(TcpListener, Value)> {
-    let mode = std::env::var("BLACKPEARL_PHONE_LAN")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if mode == "off" {
-        return None;
-    }
-    let local = mode == "loopback" || (cfg!(debug_assertions) && mode.is_empty());
-    let ip = if local {
-        Ipv4Addr::LOCALHOST
+fn bind_address() -> Option<Ipv4Addr> {
+    let value = crate::profile::setting("PHONE_LAN").unwrap_or_default();
+    mode_address(&value.to_string_lossy(), cfg!(debug_assertions))
+}
+
+fn mode_address(mode: &str, debug: bool) -> Option<Ipv4Addr> {
+    let mode = mode.trim();
+    if mode.eq_ignore_ascii_case("off") {
+        None
+    } else if mode.eq_ignore_ascii_case("loopback") || (debug && mode.is_empty()) {
+        Some(Ipv4Addr::LOCALHOST)
     } else {
-        Ipv4Addr::UNSPECIFIED
+        Some(Ipv4Addr::UNSPECIFIED)
+    }
+}
+
+async fn lan(host: Arc<Host>, routes: Routes) {
+    let Some(ip) = bind_address() else {
+        host.set_lan(LanState::Off);
+        return std::future::pending().await;
     };
-    let ports = 47830..=47839;
+    host.set_lan(LanState::Starting);
+    let (listener, port) = listen(&host, ip, 47830..=47839, Duration::from_secs(30)).await;
+    tokio::select! {
+        _ = refresh_addresses(&host, port), if !ip.is_loopback() => (),
+        _ = home(host.clone(), routes, listener) => (),
+    }
+}
+
+async fn listen(
+    host: &Host,
+    ip: Ipv4Addr,
+    ports: impl Iterator<Item = u16> + Clone,
+    retry: Duration,
+) -> (TcpListener, u16) {
     let saved = host
         .db
         .setting("phoneRemoteLanPort")
         .ok()
         .flatten()
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|p| ports.contains(p))
-        .unwrap_or(47830);
-    for port in std::iter::once(saved).chain(ports.filter(|&p| p != saved)) {
-        if let Ok(listener) = TcpListener::bind((ip, port)).await {
-            if port != saved {
-                let _ = host.db.set_setting("phoneRemoteLanPort", &port.to_string());
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| ports.clone().any(|port| port == *p))
+        .or_else(|| ports.clone().next());
+    let choices = saved.into_iter().chain(ports.filter(|p| Some(*p) != saved));
+    loop {
+        for port in choices.clone() {
+            if let Ok(listener) = TcpListener::bind((ip, port)).await {
+                if Some(port) != saved {
+                    let _ = host.db.set_setting("phoneRemoteLanPort", &port.to_string());
+                }
+                if ip.is_loopback() {
+                    host.set_lan(LanState::Listening {
+                        port,
+                        loopback: true,
+                        addresses: vec![ip.to_string()],
+                    });
+                }
+                return (listener, port);
             }
-            let addresses = if local {
-                vec![ip.to_string()]
-            } else {
-                addresses()
-            };
-            return Some((listener, json!({"port":port,"addresses":addresses})));
         }
+        host.set_lan(LanState::Busy);
+        sleep(retry).await;
     }
-    None
+}
+
+async fn refresh_addresses(host: &Host, port: u16) {
+    loop {
+        let addresses = tokio::task::spawn_blocking(addresses)
+            .await
+            .unwrap_or_default();
+        host.set_lan(LanState::Listening {
+            port,
+            loopback: false,
+            addresses,
+        });
+        sleep(Duration::from_secs(15)).await;
+    }
 }
 
 #[cfg(test)]
 pub(super) async fn test_home(host: Arc<Host>) -> Result<(String, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    let info = json!({"port":address.port(),"addresses":["127.0.0.1"]});
-    host.tv.listen(Some(info.clone()));
-    let task = tokio::spawn(home(host, Routes::default(), listener, info));
+    host.set_lan(LanState::Listening {
+        port: address.port(),
+        loopback: true,
+        addresses: vec![address.ip().to_string()],
+    });
+    let task = tokio::spawn(home(host, Routes::default(), listener));
     Ok((format!("ws://{address}/remote"), task))
 }
 
-async fn home(host: Arc<Host>, routes: Routes, listener: TcpListener, info: Value) {
+async fn accept<F>(mut next: impl FnMut() -> F) -> (TcpStream, SocketAddr)
+where
+    F: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    loop {
+        if let Ok(client) = next().await {
+            return client;
+        }
+        // A connection abort or temporary resource shortage must not
+        // stop the listener or the independent room-server link.
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn home(host: Arc<Host>, routes: Routes, listener: TcpListener) {
     struct Client {
         ip: IpAddr,
         proven: Arc<AtomicBool>,
@@ -447,9 +549,7 @@ async fn home(host: Arc<Host>, routes: Routes, listener: TcpListener, info: Valu
     let mut clients: Vec<Client> = vec![];
     let mut tasks = JoinSet::new();
     loop {
-        let Ok((socket, address)) = listener.accept().await else {
-            return;
-        };
+        let (socket, address) = accept(|| listener.accept()).await;
         while tasks.try_join_next().is_some() {}
         clients.retain(|c| !c.handle.is_finished());
         let mut pending = HashMap::new();
@@ -477,13 +577,7 @@ async fn home(host: Arc<Host>, routes: Routes, listener: TcpListener, info: Valu
         let proven = Arc::new(AtomicBool::new(false));
         let handle = tasks.spawn(timeout(
             Duration::from_secs(21600),
-            local_socket(
-                host.clone(),
-                routes.clone(),
-                socket,
-                info.clone(),
-                proven.clone(),
-            ),
+            local_socket(host.clone(), routes.clone(), socket, proven.clone()),
         ));
         clients.push(Client { ip, proven, handle });
     }
@@ -493,7 +587,6 @@ async fn local_socket(
     host: Arc<Host>,
     routes: Routes,
     socket: TcpStream,
-    info: Value,
     proven: Arc<AtomicBool>,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -557,7 +650,7 @@ async fn local_socket(
         issued: Some(session.clone()),
         television,
         ice,
-        lan: Some(info),
+        lan: host.tv.advertised(),
         out,
     };
     let mut budget = 120f64;

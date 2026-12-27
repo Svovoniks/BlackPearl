@@ -57,7 +57,9 @@ Each plugin is a folder in the plugins folder:
 **Settings > Plugins > Installed** lists the loaded plugins and any that failed to
 load. **Open plugins folder** opens the folder, and **Reload** reads it again after
 you change it. The `BLACKPEARL_PLUGINS` environment variable sets a different
-plugins folder.
+plugins folder. Existing shortcuts using `WATCHROOM_PLUGINS` still work when
+`BLACKPEARL_PLUGINS` is empty or unset. The development launcher always uses
+the scratch profile's own plugins folder.
 
 ## plugin.json
 

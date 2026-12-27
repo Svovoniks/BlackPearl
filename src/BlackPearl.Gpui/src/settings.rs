@@ -22,6 +22,7 @@ use std::{
 mod accounts;
 mod controls;
 mod folders;
+mod home_network;
 mod playback;
 mod plugins;
 mod preferences;

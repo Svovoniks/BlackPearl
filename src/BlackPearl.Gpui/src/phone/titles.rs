@@ -820,6 +820,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn picker_runs_local_plugin_and_only_accepts_issued_release_ids() -> Result<()> {
+        // Never run a developer's installed plugins as part of a fixture.
+        if crate::profile::setting("PLUGINS").is_some() {
+            assert!(
+                std::process::Command::new(std::env::current_exe()?)
+                    .env_remove("BLACKPEARL_PLUGINS")
+                    .env_remove("WATCHROOM_PLUGINS")
+                    .arg("picker_runs_local_plugin_and_only_accepts_issued_release_ids")
+                    .status()?
+                    .success()
+            );
+            return Ok(());
+        }
         let (root, host, phone) = setup()?;
         let key = cached(&host, &phone, movie());
         let add = json!({"type":"title-add","key":key,"seen":true});

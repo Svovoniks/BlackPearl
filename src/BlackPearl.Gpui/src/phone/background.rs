@@ -37,9 +37,8 @@ enum Action {
 
 pub(crate) fn allowed(root: &Path) -> bool {
     crate::background_profile(root)
-        && !["BLACKPEARL_PHONE_HOST", "WATCHROOM_PHONE_HOST"]
-            .iter()
-            .any(|k| env::var(k).is_ok_and(|s| s.trim().eq_ignore_ascii_case("off")))
+        && !crate::profile::setting("PHONE_HOST")
+            .is_some_and(|s| s.to_string_lossy().trim().eq_ignore_ascii_case("off"))
 }
 
 fn file(root: &Path, name: &str) -> std::io::Result<File> {

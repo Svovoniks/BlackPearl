@@ -1,6 +1,8 @@
 use super::*;
+use crate::acquisition::plugin;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::{Cursor, Read, Write},
     sync::Arc,
@@ -83,10 +85,7 @@ fn part(name: &str) -> bool {
 fn clean_child(root: &Path, name: &str) -> Result<PathBuf> {
     ensure!(part(name), "Invalid plugin file name.");
     let path = root.join(name);
-    ensure!(
-        !path.is_symlink(),
-        "A symbolic link is not a plugin folder or file."
-    );
+    plugin::check_unlinked(&path)?;
     Ok(path)
 }
 fn target(root: &Path, folder: &str, path: &str) -> Result<PathBuf> {
@@ -206,13 +205,10 @@ fn discover(root: &Path) -> Result<(Vec<Plugin>, Vec<String>)> {
 }
 impl Catalog {
     fn load() -> Result<Self> {
-        let source = std::env::var("BLACKPEARL_PLUGIN_CATALOG")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ARCHIVE.to_owned());
+        let source = crate::profile::setting("PLUGIN_CATALOG").unwrap_or_else(|| ARCHIVE.into());
         Self::from_source(&source)
     }
-    fn from_source(source: &str) -> Result<Self> {
+    fn from_source(source: &OsStr) -> Result<Self> {
         let mut bundles = BTreeMap::<String, Bundle>::new();
         let (mut count, mut bytes) = (0, 0);
         let mut add = |name: &str, file: &mut dyn Read, executable: bool| -> Result<()> {
@@ -240,12 +236,16 @@ impl Catalog {
             );
             Ok(())
         };
-        if !source.starts_with("https://") && Path::new(source).is_dir() {
+        let url = source.to_str().filter(|s| {
+            s.split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        });
+        if url.is_none() && Path::new(source).is_dir() {
             let mut root = PathBuf::from(source);
             if root.join("plugins").is_dir() {
                 root = root.join("plugins");
             }
-            for entry in walkdir::WalkDir::new(&root) {
+            for entry in walkdir::WalkDir::new(&root).follow_root_links(false) {
                 let entry = entry?;
                 if entry.file_type().is_file() {
                     add(
@@ -260,14 +260,14 @@ impl Catalog {
                 }
             }
         } else {
-            let input: Box<dyn Read> = if source.starts_with("https://") {
+            let input: Box<dyn Read> = if let Some(url) = url {
                 Box::new(
                     reqwest::blocking::Client::builder()
                         .https_only(true)
                         .timeout(Duration::from_secs(60))
                         .user_agent(concat!("BlackPearl/", env!("BLACKPEARL_VERSION")))
                         .build()?
-                        .get(source)
+                        .get(url)
                         .send()?
                         .error_for_status()?,
                 )
@@ -358,7 +358,7 @@ impl Catalog {
 fn remove(root: &Path, plugin: &Plugin, catalog: Option<&Catalog>) -> Result<()> {
     let own = clean_child(root, &plugin.folder)?;
     ensure!(
-        own.join(MANIFEST).is_file(),
+        clean_child(&own, MANIFEST)?.is_file(),
         "This plugin is no longer installed."
     );
     fs::remove_dir_all(own)?;
@@ -500,7 +500,7 @@ impl Settings {
             .root
             .as_ref()
             .ok_or_else(|| anyhow!("No data directory."))?;
-        clean_child(root, "plugins")
+        plugin::directory(root)
     }
     pub(super) fn load_plugins(&mut self, reload: bool, cx: &mut Context<Self>) {
         if let Err(e) = self.change_plugins(Change::Refresh(reload), cx) {
@@ -851,6 +851,91 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_overrides_are_shared_by_settings_and_acquisition() -> Result<()> {
+        use std::{env, process::Command};
+        // Avoid changing the environment of other tests running in parallel.
+        const TEST: &str = "BLACKPEARL_TEST_PLUGIN_LOCATION";
+        if let Ok(expected) = env::var(TEST) {
+            let profile = Path::new("profile");
+            if expected == "linked" {
+                assert!(plugin::directory(profile).is_err());
+                assert!(plugin::discover(profile).is_empty());
+                return Ok(());
+            }
+            let root = plugin::directory(profile)?;
+            assert_eq!(root, Path::new(&expected));
+            let catalog = Catalog::load()?;
+            let row = &catalog.rows[0];
+            assert_eq!(
+                row.folder,
+                if expected == "old" {
+                    "legacy"
+                } else {
+                    "current"
+                }
+            );
+            catalog.files(&root, row, install)?;
+            assert!(!catalog.changed(&root, row));
+            let (installed, _) = discover(&root)?;
+            assert_eq!(installed[0].id, row.id);
+            assert_eq!(plugin::discover(profile)[0].dir, root.join(&row.folder));
+            remove(&root, &installed[0], Some(&catalog))?;
+            assert!(plugin::discover(profile).is_empty());
+            #[cfg(unix)]
+            {
+                // A plugin folder may have been replaced since the last reload.
+                let other = tempfile::tempdir()?;
+                let file = other.path().join(MANIFEST);
+                fs::write(&file, b"unrelated")?;
+                std::os::unix::fs::symlink(other.path(), root.join(&row.folder))?;
+                assert!(catalog.files(&root, row, install).is_err());
+                assert!(remove(&root, row, Some(&catalog)).is_err());
+                assert_eq!(fs::read(&file)?, b"unrelated");
+            }
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        for name in ["current", "legacy"] {
+            let dir = temp.path().join(format!("catalog-{name}/plugins/{name}"));
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join(MANIFEST),
+                br#"{"command":"test","contentTypes":["movie"]}"#,
+            )?;
+        }
+        let run = |expected: &str, current: &str, legacy: &str, source: &str| -> Result<()> {
+            let out = Command::new(env::current_exe()?)
+                .args(["--exact", "settings::plugins::tests::plugin_overrides_are_shared_by_settings_and_acquisition"])
+                .current_dir(temp.path())
+                .env(TEST, expected)
+                .env("BLACKPEARL_PLUGINS", current)
+                .env("WATCHROOM_PLUGINS", legacy)
+                .env("BLACKPEARL_PLUGIN_CATALOG", source)
+                .env("WATCHROOM_PLUGIN_CATALOG", "catalog-legacy")
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            Ok(())
+        };
+        run("new", "new", "old", "catalog-current")?;
+        run("old", "", "old", "")?;
+        assert!(!temp.path().join("profile").exists());
+        run("profile/plugins", "", "", "catalog-current")?;
+        assert!(temp.path().join("profile/plugins").is_dir());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("old", temp.path().join("link"))?;
+            run("linked", "link/", "old", "catalog-current")?;
+            run("linked", "link/nested", "old", "catalog-current")?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn manifests_find_shared_dependencies_and_validate_types() {
         let value=br#"{"command":"../runtime/app","arguments":["../support/file"],"requires":["data"],"contentTypes":["show","anime","series"]}"#;
@@ -877,7 +962,7 @@ mod tests {
         }
         let app = source.join("runtime/app");
         replace(&app, b"one", true)?;
-        let load = || Catalog::from_source(source.to_str().unwrap());
+        let load = || Catalog::from_source(source.as_os_str());
         let catalog = load()?;
         assert_eq!(catalog.rows.len(), 2);
         for plugin in &catalog.rows {

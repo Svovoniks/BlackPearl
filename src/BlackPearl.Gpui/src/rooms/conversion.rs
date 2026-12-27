@@ -211,7 +211,7 @@ impl Probe {
 
 fn encoder(tool: &Path, cancel: &AtomicBool) -> Result<&'static str> {
     let h264 =
-        std::env::var("BLACKPEARL_STREAM_CODEC").is_ok_and(|s| s.eq_ignore_ascii_case("h264"));
+        crate::profile::setting("STREAM_CODEC").is_some_and(|s| s.eq_ignore_ascii_case("h264"));
     for codec in [
         "hevc_nvenc",
         "hevc_qsv",

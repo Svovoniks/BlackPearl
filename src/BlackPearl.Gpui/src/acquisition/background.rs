@@ -338,7 +338,11 @@ pub(super) fn synchronize(root: &Path, lib: &Library, schedule: bool) -> Result<
     if icon || shortcut(lib)?.is_some() {
         let list = if icon { pending(lib)? } else { Vec::new() };
         if !list.is_empty() || shortcut(lib)?.is_some() {
-            sync_shortcut(lib, &list, &platform::desktop()?, &exe)?;
+            let desktop = match crate::profile::setting("DESKTOP") {
+                Some(path) => std::path::absolute(path)?,
+                None => platform::desktop()?,
+            };
+            sync_shortcut(lib, &list, &desktop, &exe)?;
         }
     }
     result

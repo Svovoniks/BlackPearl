@@ -2,7 +2,7 @@
 # Exercise the real app and capture scaled renders without connecting to a
 # desktop session, library, media server, metadata provider or room service.
 set -euo pipefail
-unset BLACKPEARL_SENTRY_DSN
+unset BLACKPEARL_SENTRY_DSN WATCHROOM_SENTRY_DSN BLACKPEARL_DIAGNOSTICS WATCHROOM_DIAGNOSTICS
 cd "$(dirname "$0")/.."
 project=src/BlackPearl.Gpui
 if [[ ${1:-} != --on-display ]]; then

@@ -5,6 +5,7 @@ use crate::phone::Phone;
 pub(super) struct Panel {
     pub(super) status: String,
     active: bool,
+    pub(super) home: super::home_network::HomeNetwork,
     address: Option<String>,
     loopback: bool,
     message: Option<String>,
@@ -48,6 +49,7 @@ impl Device {
 impl Settings {
     pub fn set_phone_status(&mut self, phone: &Phone, cx: &mut Context<Self>) {
         self.remote.status = phone.status();
+        self.set_home_network(phone.lan_state(), cx);
         self.remote.active = phone.active();
         self.remote.address = phone.tv_address();
         self.remote.loopback = phone.lan_loopback_only();

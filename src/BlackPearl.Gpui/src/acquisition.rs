@@ -79,9 +79,7 @@ fn status(cx: &mut Context<Acquisition>, message: impl Into<String>) {
     cx.emit(AcquisitionEvent::Status(message.into()));
 }
 fn automatic() -> bool {
-    !["BLACKPEARL_FOLLOW_SYSTEM", "WATCHROOM_FOLLOW_SYSTEM"]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|s| s.eq_ignore_ascii_case("off")))
+    !crate::profile::setting("FOLLOW_SYSTEM").is_some_and(|s| s.eq_ignore_ascii_case("off"))
 }
 impl Acquisition {
     pub fn new(

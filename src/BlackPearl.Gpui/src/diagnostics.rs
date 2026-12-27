@@ -32,10 +32,17 @@ struct Log {
 static LOG: OnceLock<Log> = OnceLock::new();
 
 pub struct Guard(std::thread::JoinHandle<()>);
+pub(crate) fn directory(root: &Path) -> PathBuf {
+    crate::profile::setting("DIAGNOSTICS")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("logs"))
+}
+
 pub fn start(root: &Path) -> Option<Guard> {
     let (sender, rx) = mpsc::sync_channel(2048);
     let root = root.to_owned();
-    let dir = root.join("logs");
+    let dir = directory(&root);
     let worker = std::thread::Builder::new()
         .name("diagnostics".into())
         .spawn(move || {
