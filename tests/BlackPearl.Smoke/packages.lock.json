@@ -109,10 +109,31 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
+      "System.Security.Cryptography.Pkcs": {
+        "type": "Transitive",
+        "resolved": "10.0.13",
+        "contentHash": "a+EovgC1fBnwdlQ6cn3j4JFBfKqiFaFvoAhjisOoSvazLAcIznaBzPQP0oYnvccmeXfqUH1KebVZOxSeH6rMaw=="
+      },
+      "System.Security.Cryptography.Xml": {
+        "type": "Transitive",
+        "resolved": "10.0.13",
+        "contentHash": "v6/GHhLaHkuN/ISgbKzBeyC7TP7S6Qm/dVyKA+p0ay9nlJyLif+spozjAGclY/FRIv2TC+KNQCo7dSNmupvWtQ==",
+        "dependencies": {
+          "System.Security.Cryptography.Pkcs": "10.0.13"
+        }
+      },
       "TagLibSharp": {
         "type": "Transitive",
         "resolved": "2.3.0",
         "contentHash": "Qo4z6ZjnIfbR3Us1Za5M2vQ97OWZPmODvVmepxZ8XW0UIVLGdO2T63/N3b23kCcyiwuIe0TQvMEQG8wUCCD1mA=="
+      },
+      "TizenSdb.Core": {
+        "type": "Transitive",
+        "resolved": "1.1.9",
+        "contentHash": "3phPVK3RIaFWLdfRQTYNG2T3ra2mZ+Nbfqi2VzMv0UXsP9nJHow0tNAqoC+nJ6sA59xZCQprmb71G2/ODkqOHA==",
+        "dependencies": {
+          "System.Security.Cryptography.Xml": "10.0.13"
+        }
       },
       "blackpearl.core": {
         "type": "Project",
@@ -124,7 +145,8 @@
           "Sentry": "[7.0.1, )",
           "SkiaSharp": "[2.88.9, )",
           "SkiaSharp.NativeAssets.Linux.NoDependencies": "[2.88.9, )",
-          "TagLibSharp": "[2.3.0, )"
+          "TagLibSharp": "[2.3.0, )",
+          "TizenSdb.Core": "[1.1.9, )"
         }
       }
     }

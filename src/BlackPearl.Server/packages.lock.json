@@ -119,6 +119,11 @@
         "resolved": "2.3.0",
         "contentHash": "Qo4z6ZjnIfbR3Us1Za5M2vQ97OWZPmODvVmepxZ8XW0UIVLGdO2T63/N3b23kCcyiwuIe0TQvMEQG8wUCCD1mA=="
       },
+      "TizenSdb.Core": {
+        "type": "Transitive",
+        "resolved": "1.1.9",
+        "contentHash": "3phPVK3RIaFWLdfRQTYNG2T3ra2mZ+Nbfqi2VzMv0UXsP9nJHow0tNAqoC+nJ6sA59xZCQprmb71G2/ODkqOHA=="
+      },
       "blackpearl.core": {
         "type": "Project",
         "dependencies": {
@@ -129,7 +134,8 @@
           "Sentry": "[7.0.1, )",
           "SkiaSharp": "[2.88.9, )",
           "SkiaSharp.NativeAssets.Linux.NoDependencies": "[2.88.9, )",
-          "TagLibSharp": "[2.3.0, )"
+          "TagLibSharp": "[2.3.0, )",
+          "TizenSdb.Core": "[1.1.9, )"
         }
       }
     }

@@ -40,3 +40,29 @@ The Windows publisher extracts app-local x64 runtime DLLs from Microsoft's signe
 TMDB supplies optional metadata and images. The official, unmodified blue full logo is displayed in About on Windows. This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB. Logo source: https://www.themoviedb.org/assets/2/v4/logos/v2/blue_long_2-9665a76b1ae401a510ec1e0ca40ddcb3b0cfe45f1d51b77a308fea0845885648.svg . Terms: https://www.themoviedb.org/api-terms-of-use .
 
 Streaming-provider data used to disambiguate release filenames is supplied by **JustWatch** through TMDB. The app credits JustWatch in About/Settings on Windows. Source: https://www.justwatch.com/ . API attribution requirements: https://developer.themoviedb.org/reference/movie-watch-providers .
+
+## TizenSdb.Core 1.1.9
+
+[In-process Samsung TV deployment](https://github.com/PatrickSt1991/tizen-sdb) by PatrickSt1991. Upstream license text follows.
+
+MIT License
+
+Copyright (c) [year] [fullname]
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

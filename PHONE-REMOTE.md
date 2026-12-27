@@ -738,4 +738,23 @@ The PC associates `television` and `controlTv` with the stored pairing. Both def
 * `tv-enroll` takes `code`. `tv-targets` returns `done` with `targets`, each with `id`, `name` and, when active, a current `session` and `state`. A TV reports `tv-state` with increasing `revision`, `state`, `version` and `idle` every 1.5 seconds. The host expires a display after 12 seconds of silence.
 * `tv-command` takes `id`, `session`, `action` and `value`. `play` carries an item ID, optional `positionMs` and optional `queue` with `id` and `index`. Other actions are `toggle`, `seek`, `skip`, `previous`, `next`, `stop`, `loop`, `audio`, `subtitle`, `key` and `search`. Position, duration and offsets are milliseconds.
 * The host forwards a per-request token in `controller`. The TV returns `tv-result` with that token, `request` and an optional `error`. For play, it waits for playback to start. The host verifies the target and requesting session and answers the phone with `done` or `error` and `target`. A disconnected phone leaves TV playback running.
-* A locally enrolled Windows PC may send `tv-prepare` only after checking a signed release. The TV responds with `tv-ready` and the matching `nonce` only when foreground and idle. A package install uses local SDK tools and never travels over the playback channel. `tv-update-error` clears the installation screen if the session is still active.
+* A locally enrolled Windows PC may send `tv-prepare` only after checking a signed release. The TV responds with `tv-ready` and the matching `nonce` only when foreground and idle. Packages never travel over the playback channel. The optional built-in installer uses a direct Developer Mode connection to the enrolled home IPv4 address. Older SDK enrollments continue to use their configured tools. `tv-update-error` clears the installation screen if the session is still active.
+
+### Private Samsung TV updates (experimental)
+
+Updates are off by default. Pair the TV first, then follow the [TV enrollment guide](https://github.com/Svovoniks/BlackPearlTizen#updates) on the PC that runs BlackPearl. The built-in option needs no separate SDK. It requires the TV to permit that PC in Developer Mode. Choosing **Check for TV update** alone does not enroll a TV.
+
+The per-TV settings in `%LOCALAPPDATA%\BlackPearlTV\<TV ID>.json` must select `"transport":"builtin"` and include the TV address, HTTPS feed, channel, pinned RSA public key and private feed read key. Protect this file. Remove it to stop future checks. The PC checks when the paired TV app is open and idle, at most every ten minutes unless a check is requested. It installs only a newer version from a signed, unexpired manifest. The encrypted package contains a 12-byte nonce, 16-byte authentication tag and AES-256-GCM ciphertext. The signed SHA-256 digest covers the decrypted widget. The TV enforces Samsung signatures and device eligibility. Reopen the app to confirm the new version. BlackPearl never removes the app to force an upgrade.
+
+The enrollment script writes this format, replacing the example values with the TV's LAN address and the keys from the private enrollment bundle. The filename uses **Copy TV update ID** from the paired TV. Keep the signing private key on the release side.
+
+```json
+{
+  "address": "192.168.1.50",
+  "transport": "builtin",
+  "feed": "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json",
+  "channel": "private",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+  "feedKey": "<base64 of the 32-byte read key>"
+}
+```

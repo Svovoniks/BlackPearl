@@ -66,6 +66,12 @@
         "resolved": "2.3.0",
         "contentHash": "Qo4z6ZjnIfbR3Us1Za5M2vQ97OWZPmODvVmepxZ8XW0UIVLGdO2T63/N3b23kCcyiwuIe0TQvMEQG8wUCCD1mA=="
       },
+      "TizenSdb.Core": {
+        "type": "Direct",
+        "requested": "[1.1.9, )",
+        "resolved": "1.1.9",
+        "contentHash": "3phPVK3RIaFWLdfRQTYNG2T3ra2mZ+Nbfqi2VzMv0UXsP9nJHow0tNAqoC+nJ6sA59xZCQprmb71G2/ODkqOHA=="
+      },
       "Microsoft.Data.Sqlite.Core": {
         "type": "Transitive",
         "resolved": "10.0.12",
