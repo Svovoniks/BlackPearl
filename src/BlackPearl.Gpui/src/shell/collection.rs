@@ -30,6 +30,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.load_revision += 1;
+        self.language_progress = None;
+        if backfill && self.page == Page::Browse(BrowsePage::Search) {
+            self.search_languages_pending = true;
+        }
         self.loading_collection = true;
         self.pending_progress.start();
         let revision = self.load_revision;
@@ -158,6 +162,8 @@ impl Shell {
         }
         let search = self.search_languages_pending && missing.is_empty();
         if search {
+            // A second entry while this pass is running schedules one more.
+            self.search_languages_pending = false;
             missing.extend(self.items.iter().filter_map(MediaItem::search_headers));
         }
         if missing.is_empty() {
@@ -167,9 +173,23 @@ impl Shell {
         self.loading_collection = true;
         let revision = self.load_revision;
         let library = self.library.clone();
+        let total = missing.len();
+        // Show progress even if the first batch is waiting for a slow disk.
+        // Dropping the task on completion avoids flashing it for warm passes.
+        let delayed_note = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |s, cx| {
+                if revision == s.load_revision && s.scan.is_none() {
+                    s.language_progress.get_or_insert((0, total));
+                    cx.notify();
+                }
+            });
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let mut changed = false;
+            let mut reload = false;
             let mut pass = crate::library::HeaderBackfill::default();
+            let mut last = Instant::now();
+            let mut done = 0;
             for chunk in missing.chunks(8) {
                 if !this
                     .update(cx, |s, _| s.load_revision == revision && s.scan.is_none())
@@ -179,26 +199,57 @@ impl Shell {
                 }
                 let library = library.clone();
                 let batch = chunk.to_vec();
+                done += batch.len();
                 let (next, result) = cx
                     .background_executor()
                     .spawn(async move {
-                        let result = pass.batch(&library, &batch);
+                        let result = pass.batch(&library, &batch).and_then(|count| {
+                            let publish = if done == total {
+                                search
+                            } else {
+                                last.elapsed() >= Duration::from_secs(1)
+                            };
+                            let updates =
+                                publish.then(|| pass.take_changes(&library)).transpose()?;
+                            Ok((count, updates))
+                        });
                         (pass, result)
                     })
                     .await;
                 pass = next;
-                match result {
-                    Ok(count) => changed |= count > 0,
-                    Err(_) => break,
+                let Ok((count, updates)) = result else {
+                    // Reconcile any already committed batches once on failure.
+                    reload = true;
+                    break;
+                };
+                // A startup pass can also update dimensions and runtime.
+                // The Search-only pass never needs a full library reload.
+                reload |= !search && count > 0;
+                if let Some(updates) = updates {
+                    last = Instant::now();
+                    let _ = this.update(cx, |s, cx| {
+                        if s.load_revision == revision && s.scan.is_none() {
+                            if done < total {
+                                s.language_progress = Some((done, total));
+                                cx.notify();
+                            }
+                            if !updates.is_empty() {
+                                s.browse.update(cx, |b, cx| {
+                                    b.update_languages(&updates, &mut s.items, cx)
+                                });
+                            }
+                        }
+                    });
                 }
             }
+            drop(delayed_note);
             let _ = this.update_in(cx, |s, w, cx| {
                 if revision == s.load_revision {
                     s.loading_collection = false;
-                    if search {
-                        s.search_languages_pending = false;
+                    if s.language_progress.take().is_some() {
+                        cx.notify();
                     }
-                    if changed {
+                    if reload {
                         s.load_snapshot(false, None, false, w, cx);
                     } else if s.search_languages_pending {
                         s.backfill_headers(Vec::new(), w, cx);

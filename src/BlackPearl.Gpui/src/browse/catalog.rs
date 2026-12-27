@@ -549,7 +549,36 @@ pub(crate) fn episode_meta(m: &MediaItem) -> String {
     }
 }
 
+fn language_source(file: &MediaItem) -> bool {
+    file.available && !file.is_virtual && !file.is_bonus && !file.is_music()
+}
+
 impl Catalog {
+    // Use the same files as the language predicates. History-only copies
+    // and disconnected episodes still contribute to watch history.
+    pub(super) fn refresh_language_choices(&mut self) {
+        let mut audio = BTreeSet::new();
+        let mut subtitles = BTreeSet::new();
+        for &index in self.by_id.values() {
+            let file = &self.items[index];
+            if file.is_extra || file.extra_of.is_some() || !language_source(file) {
+                continue;
+            }
+            audio.extend(file.audio_languages.iter());
+            subtitles.extend(file.subtitle_languages.iter());
+        }
+        let choices = |values: BTreeSet<&String>| {
+            values
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        self.filters[0] = choices(audio);
+        self.filters[1] = choices(subtitles);
+        self.filters[1].insert(0, "No subtitles".into());
+    }
+
     pub fn new(items: Vec<MediaItem>) -> Self {
         Self::for_listing(items, |_| true)
     }
@@ -562,7 +591,8 @@ impl Catalog {
             ..Default::default()
         };
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut sets: [BTreeSet<String>; 4] = Default::default();
+        let mut genres = BTreeSet::new();
+        let mut decades = BTreeSet::new();
         for (i, m) in db.items.iter().enumerate() {
             if !listed(m) {
                 if !m.is_extra && m.extra_of.is_none() && !m.is_virtual && !m.is_music() {
@@ -585,18 +615,16 @@ impl Catalog {
                 .entry(m.title_key().to_lowercase())
                 .or_default()
                 .push(i);
-            sets[0].extend(m.audio_languages.iter().cloned());
-            sets[1].extend(m.subtitle_languages.iter().cloned());
-            sets[2].extend(m.genres.iter().cloned());
-            if let Some(y) = m.year {
-                sets[3].insert(format!("{}s", y / 10 * 10));
+            if (m.available || m.is_virtual) && !m.is_music() {
+                genres.extend(m.genres.iter().filter(|s| !s.trim().is_empty()).cloned());
+                if let Some(y) = m.year.filter(|y| *y > 1800) {
+                    decades.insert(y / 10 * 10);
+                }
             }
         }
-        for (i, set) in sets.into_iter().enumerate() {
-            db.filters[i] = set.into_iter().filter(|s| !s.trim().is_empty()).collect();
-        }
-        db.filters[1].insert(0, "No subtitles".into());
-        db.filters[3].reverse();
+        db.refresh_language_choices();
+        db.filters[2] = genres.into_iter().collect();
+        db.filters[3] = decades.into_iter().rev().map(|y| format!("{y}s")).collect();
         db.filters[4] = [
             "Under 30 min",
             "30 min to 1 hour",
@@ -1381,7 +1409,7 @@ impl Catalog {
         if !m.is_music() && (!audio.is_empty() || !subs.is_empty() || !length.is_empty()) {
             let mut total = 0;
             let mut n = 0;
-            for v in all().filter(|v| v.available && !v.is_virtual && !v.is_bonus) {
+            for v in all().filter(|v| language_source(v)) {
                 total += 1;
                 if !audio.is_empty() && !v.audio_languages.contains(audio) {
                     continue;
@@ -1653,6 +1681,71 @@ mod tests {
         loc.detail = Some("missing".into());
         loc.category = Category::Missing;
         assert_eq!(db.trail(&loc)[0].0, "Missing");
+    }
+    #[test]
+    fn search_can_match_an_early_batch_while_later_files_are_unread() -> anyhow::Result<()> {
+        use crate::library::{HeaderBackfill, Library};
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        for (name, code) in [("first", "fr"), ("second", "it")] {
+            let file = dir.path().join(format!("{name}.avi"));
+            std::fs::write(&file, b"video")?;
+            std::fs::write(dir.path().join(format!("{name}.{code}.srt")), b"caption")?;
+            library.save(&MediaItem {
+                id: name.into(),
+                path: file.to_string_lossy().into_owned(),
+                title: name.into(),
+                available: true,
+                ..Default::default()
+            })?;
+        }
+        let mut catalog = Catalog::new(library.all()?);
+        let mut search = Location::new(BrowsePage::Search);
+        search.search.filters[1] = "fr".into();
+        assert!(catalog.browse(&search).is_empty());
+        let mut pass = HeaderBackfill::default();
+        for (id, expected) in [
+            ("first", vec!["No subtitles", "fr"]),
+            ("second", vec!["No subtitles", "fr", "it"]),
+        ] {
+            let file = &catalog.items[catalog.by_id[id]];
+            pass.batch(&library, &[file.search_headers().unwrap()])?;
+            let updates = pass.take_changes(&library)?;
+            assert_eq!(updates.len(), 1);
+            assert!(updates[0].apply_to(&mut catalog.items[catalog.by_id[id]]));
+            catalog.refresh_language_choices();
+            assert_eq!(catalog.filters[1], expected);
+            let matches = catalog.browse(&search);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(catalog.items[matches[0].main].id, "first");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_offers_only_languages_that_can_match_and_drops_stale_results() {
+        let mut file = ep("first", "Series", 1, 1);
+        file.audio_languages = vec!["de".into()];
+        file.subtitle_languages = vec!["pt".into(), "it".into()];
+        let mut other = ep("offline", "Series", 1, 2);
+        other.available = false;
+        other.audio_languages = vec!["fr".into()];
+        other.subtitle_languages = vec!["es".into()];
+        let mut bonus = ep("bonus", "Series", 0, 1);
+        bonus.is_bonus = true;
+        bonus.audio_languages = vec!["en".into()];
+        let mut db = Catalog::new(vec![file, other, bonus]);
+        let mut loc = Location::new(BrowsePage::Search);
+        loc.search.filters[0] = "de".into();
+        assert_eq!(db.browse(&loc).len(), 1);
+        assert_eq!(db.filters[0], ["de"]);
+        assert_eq!(db.filters[1], ["No subtitles", "it", "pt"]);
+        db.items[0].audio_languages.clear();
+        db.items[0].subtitle_languages.clear();
+        db.refresh_language_choices();
+        assert!(db.browse(&loc).is_empty());
+        assert!(db.filters[0].is_empty());
+        assert_eq!(db.filters[1], ["No subtitles"]);
     }
     #[test]
     fn search_requires_one_matching_file_and_preserves_episode_counts() {

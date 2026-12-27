@@ -381,14 +381,21 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
     if item.is_music() || item.is_virtual {
         return;
     }
+    let binding = settings.get(&format!("trackIndex:{}", item.id));
+    item.track_file_missing =
+        binding.and_then(|s| s.strip_prefix("missing:")) == Some(item.path.as_str());
+    if item.track_file_missing {
+        // Search could not stat this file. An old list (even an empty one)
+        // cannot tell us anything about the tracks present on disk now.
+        return;
+    }
     let append = |list: &mut Vec<String>, lang: &str| {
         if !lang.is_empty() && lang != "und" && !list.iter().any(|v| v == lang) {
             list.push(lang.to_owned());
         }
     };
     let stamp = file_key(item);
-    let indexed = settings
-        .get(&format!("trackIndex:{}", item.id))
+    let indexed = binding
         .and_then(|s| s.split_once(':'))
         .filter(|(source, key)| {
             *source == stamp.as_deref().unwrap_or_default()
@@ -408,7 +415,10 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
             || container::version(path).is_some(),
             |key| needs_headers(path, key, settings),
         );
-    if let Some(key) = key {
+    // Other formats contribute only sidecar names to Search. A scan can
+    // retain their ffprobe data for playback without treating it as a
+    // supported language index or evidence that a video has no subtitles.
+    if let Some(key) = key.filter(|_| container::version(path).is_some()) {
         let ordinals = settings
             .get(&format!("trackOrdinals:{key}"))
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())

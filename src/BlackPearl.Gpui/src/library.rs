@@ -17,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 mod export;
 mod grouping;
 mod headers;
-pub(crate) use headers::{HeaderBackfill, HeaderProbe};
+pub(crate) use headers::{HeaderBackfill, HeaderProbe, LanguageUpdate};
 mod import;
 pub(crate) use import::import_profile;
 pub(crate) mod order;
@@ -35,10 +35,12 @@ mod scan;
 pub(crate) use scan::{FolderWatch, ScanMode, within};
 pub(crate) mod store;
 mod tracks;
+mod unc;
 pub(crate) use tracks::{
     container::{Headers as TrackHeaders, read as track_headers},
     language, subtitle_files, subtitle_language,
 };
+pub(crate) use unc::unc_candidate;
 mod wanted;
 pub(crate) use wanted::{FolderLink, Wanted, WantedSeason, reconcile_added, restore_cards};
 
@@ -202,6 +204,8 @@ pub struct MediaItem {
     pub tracks_known: bool,
     #[serde(skip)]
     pub(crate) needs_track_headers: bool,
+    #[serde(skip)]
+    pub(crate) track_file_missing: bool,
 }
 
 impl Default for MediaItem {
@@ -296,6 +300,7 @@ impl Default for MediaItem {
             has_subtitles: Default::default(),
             tracks_known: Default::default(),
             needs_track_headers: false,
+            track_file_missing: false,
         }
     }
 }

@@ -396,7 +396,9 @@ impl Library {
             // A scan has recorded the current signature on the media row.
             // Drop any Search override, including when an old copy returns.
             let binding = format!("trackIndex:{}", item.id);
-            if item.file_write_time.is_some() && settings.contains_key(&binding) {
+            if settings.get(&binding).is_some_and(|value| {
+                item.file_write_time.is_some() || value.starts_with("missing:")
+            }) {
                 tx.execute("DELETE FROM settings WHERE key=?1", [&binding])?;
             }
             let sidecar_key = format!("sidecars:{}", item.id);

@@ -640,6 +640,14 @@ impl Shell {
             .child(self.sidebar(width, fold, window, cx))
             .child(content)
             .children(self.marker(width, window, cx));
+        let status = match self.language_progress {
+            Some((done, total))
+                if self.scan.is_none() && self.page == Page::Browse(BrowsePage::Search) =>
+            {
+                format!("Reading audio and subtitle languages · {done} of {total} videos")
+            }
+            _ => self.status.clone(),
+        };
         let footer = div()
             .flex()
             .items_center()
@@ -652,7 +660,7 @@ impl Shell {
             .border_color(t.line)
             .text_size(px(12.))
             .text_color(t.muted)
-            .child(div().flex_1().truncate().child(self.status.clone()))
+            .child(div().flex_1().truncate().child(status))
             .when(self.scan.is_some(), |d| {
                 d.child(div().w(px(96.)).h(px(3.)).bg(t.accent_soft).child(
                     div().w(px(32.)).h_full().bg(t.accent).with_animation(

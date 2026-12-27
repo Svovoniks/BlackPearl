@@ -27,11 +27,9 @@ impl MediaItem {
         if self.is_music()
             || self.is_virtual
             || !self.available
-            || (!search && picture_known && !self.needs_track_headers)
-            || !Path::new(&self.path).is_absolute()
-            || self.path.starts_with("//")
-            || self.path.starts_with(r"\\")
-            || self.path.contains("://")
+            || (!search
+                && (self.track_file_missing || (picture_known && !self.needs_track_headers)))
+            || !unc::indexable(&self.path)
         {
             return None;
         }
@@ -71,15 +69,16 @@ impl HeaderProbe {
 
     fn read(
         &self,
+        before: (i64, i64),
         settings: &HashMap<String, String>,
         sidecars: &mut tracks::Sidecars,
     ) -> Option<Reading> {
-        let before = self.signature()?;
         let path = Path::new(&self.path);
+        let supported = tracks::container::version(path).is_some();
         let key = tracks::key_for(&self.path, before.0, before.1);
         let original = self.size.zip(self.modified);
         let binding = settings.get(&format!("trackIndex:{}", self.id));
-        let bound = if original == Some(before) {
+        let bound = if !supported || original == Some(before) {
             binding.is_none()
         } else {
             let source = original
@@ -92,8 +91,9 @@ impl HeaderProbe {
         let names = sidecars.list(path, None);
         // Search checks the signature and directory listing every time. A
         // sidecar change or a return to a known copy requires no header I/O.
-        let verified = settings.contains_key(&format!("trackList:{key}"))
-            && !tracks::needs_headers(path, &key, settings);
+        let verified = !supported
+            || (settings.contains_key(&format!("trackList:{key}"))
+                && !tracks::needs_headers(path, &key, settings));
         if self.only_tracks && verified && bound && previous_sidecars == Some(&names) {
             return None;
         }
@@ -124,16 +124,7 @@ impl HeaderProbe {
         })
     }
 
-    fn save(
-        &self,
-        tx: &Connection,
-        before: (i64, i64),
-        details: &MediaItem,
-        index: Option<&Index>,
-    ) -> Result<bool> {
-        if self.signature() != Some(before) {
-            return Ok(false);
-        }
+    fn save(&self, tx: &Connection, reading: Option<&Reading>) -> Result<bool> {
         let Some(mut current) = store::raw_item(tx, &self.id)? else {
             return Ok(false);
         };
@@ -142,6 +133,17 @@ impl HeaderProbe {
         if current.header_probe(self.only_tracks).as_ref() != Some(self) {
             return Ok(false);
         }
+        let binding = format!("trackIndex:{}", self.id);
+        let Some(Reading { details, index, .. }) = reading else {
+            // Invalidate the projection only. If this copy returns, its
+            // per-file list and detections can be reused after validation.
+            let marker = format!("missing:{}", self.path);
+            if store::setting(tx, &binding)?.as_ref() == Some(&marker) {
+                return Ok(false);
+            }
+            store::put(tx, &binding, &marker)?;
+            return Ok(true);
+        };
         let mut changed = !self.only_tracks
             && (details.file_runtime_minutes.is_some() || details.file_video_width.is_some());
         if changed {
@@ -160,42 +162,102 @@ impl HeaderProbe {
                 params![serde_json::to_string(&current)?, self.id],
             )?;
         }
-        if let Some(index) = index {
-            if let Some(list) = &index.tracks {
-                tracks::save_list(tx, &self.path, &index.key, list)?;
+        if let Some(list) = &index.tracks {
+            tracks::save_list(tx, &self.path, &index.key, list)?;
+            changed = true;
+        }
+        let original = tracks::file_key(&current).unwrap_or_default();
+        if original != index.key && tracks::container::version(Path::new(&self.path)).is_some() {
+            // The row can lack a stamp or describe an earlier copy.
+            // Even an unreadable replacement must displace the old
+            // languages. Leave its list absent so we retry next time.
+            let file = format!("trackLanguageFile:{}", index.key);
+            if index.tracks.is_none() && store::setting(tx, &file)?.as_ref() != Some(&self.path) {
+                store::put(tx, &file, &self.path)?;
                 changed = true;
             }
-            let original = tracks::file_key(&current).unwrap_or_default();
-            let binding = format!("trackIndex:{}", self.id);
-            if original != index.key {
-                // The row can lack a stamp or describe an earlier copy.
-                // Even an unreadable replacement must displace the old
-                // languages. Leave its list absent so we retry next time.
-                let file = format!("trackLanguageFile:{}", index.key);
-                if index.tracks.is_none() && store::setting(tx, &file)?.as_ref() != Some(&self.path)
-                {
-                    store::put(tx, &file, &self.path)?;
-                    changed = true;
-                }
-                let value = format!("{original}:{}", index.key);
-                if store::setting(tx, &binding)?.as_ref() != Some(&value) {
-                    store::put(tx, &binding, &value)?;
-                    changed = true;
-                }
-            } else {
-                changed |= tx.execute("DELETE FROM settings WHERE key=?1", [&binding])? != 0;
-            }
-            // The directory listing may predate a simultaneous subtitle
-            // download. Replace only the value seen at the start of the pass.
-            let key = format!("sidecars:{}", self.id);
-            if index.previous_sidecars.as_ref() != Some(&index.sidecars)
-                && store::setting(tx, &key)? == index.previous_sidecars
-            {
-                store::put(tx, &key, &index.sidecars)?;
+            let value = format!("{original}:{}", index.key);
+            if store::setting(tx, &binding)?.as_ref() != Some(&value) {
+                store::put(tx, &binding, &value)?;
                 changed = true;
             }
+        } else {
+            changed |= tx.execute("DELETE FROM settings WHERE key=?1", [&binding])? != 0;
+        }
+        // The directory listing may predate a simultaneous subtitle
+        // download. Replace only the value seen at the start of the pass.
+        let key = format!("sidecars:{}", self.id);
+        if index.previous_sidecars.as_ref() != Some(&index.sidecars)
+            && store::setting(tx, &key)? == index.previous_sidecars
+        {
+            store::put(tx, &key, &index.sidecars)?;
+            changed = true;
         }
         Ok(changed)
+    }
+}
+
+/// A background Search result. Do not replace the rest of a live media row
+/// when updating language filters during playback or metadata editing.
+pub(crate) struct LanguageUpdate {
+    pub id: String,
+    path: String,
+    size: Option<i64>,
+    modified: Option<i64>,
+    audio: Vec<String>,
+    subtitles: Vec<String>,
+    has_subtitles: bool,
+    known: bool,
+    missing: bool,
+    needs_headers: bool,
+}
+
+impl LanguageUpdate {
+    fn project(probe: HeaderProbe, settings: &HashMap<String, String>) -> Self {
+        let mut item = MediaItem {
+            id: probe.id,
+            path: probe.path,
+            file_size: probe.size,
+            file_write_time: probe.modified,
+            ..Default::default()
+        };
+        tracks::resolve(&mut item, settings);
+        Self {
+            id: item.id,
+            path: item.path,
+            size: item.file_size,
+            modified: item.file_write_time,
+            audio: item.audio_languages,
+            subtitles: item.subtitle_languages,
+            has_subtitles: item.has_subtitles,
+            known: item.tracks_known,
+            missing: item.track_file_missing,
+            needs_headers: item.needs_track_headers,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, item: &mut MediaItem) -> bool {
+        if item.id != self.id
+            || item.path != self.path
+            || item.file_size != self.size
+            || item.file_write_time != self.modified
+            || item.is_music()
+            || item.is_virtual
+            || !item.available
+        {
+            return false;
+        }
+        let changed = item.audio_languages != self.audio
+            || item.subtitle_languages != self.subtitles
+            || item.has_subtitles != self.has_subtitles
+            || item.tracks_known != self.known;
+        item.audio_languages.clone_from(&self.audio);
+        item.subtitle_languages.clone_from(&self.subtitles);
+        item.has_subtitles = self.has_subtitles;
+        item.tracks_known = self.known;
+        item.track_file_missing = self.missing;
+        item.needs_track_headers = self.needs_headers;
+        changed
     }
 }
 
@@ -205,9 +267,23 @@ impl HeaderProbe {
 pub(crate) struct HeaderBackfill {
     sidecars: tracks::Sidecars,
     settings: Option<HashMap<String, String>>,
+    shares: unc::Shares,
+    changes: Vec<HeaderProbe>,
 }
 
 impl HeaderBackfill {
+    pub(crate) fn take_changes(&mut self, library: &Library) -> Result<Vec<LanguageUpdate>> {
+        if self.changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let settings = store::playback(&library.connect()?)?;
+        Ok(self
+            .changes
+            .drain(..)
+            .map(|probe| LanguageUpdate::project(probe, &settings))
+            .collect())
+    }
+
     pub(crate) fn batch(&mut self, library: &Library, probes: &[HeaderProbe]) -> Result<usize> {
         let settings = match &self.settings {
             Some(settings) => settings,
@@ -215,27 +291,57 @@ impl HeaderBackfill {
         };
         let mut pending = Vec::new();
         for probe in probes {
-            if let Some(reading) = probe.read(settings, &mut self.sidecars) {
-                pending.push((probe, reading));
+            let network = unc_candidate(Path::new(&probe.path));
+            let online = if network {
+                let Some(online) = self.shares.online(library, &probe.path)? else {
+                    continue;
+                };
+                online
+            } else {
+                true
+            };
+            let Some(before) = online.then(|| probe.signature()).flatten() else {
+                let missing = settings
+                    .get(&format!("trackIndex:{}", probe.id))
+                    .and_then(|value| value.strip_prefix("missing:"));
+                if missing != Some(probe.path.as_str()) {
+                    pending.push((probe, None));
+                }
+                continue;
+            };
+            if let Some(reading) = probe.read(before, settings, &mut self.sidecars) {
+                pending.push((probe, Some(reading)));
             }
         }
+        self.commit(library, pending)
+    }
+
+    fn commit(
+        &mut self,
+        library: &Library,
+        mut pending: Vec<(&HeaderProbe, Option<Reading>)>,
+    ) -> Result<usize> {
+        // A local-looking drive can be a network mount. Finish all file
+        // access before taking the write lock. Do not retry a failed share
+        // for every file when the entire root is offline.
+        pending.retain(|(probe, reading)| match reading {
+            Some(reading) => probe.signature() == Some(reading.before),
+            None => unc_candidate(Path::new(&probe.path)) || probe.signature().is_none(),
+        });
         if pending.is_empty() {
             return Ok(0);
         }
-        // All parsing is complete before taking the write lock. Commit
-        // once per small batch, rechecking each file and row as we go.
         let mut db = library.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut count = 0;
+        let mut changed = Vec::new();
         for (probe, reading) in pending {
-            count += usize::from(probe.save(
-                &tx,
-                reading.before,
-                &reading.details,
-                Some(&reading.index),
-            )?);
+            if probe.save(&tx, reading.as_ref())? {
+                changed.push(probe.clone());
+            }
         }
         tx.commit()?;
+        let count = changed.len();
+        self.changes.extend(changed);
         Ok(count)
     }
 }
@@ -250,6 +356,19 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit_picture(
+        db: &Library,
+        probe: &HeaderProbe,
+        before: (i64, i64),
+        details: &MediaItem,
+    ) -> Result<bool> {
+        let mut reading = probe
+            .read(before, &HashMap::new(), &mut tracks::Sidecars::default())
+            .unwrap();
+        reading.details = details.clone();
+        Ok(HeaderBackfill::default().commit(db, vec![(probe, Some(reading))])? != 0)
+    }
 
     #[test]
     fn a_background_probe_cannot_replace_newer_metadata_or_a_replaced_file() -> Result<()> {
@@ -278,16 +397,16 @@ mod tests {
         // A rescan can change just the timestamp while the probe runs.
         row.file_write_time = Some(before.1 + 1);
         library.save(&row)?;
-        assert!(!probe.save(&db, before, &details, None)?);
+        assert!(!commit_picture(&library, &probe, before, &details)?);
         row.file_write_time = None;
         row.title = "Edited".into();
         row.runtime_minutes = Some(102);
         row.locked_fields.push("RuntimeMinutes".into());
         library.save(&row)?;
         std::fs::write(&path, b"replacement")?;
-        assert!(!probe.save(&db, before, &details, None)?);
+        assert!(!commit_picture(&library, &probe, before, &details)?);
         let updated = probe.signature().unwrap();
-        assert!(probe.save(&db, updated, &details, None)?);
+        assert!(commit_picture(&library, &probe, updated, &details)?);
         let item = store::raw_item(&db, &row.id)?.unwrap();
         assert_eq!(item.title, "Edited");
         assert_eq!(
@@ -296,7 +415,7 @@ mod tests {
         );
         assert_eq!(item.file_video_height, Some(800));
         assert!(item.missing_headers().is_none());
-        assert!(!probe.save(&db, updated, &details, None)?);
+        assert!(!commit_picture(&library, &probe, updated, &details)?);
         // An editor opened before the probe must also retain the header.
         library.save(&row)?;
         assert_eq!(
@@ -330,7 +449,7 @@ mod tests {
             ..Default::default()
         };
         let db = library.connect()?;
-        assert!(probe.save(&db, before, &picture, None)?);
+        assert!(commit_picture(&library, &probe, before, &picture)?);
         let saved = store::raw_item(&db, &item.id)?.unwrap();
         assert_eq!(
             (saved.file_video_width, saved.file_video_height),
@@ -483,7 +602,7 @@ mod tests {
         let settings = store::playback(&raw)?;
         let mut names = tracks::Sidecars::default();
         for probe in &probes {
-            if let Some(reading) = probe.read(&settings, &mut names) {
+            if let Some(reading) = probe.read(probe.signature().unwrap(), &settings, &mut names) {
                 assert!(reading.index.tracks.is_none(), "should reuse verified list");
             }
         }
@@ -500,9 +619,11 @@ mod tests {
         }
         // A download recorded after the folder was read must survive.
         let stale = probes.iter().find(|probe| probe.id == "Fresh").unwrap();
-        let reading = stale.read(&settings, &mut names).unwrap();
+        let reading = stale
+            .read(stale.signature().unwrap(), &settings, &mut names)
+            .unwrap();
         reopened.set_setting("sidecars:Fresh", "it;pt")?;
-        assert!(!stale.save(&raw, reading.before, &reading.details, Some(&reading.index))?);
+        assert!(!stale.save(&raw, Some(&reading))?);
         assert_eq!(
             reopened.setting("sidecars:Fresh")?.as_deref(),
             Some("it;pt")
@@ -579,6 +700,173 @@ mod tests {
             assert_eq!(refresh()?, 0);
             assert_eq!(db.setting("trackIndex:film")?.is_none(), stamped);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_video_stops_matching_until_search_or_scan_revalidates_it() -> Result<()> {
+        use std::fs;
+        for stamped in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let folder = dir.path().join("videos");
+            let profile = dir.path().join("profile");
+            fs::create_dir(&folder)?;
+            let path = folder.join("Film.mkv");
+            let removed = dir.path().join("away");
+            fs::write(&path, b"film")?;
+            let stamp = scan::ticks(path.metadata()?.modified()?);
+            let db = Library::open(&profile)?;
+            db.set_folders(&[LibraryFolder {
+                path: folder.to_string_lossy().into_owned(),
+                kind: "Mixed".into(),
+            }])?;
+            let row = MediaItem {
+                id: "film".into(),
+                title: "Saved title".into(),
+                path: path.to_string_lossy().into_owned(),
+                available: true,
+                file_video_width: Some(160),
+                file_video_height: Some(90),
+                file_runtime_minutes: Some(1),
+                file_size: Some(4),
+                file_write_time: stamped.then_some(stamp),
+                ..Default::default()
+            };
+            db.save(&row)?;
+            let key = tracks::key_for(&row.path, 4, stamp);
+            let list = if stamped { "a1=" } else { "a1=;s2=es" };
+            tracks::save_list(&db.connect()?, &row.path, &key, list)?;
+            db.cache_track_language(&path, true, 1, Some("jpn"))?;
+            if !stamped {
+                fs::write(folder.join("Film.fr.srt"), "text")?;
+                db.set_setting("trackIndex:film", &format!(":{key}"))?;
+            }
+            db.set_setting("sidecars:film", if stamped { "" } else { "fr" })?;
+            let reopened = || -> Result<MediaItem> {
+                Ok(Library::open(&profile)?.all_with_tracking()?.0.remove(0))
+            };
+            let mut original = reopened()?;
+            assert_eq!(original.audio_languages, ["ja"]);
+            assert!(original.tracks_known);
+            assert_eq!(original.has_subtitles, !stamped);
+            let before = store::raw_item(&db.connect()?, "film")?.unwrap();
+            fs::rename(&path, &removed)?;
+            let check = [reopened()?.search_headers().unwrap()];
+            let mut search = HeaderBackfill::default();
+            assert_eq!(search.batch(&db, &check)?, 1);
+            let updates = search.take_changes(&db)?;
+            assert!(search.take_changes(&db)?.is_empty());
+            assert_eq!(updates.len(), 1);
+            original.position_ms = 1234;
+            assert!(updates[0].apply_to(&mut original));
+            assert_eq!(original.position_ms, 1234);
+            assert_eq!(original.title, "Saved title");
+            assert!(!updates[0].apply_to(&mut original));
+            let mut moved = row.clone();
+            moved.path.push_str(".other");
+            assert!(!updates[0].apply_to(&mut moved));
+            for item in [original, reopened()?] {
+                assert!(item.available);
+                assert!(!item.tracks_known && !item.has_subtitles);
+                assert!(item.audio_languages.is_empty() && item.subtitle_languages.is_empty());
+                assert!(item.missing_headers().is_none());
+            }
+            assert_eq!(db.backfill_headers(&check)?, 0);
+            assert_eq!(store::raw_item(&db.connect()?, "film")?.unwrap(), before);
+            assert_eq!(
+                db.setting(&format!("trackList:{key}"))?.as_deref(),
+                Some(list)
+            );
+            fs::rename(&removed, &path)?;
+            assert_eq!(db.backfill_headers(&check)?, 1);
+            let restored = reopened()?;
+            assert_eq!(restored.audio_languages, ["ja"]);
+            assert!(restored.tracks_known);
+            if stamped {
+                assert!(!restored.has_subtitles);
+            } else {
+                assert_eq!(restored.subtitle_languages, ["es", "fr"]);
+            }
+            assert_eq!(db.backfill_headers(&check)?, 0);
+            fs::rename(&path, &removed)?;
+            assert_eq!(db.backfill_headers(&check)?, 1);
+            fs::rename(&removed, &path)?;
+            db.scan()?;
+            assert!(db.setting("trackIndex:film")?.is_none());
+            assert_eq!(reopened()?.audio_languages, ["ja"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_avi_indexes_only_sidecars_without_running_an_embedded_track_probe() -> Result<()> {
+        if crate::media_tools::location("ffmpeg").is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let db = Library::open(dir.path())?;
+        let path = dir.path().join("Film.avi");
+        let output = crate::media_tools::command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=160x90:r=12",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mpeg4",
+                "-threads",
+                "1",
+            ])
+            .arg(&path)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::write(dir.path().join("Film.fr.srt"), "text")?;
+        let row = MediaItem {
+            id: "film".into(),
+            path: path.to_string_lossy().into_owned(),
+            available: true,
+            file_video_width: Some(160),
+            file_video_height: Some(90),
+            file_runtime_minutes: Some(1),
+            file_size: Some(path.metadata()?.len() as i64),
+            ..Default::default()
+        };
+        db.save(&row)?;
+        let probe = db.all()?.remove(0).missing_headers().unwrap();
+        let key = tracks::key_for(
+            &row.path,
+            row.file_size.unwrap(),
+            probe.signature().unwrap().1,
+        );
+        assert_eq!(db.backfill_headers(&[probe])?, 1);
+        let indexed = db.all()?.remove(0);
+        assert_eq!(indexed.subtitle_languages, ["fr"]);
+        assert!(indexed.missing_headers().is_none());
+        assert!(!indexed.tracks_known);
+        assert!(db.setting(&format!("trackList:{key}"))?.is_none());
+        // Even an existing ffprobe list cannot establish "No subtitles".
+        tracks::save_list(&db.connect()?, &row.path, &key, "a1=ja")?;
+        std::fs::remove_file(dir.path().join("Film.fr.srt"))?;
+        assert_eq!(
+            db.backfill_headers(&[indexed.search_headers().unwrap()])?,
+            1
+        );
+        let refreshed = db.all()?.remove(0);
+        assert!(!refreshed.tracks_known && !refreshed.has_subtitles);
+        assert!(refreshed.audio_languages.is_empty());
+        assert_eq!(
+            db.backfill_headers(&[refreshed.search_headers().unwrap()])?,
+            0
+        );
         Ok(())
     }
 

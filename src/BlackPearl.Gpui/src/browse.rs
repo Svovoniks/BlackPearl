@@ -141,6 +141,7 @@ pub struct Browse {
     lights: Lights,
     pill_bounds: ControlBounds,
     menu: Option<(Menu, Point<Pixels>)>,
+    open_filter: Vec<String>,
     menu_index: usize,
     menu_highlight: bool,
     menu_scroll: ScrollHandle,
@@ -302,6 +303,7 @@ impl Browse {
             lights: Default::default(),
             pill_bounds: Default::default(),
             menu: None,
+            open_filter: Vec::new(),
             menu_index: 0,
             menu_highlight: false,
             menu_scroll: ScrollHandle::new(),
@@ -358,7 +360,53 @@ impl Browse {
         self.db = catalog;
         self.home_dirty = false;
         self.home.rebuild(&self.db, cx);
+        let filter = self.menu.filter(|(m, _)| matches!(m, Menu::Filter(_)));
         self.refresh(cx);
+        self.menu = filter;
+    }
+
+    // Apply just the new track fields. Keep the active library, query,
+    // scroll position and any open language menu intact during indexing.
+    pub(crate) fn update_languages(
+        &mut self,
+        updates: &[crate::library::LanguageUpdate],
+        items: &mut [MediaItem],
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for update in updates {
+            if let Some(&i) = self.db.by_id.get(&update.id) {
+                changed |= update.apply_to(&mut self.db.items[i]);
+                if let Some(item) = items.get_mut(i) {
+                    update.apply_to(item);
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.db.refresh_language_choices();
+        let loc = &self.route.location;
+        if loc.page == BrowsePage::Search
+            && loc.series.is_none()
+            && loc.detail.is_none()
+            && !self.mirroring()
+            && loc.search.filters[..2].iter().any(|v| !v.is_empty())
+        {
+            let cards = self.db.browse_with_specials(loc, self.display_specials);
+            if !self
+                .cards
+                .iter()
+                .map(|c| c.main)
+                .eq(cards.iter().map(|c| c.main))
+            {
+                self.menu = self.menu.filter(|(m, _)| matches!(m, Menu::Filter(_)));
+                self.cursor = None;
+                self.clear_selection(cx);
+            }
+            self.cards = cards;
+        }
+        cx.notify();
     }
 
     pub fn update_progress(
@@ -583,6 +631,14 @@ impl Browse {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Menu::Filter(i) = menu {
+            // A background result must not move a choice under the pointer.
+            self.open_filter = self.db.filters[i].clone();
+            let current = &self.route.location.search.filters[i];
+            if !current.is_empty() && !self.open_filter.contains(current) {
+                self.open_filter.push(current.clone());
+            }
+        }
         self.menu = Some((menu, p));
         self.menu_index = 0;
         self.menu_highlight = !matches!(menu, Menu::Card(_) | Menu::AddSelected | Menu::Selection);

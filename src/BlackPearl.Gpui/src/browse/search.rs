@@ -208,7 +208,8 @@ impl Browse {
                     self.route.location.search.filters[i].is_empty(),
                     Choice::Filter(i, String::new()),
                 )];
-                let mut rest: Vec<_> = self.db.filters[i]
+                let mut rest: Vec<_> = self
+                    .open_filter
                     .iter()
                     .map(|value| {
                         let display = if i < 2 { language(value) } else { value };

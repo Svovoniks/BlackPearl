@@ -88,6 +88,7 @@ pub struct Shell {
     load_revision: u64,
     loading_collection: bool,
     search_languages_pending: bool,
+    language_progress: Option<(usize, usize)>,
     added_title: Option<Arc<crate::lookup::providers::Title>>,
     pending_progress: crate::phone::PendingProgress,
 }
@@ -259,6 +260,7 @@ impl Shell {
             load_revision: 0,
             loading_collection: false,
             search_languages_pending: false,
+            language_progress: None,
             added_title: None,
             pending_progress: Default::default(),
         };

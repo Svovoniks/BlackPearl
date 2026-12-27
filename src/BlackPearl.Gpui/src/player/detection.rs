@@ -63,9 +63,21 @@ impl Sample {
 fn local(path: &Path) -> bool {
     let value = path.as_os_str().to_string_lossy();
     !value.contains("://")
-        && !value.starts_with("//")
-        && !value.starts_with(r"\\")
+        && !value
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|s| s.iter().all(|b| matches!(b, b'/' | b'\\')))
         && !value.is_empty()
+}
+
+// Queue only filesystem paths. The worker must also check network paths
+// against the configured folders before opening any files.
+fn candidate(path: &Path, library: Option<&Library>) -> bool {
+    local(path) || (library.is_some() && crate::library::unc_candidate(path))
+}
+
+fn allowed(path: &Path, library: Option<&Library>) -> bool {
+    local(path) || library.is_some_and(|db| db.allows_unc(path))
 }
 
 impl Detector {
@@ -90,7 +102,7 @@ impl Detector {
         self.updates.is_some()
     }
     pub fn enrich(&mut self, tracks: &mut [Track], library: Option<&Library>) -> bool {
-        if !local(&self.file) {
+        if !candidate(&self.file, library) {
             return false;
         }
         let mut completed = false;
@@ -131,7 +143,7 @@ impl Detector {
             *ordinal += 1;
             if !self.audio
                 && let Some(file) = track.external.as_deref().map(Path::new)
-                && local(file)
+                && candidate(file, library)
                 && let Some(code) = crate::library::subtitle_language(file)
             {
                 track.language = code.to_owned();
@@ -158,7 +170,7 @@ impl Detector {
                 .external
                 .as_deref()
                 .map_or_else(|| self.file.clone(), PathBuf::from);
-            if local(&path) {
+            if candidate(&path, library) {
                 self.pending.insert(track.id);
                 track.status = LanguageStatus::Pending;
                 jobs.push(Sample {
@@ -175,11 +187,15 @@ impl Detector {
             jobs.sort_by_key(|sample| Some(sample.id) != selected);
             let cancel = self.cancel.clone();
             let library = library.cloned();
+            let video = self.file.clone();
             let (tx, rx) = mpsc::channel();
             self.updates = Some(rx);
             if thread::Builder::new()
                 .name("BlackPearl track languages".into())
                 .spawn(move || {
+                    if !allowed(&video, library.as_ref()) {
+                        return;
+                    }
                     for sample in jobs {
                         if cancel.load(Ordering::Acquire) {
                             break;
@@ -211,7 +227,7 @@ fn detect(
     if cancel.load(Ordering::Acquire) {
         return Err(UNREADABLE);
     }
-    if !local(&sample.path) || !sample.path.is_file() {
+    if !allowed(&sample.path, library) || !sample.path.is_file() {
         return Ok(None);
     }
     // Only embedded streams use the video's cache. A sidecar and its
@@ -781,6 +797,36 @@ mod tests {
         cancel.store(true, Ordering::Release);
         assert!(worker.join().unwrap().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn detector_never_opens_unregistered_shares_or_guest_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Library::open(dir.path()).unwrap();
+        let share = Path::new(r"\\media-server\films\movie.mkv");
+        assert!(!candidate(share, None));
+        assert!(!allowed(share, Some(&db)));
+        for path in [
+            "https://example.invalid/movie",
+            "http://127.0.0.1:1234/room",
+        ] {
+            assert!(!candidate(Path::new(path), Some(&db)));
+            assert!(!allowed(Path::new(path), Some(&db)));
+        }
+        #[cfg(windows)]
+        {
+            db.set_folders(&[crate::library::LibraryFolder {
+                path: r"\\media-server\films".into(),
+                kind: "Movies".into(),
+            }])
+            .unwrap();
+            assert!(candidate(share, Some(&db)));
+            assert!(allowed(share, Some(&db)));
+            assert!(!allowed(
+                Path::new(r"\\media-server\other\movie.srt"),
+                Some(&db)
+            ));
+        }
     }
 
     #[test]
