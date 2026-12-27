@@ -73,6 +73,7 @@ static class TvReleaseFixture
             Refused(() => (release with { Sha256 = new string('0', 64) }).OpenPackage(blob, encoded)) &&
             Refused(() => TvRelease.Verify(Sign(encrypted with { Package = offer.Package }), pem, "private", "0.3.196")),
             "the private widget requires both the read key and the signed plaintext digest with no plaintext fallback");
+        await CheckGitHub(check, Sign(encrypted), pem, blob, encoded, bytes);
         blob[^1] ^= 1;
         check(Refused(() => release.OpenPackage(blob, encoded)) && Refused(() => release.OpenPackage(blob[..12], encoded)),
             "changed or truncated encrypted widgets fail authentication");
@@ -110,6 +111,65 @@ static class TvReleaseFixture
             check(false, "expected cancellation");
         }
         catch (OperationCanceledException) { check(count == device.Installs, "cancellation prevents installation"); }
+    }
+
+    private static async Task CheckGitHub(Action<bool, string> check, byte[] signed, string pem, byte[] payload, string key, byte[] widget)
+    {
+        const string tag = "https://github.com/Svovoniks/BlackPearlTizen/releases/download/v1.2.3/";
+        const string cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/1512847295/fixture?token=test";
+        const string package = "BlackPearl-1.2.3.wgt.enc";
+        const string custom = "https://updates.example.org/private/manifest.json";
+        static HttpResponseMessage Redirect(string location) => new(System.Net.HttpStatusCode.Found)
+            { Headers = { Location = new Uri(location, UriKind.RelativeOrAbsolute) } };
+        static HttpResponseMessage Data(byte[] data) => new(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
+        async Task Download(string source, params (string Path, HttpResponseMessage Result)[] responses)
+        {
+            var handler = new FeedHandler(responses);
+            using var client = new HttpClient(handler);
+            var feed = new TvUpdateFeed(client, new Uri(source));
+            var offer = await feed.Offer(pem, "private", "0.3.197", CancellationToken.None);
+            var bytes = await feed.Widget(offer, key, CancellationToken.None);
+            if (handler.Sent != responses.Length || !widget.SequenceEqual(bytes)) throw new Exception("Wrong TV download.");
+        }
+        foreach (var source in new[] { TvUpdateFeed.Latest, TvUpdateFeed.Previous })
+        {
+            await Download(source, (TvUpdateFeed.Latest, Redirect(tag + "manifest.json")), (tag + "manifest.json", Redirect(cdn)),
+                (cdn, Data(signed)), (tag + package, Redirect(cdn + "2")), (cdn + "2", Data(payload)));
+            check(true, "both official enrollment URLs download the signed version from its exact GitHub release tag");
+        }
+        await Download(custom, (custom, Data(signed)), ("https://updates.example.org/private/" + package, Data(payload)));
+        check(true, "a custom direct feed retains its package location");
+
+        async Task Reject(string reason, string source, params (string Path, HttpResponseMessage Result)[] responses)
+        {
+            try { await Download(source, responses); }
+            catch (Exception e) when (e is InvalidDataException or HttpRequestException) { check(true, reason); return; }
+            check(false, reason);
+        }
+        await Reject("custom feeds may not redirect to GitHub", custom, (custom, Redirect(cdn)));
+        await Reject("a different release tag cannot provide a signed package", TvUpdateFeed.Latest,
+            (TvUpdateFeed.Latest, Redirect(tag.Replace("1.2.3", "1.2.4") + "manifest.json")),
+            (tag.Replace("1.2.3", "1.2.4") + "manifest.json", Data(signed)));
+        await Reject("a manifest over 64 KiB is refused", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Data(new byte[65537])));
+        await Reject("the asset CDN cannot redirect again", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Redirect(cdn)), (cdn, Redirect(cdn)));
+        await Reject("an asset cannot redirect back to latest", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Data(signed)),
+            (tag + package, Redirect(TvUpdateFeed.Latest)));
+        foreach (var target in new[] { tag.Replace("BlackPearlTizen", "Another") + "manifest.json", tag + "other.json",
+            cdn.Replace("https:", "http:"), cdn.Replace("1512847295", "123"), cdn.Replace(".com/", ".com.example.org/"),
+            cdn.Replace(".com/", ".com:1234/"), cdn.Replace("https://", "https://name@"), cdn + "#fragment", "/elsewhere" })
+            await Reject("a TV release redirect outside the allowlist is rejected", TvUpdateFeed.Latest,
+                (TvUpdateFeed.Latest, Redirect(target)));
+    }
+
+    private sealed class FeedHandler((string Path, HttpResponseMessage Result)[] replies) : HttpMessageHandler
+    {
+        public int Sent { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (Sent >= replies.Length || request.RequestUri!.AbsoluteUri != replies[Sent].Path)
+                throw new InvalidOperationException("Unexpected TV release request");
+            return Task.FromResult(replies[Sent++].Result);
+        }
     }
 
     private sealed class TvDevice : ISdbDevice
