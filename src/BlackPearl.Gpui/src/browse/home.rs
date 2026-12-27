@@ -1211,10 +1211,14 @@ impl Browse {
                                 }
                             }))
                     })
-                    .child(
-                        self.frame(c.art.as_deref(), &c.title, 128., 190., false)
-                            .w(px((128. * flip.face_width).max(1.))),
-                    ),
+                    .child(self.frame_at_width(
+                        c.art.as_deref(),
+                        &c.title,
+                        128.,
+                        190.,
+                        false,
+                        (128. * flip.face_width).max(1.),
+                    )),
             );
             title = c.title.clone();
             let state = if !c.started {
