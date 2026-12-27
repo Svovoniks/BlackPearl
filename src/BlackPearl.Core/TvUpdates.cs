@@ -11,12 +11,11 @@ namespace BlackPearl.Core;
 
 // The desktop verifies the pinned release key and the exact WGT. The TV still validates
 // Samsung's author and distributor signatures, device eligibility and package identity.
-public sealed record TvRelease(string AppId, string Channel, string Version, string MinHost,
+public sealed partial record TvRelease(string AppId, string Channel, string Version, string MinHost,
     DateTimeOffset Expires, string Package, string Sha256, bool Encrypted = false)
 {
     private sealed record Envelope(string Payload, string Signature);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    public const string Id = "BPearlTV01.BlackPearl";
 
     public static System.Version ParseVersion(string? value)
     {
@@ -253,42 +252,6 @@ public sealed partial class PhoneRemoteHost
         File.Move(receipt + ".tmp", receipt, true);
         StatusForTv(id, $"Installer reported {offer.Version}. Waiting for the TV to confirm.");
         lock (gate) nextCheck.Remove(id);
-    }
-
-    internal static async Task<bool> InstallPrivateWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var token = timeout.Token;
-        try
-        {
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
-            await tv.ConnectAsync(token);
-            // Samsung TV web-widget staging area. Only a fixed BlackPearl installation request
-            // can be sent, regardless of feed, settings or device-provided strings.
-            var capabilities = await tv.CapabilityAsync(token);
-            var path = capabilities.GetValueOrDefault("sdk_toolpath")?.TrimEnd('\r', '\0') switch
-            {
-                "/opt/usr/apps/tmp" => "/opt/usr/apps/tmp/BlackPearl.wgt",
-                "/home/owner/share/tmp/sdk_tools" => "/home/owner/share/tmp/sdk_tools/BlackPearl.wgt",
-                _ => throw new IOException("Unknown TV staging directory.")
-            };
-            using var input = new MemoryStream(widget, writable: false);
-            await tv.PushAsync(input, path, ct: token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
-            if (!await prepare()) return false;
-            token.ThrowIfCancellationRequested();
-            var log = await tv.ShellCommandAsync("0 vd_appinstall " + TvRelease.Id + " " + path, token);
-            // cmd_ret:0 alone can accompany a failed installation.
-            var lines = log.TrimEnd('\0').Split(['\r', '\n'], StringSplitOptions.TrimEntries);
-            if (log.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
-                log.Contains("error", StringComparison.OrdinalIgnoreCase) ||
-                lines.Any(line => line.StartsWith("cmd_ret:", StringComparison.OrdinalIgnoreCase) && line != "cmd_ret:0") ||
-                !lines.Any(line => line == $"app_id[{TvRelease.Id}] install completed" ||
-                    line == "install completed" || line == $"install completed[{TvRelease.Id}]"))
-                throw new IOException("No TV installation confirmation.");
-            return true;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException(); }
     }
 
     private static async Task<byte[]> ReadFeed(Uri path, int limit, CancellationToken ct)

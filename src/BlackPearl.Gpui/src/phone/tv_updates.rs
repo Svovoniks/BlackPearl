@@ -1,10 +1,10 @@
 //! Private Tizen updates run on the Windows host, including the windowless
-//! remote. Only a local per-device enrollment supplies a feed, key and SDK.
+//! remote. Only local per-device enrollment selects the feed, keys and transport.
 //! The TV still validates Samsung's author and distributor signatures.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use ring::signature;
+use ring::{aead, signature};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spki::{ObjectIdentifier, SubjectPublicKeyInfoRef};
@@ -16,18 +16,21 @@ use std::{
 };
 use tokio::{fs, io::AsyncReadExt, time::timeout};
 use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
 const APP_ID: &str = "BPearlTV01.BlackPearl";
 const MANIFEST_LIMIT: usize = 65536;
 const WIDGET_LIMIT: usize = 32 * 1024 * 1024;
+const HEADER: usize = 12 + 16; // nonce, then authentication tag
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 const OFFLINE: &str = "Cannot reach update feed. Check the connection.";
 const REJECTED: &str =
     "Update rejected. Check package, signing key, feed and compatible PC version.";
 const SDK: &str = "Check the TV address, SDK tools, certificates and Developer Mode.";
-#[cfg(windows)]
-const TIMED_OUT: &str = "TV or SDK timed out. Check Developer Mode and PC access.";
+const INSTALLER: &str = "Check the TV address, certificates and Developer Mode access.";
+#[cfg(any(test, windows))]
+const TIMED_OUT: &str = "TV installation timed out. Check Developer Mode and PC access.";
 const DEFERRED: &str = "Update deferred until the TV is idle.";
 type Check<T> = std::result::Result<T, &'static str>;
 
@@ -43,9 +46,52 @@ struct Enrollment {
     #[serde(alias = "Channel")]
     channel: String,
     #[serde(alias = "Tizen")]
-    tizen: PathBuf,
+    tizen: Option<PathBuf>,
     #[serde(alias = "Sdb")]
-    sdb: PathBuf,
+    sdb: Option<PathBuf>,
+    #[serde(alias = "Transport")]
+    transport: Option<String>,
+    #[serde(alias = "FeedKey")]
+    feed_key: Option<String>,
+}
+
+impl Drop for Enrollment {
+    fn drop(&mut self) {
+        self.feed_key.zeroize();
+    }
+}
+
+enum Transport {
+    Builtin(Zeroizing<[u8; 32]>),
+    Sdk { tizen: PathBuf, sdb: PathBuf },
+}
+
+impl Enrollment {
+    fn transport(&self, feed: &Url) -> Check<Transport> {
+        match (
+            self.transport.as_deref(),
+            &self.feed_key,
+            &self.tizen,
+            &self.sdb,
+        ) {
+            (Some("builtin"), Some(key), None, None) if feed.scheme() == "https" => {
+                let mut decoded = Zeroizing::new([0; 32]);
+                if STANDARD.decode_slice(key.as_bytes(), &mut *decoded) != Ok(32) {
+                    return Err(REJECTED);
+                }
+                Ok(Transport::Builtin(decoded))
+            }
+            (None, None, Some(tizen), Some(sdb))
+                if !tizen.as_os_str().is_empty() && !sdb.as_os_str().is_empty() =>
+            {
+                Ok(Transport::Sdk {
+                    tizen: tizen.clone(),
+                    sdb: sdb.clone(),
+                })
+            }
+            _ => Err(REJECTED),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,6 +119,8 @@ struct Release {
     package: String,
     #[serde(alias = "Sha256")]
     sha256: String,
+    #[serde(default, alias = "Encrypted")]
+    encrypted: bool,
 }
 
 fn version(text: &str) -> Check<[i32; 3]> {
@@ -119,17 +167,52 @@ impl Release {
 
     fn validate(&self, channel: &str, host: &str) -> Check<()> {
         version(&self.version)?;
+        let extension = if self.encrypted { ".wgt.enc" } else { ".wgt" };
         if self.app_id != APP_ID
             || channel.trim().is_empty()
             || self.channel != channel
             || self.expires <= Utc::now()
             || version(&self.min_host)? > version(host)?
-            || self.package != format!("BlackPearl-{}.wgt", self.version)
+            || self.package != format!("BlackPearl-{}{extension}", self.version)
             || !protocol::valid_hex(&self.sha256, 64)
         {
             return Err(REJECTED);
         }
         Ok(())
+    }
+
+    fn download_limit(&self, transport: &Transport) -> Check<usize> {
+        if self.encrypted != matches!(transport, Transport::Builtin(_)) {
+            return Err(REJECTED);
+        }
+        Ok(WIDGET_LIMIT + if self.encrypted { HEADER } else { 0 })
+    }
+
+    fn open_package(&self, mut download: Vec<u8>, transport: &Transport) -> Check<Vec<u8>> {
+        if download.len() > self.download_limit(transport)? {
+            return Err(REJECTED);
+        }
+        if let Transport::Builtin(key) = transport {
+            if download.len() <= HEADER {
+                return Err(REJECTED);
+            }
+            let cipher = aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::AES_256_GCM, &**key).map_err(|_| REJECTED)?,
+            );
+            let nonce =
+                aead::Nonce::try_assume_unique_for_key(&download[..12]).map_err(|_| REJECTED)?;
+            let tag = aead::Tag::try_from(&download[12..HEADER]).map_err(|_| REJECTED)?;
+            // ring places the authenticated plaintext at the start of the buffer.
+            let widget = cipher
+                .open_in_place_separate_tag(nonce, aead::Aad::empty(), tag, &mut download, HEADER..)
+                .map_err(|_| REJECTED)?;
+            let len = widget.len();
+            download.truncate(len);
+        }
+        // The pinned signature authenticates the plaintext digest independently
+        // of the feed read key. Both transports must also pass the widget checks.
+        self.validate_widget(&download).map_err(|_| REJECTED)?;
+        Ok(download)
     }
 
     fn validate_widget(&self, bytes: &[u8]) -> Result<()> {
@@ -274,7 +357,7 @@ fn directory() -> Option<PathBuf> {
 impl Phone {
     pub fn tv_updates_unavailable(&self) -> Option<&'static str> {
         if !cfg!(windows) {
-            Some("Private TV updates require the Windows desktop app and Tizen SDK.")
+            Some("Private TV updates require the Windows desktop app.")
         } else if directory().is_none() {
             Some("Private TV updates are disabled in this build.")
         } else {
@@ -418,10 +501,18 @@ impl Update {
         confirmed && self.current()
     }
 
+    async fn ready_to_install(&self, version: &str) -> bool {
+        if !self.prepare().await {
+            return false;
+        }
+        self.status(format!("Installing {version} on the TV."));
+        self.current()
+    }
+
     async fn run(&self, folder: &Path, current: &str) -> Check<()> {
         let config = folder.join(format!("{}.json", self.id));
         let text = match fs::read_to_string(config).await {
-            Ok(text) => text,
+            Ok(text) => Zeroizing::new(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if self
                     .host
@@ -436,10 +527,11 @@ impl Update {
                 }
                 return Ok(());
             }
-            Err(_) => return Err(SDK),
+            Err(_) => return Err(INSTALLER),
         };
         let enrollment: Enrollment =
             serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| REJECTED)?;
+        drop(text);
         let IpAddr::V4(ip) = self.address else {
             return Err(REJECTED);
         };
@@ -450,13 +542,14 @@ impl Update {
             return Ok(());
         }
         let feed = feed_url(&enrollment.feed)?;
+        let transport = enrollment.transport(&feed)?;
         let receipt = folder.join(format!("{}.installed", self.id));
         match fs::read_to_string(&receipt).await {
             Ok(last) if version(&last)? > version(current)? => {
-                self.status(format!("SDK reported {last} installed. TV still reports {current}. Confirm the version before retrying."));
+                self.status(format!("Installer reported {last} installed. TV still reports {current}. Confirm the version before retrying."));
                 return Ok(());
             }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(SDK),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(INSTALLER),
             _ => (),
         }
         self.status(format!("TV confirmed {current}. Checking for updates…"));
@@ -467,44 +560,30 @@ impl Update {
             &enrollment.channel,
             crate::VERSION,
         )?;
+        drop(enrollment);
         if version(&offer.version)? <= version(current)? {
             self.status(format!("TV confirmed {current}. Up to date."));
             return Ok(());
         }
+        let limit = offer.download_limit(&transport)?;
         self.status(format!("Downloading TV version {}.", offer.version));
-        let widget = read_feed(
-            feed.join(&offer.package).map_err(|_| REJECTED)?,
-            WIDGET_LIMIT,
-        )
-        .await?;
-        let (stage, installed) = tokio::task::spawn_blocking(move || {
-            offer.validate_widget(&widget).map_err(|_| REJECTED)?;
-            let stage = tempfile::Builder::new()
-                .prefix("BlackPearlTV-")
-                .tempdir()
-                .map_err(|_| SDK)?;
-            std::fs::write(stage.path().join("BlackPearl.wgt"), widget).map_err(|_| SDK)?;
-            Ok::<_, &'static str>((stage, offer.version))
+        let download = read_feed(feed.join(&offer.package).map_err(|_| REJECTED)?, limit).await?;
+        let (widget, installed, transport) = tokio::task::spawn_blocking(move || {
+            let widget = offer.open_package(download, &transport)?;
+            Ok::<_, &'static str>((widget, offer.version, transport))
         })
         .await
         .map_err(|_| REJECTED)??;
-        if !self.current() {
-            self.status(DEFERRED);
-            return Ok(());
-        }
-        run_sdk(&enrollment.sdb, stage.path(), ip, false).await?;
-        if !self.prepare().await {
-            self.status(DEFERRED);
-            return Ok(());
-        }
         // Installation can drop the TV connection. Never uninstall as a fallback.
-        self.status(format!("Installing {installed} on the TV."));
-        run_sdk(&enrollment.tizen, stage.path(), ip, true).await?;
+        if !self.current() || !self.install(transport, ip, &installed, widget).await? {
+            self.status(DEFERRED);
+            return Ok(());
+        }
         let temp = receipt.with_extension("installed.tmp");
-        fs::write(&temp, &installed).await.map_err(|_| SDK)?;
-        fs::rename(temp, receipt).await.map_err(|_| SDK)?;
+        fs::write(&temp, &installed).await.map_err(|_| INSTALLER)?;
+        fs::rename(temp, receipt).await.map_err(|_| INSTALLER)?;
         self.status(format!(
-            "SDK installed {installed}. Waiting for the TV to confirm."
+            "Installer reported {installed}. Waiting for the TV to confirm."
         ));
         self.host
             .updates
@@ -515,6 +594,102 @@ impl Update {
             .or_default()
             .next = None;
         Ok(())
+    }
+
+    async fn install(
+        &self,
+        transport: Transport,
+        ip: Ipv4Addr,
+        version: &str,
+        widget: Vec<u8>,
+    ) -> Check<bool> {
+        match transport {
+            Transport::Builtin(_) => self.install_builtin(ip, version, &widget).await,
+            Transport::Sdk { tizen, sdb } => {
+                let stage = tempfile::Builder::new()
+                    .prefix("BlackPearlTV-")
+                    .tempdir()
+                    .map_err(|_| SDK)?;
+                fs::write(stage.path().join("BlackPearl.wgt"), widget)
+                    .await
+                    .map_err(|_| SDK)?;
+                run_sdk(&sdb, stage.path(), ip, false).await?;
+                if !self.ready_to_install(version).await {
+                    return Ok(false);
+                }
+                run_sdk(&tizen, stage.path(), ip, true).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    async fn install_builtin(&self, _: Ipv4Addr, _: &str, _: &[u8]) -> Check<bool> {
+        Err(INSTALLER)
+    }
+
+    #[cfg(windows)]
+    async fn install_builtin(&self, ip: Ipv4Addr, version: &str, widget: &[u8]) -> Check<bool> {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        const NO_WINDOW: u32 = 0x08000000;
+        let helper = std::env::current_exe()
+            .map_err(|_| INSTALLER)?
+            .with_file_name("BlackPearl.TvInstall.exe");
+        let mut child = Command::new(helper)
+            .arg(ip.to_string())
+            .creation_flags(NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| INSTALLER)?;
+        let input = child.stdin.take().ok_or(INSTALLER)?;
+        let output = child.stdout.take().ok_or(INSTALLER)?;
+        if !self.stage_builtin(input, output, version, widget).await? {
+            return Ok(false);
+        }
+        let status = timeout(TIMEOUT, child.wait())
+            .await
+            .map_err(|_| TIMED_OUT)?
+            .map_err(|_| INSTALLER)?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(2) => Err(TIMED_OUT),
+            _ => Err(INSTALLER),
+        }
+    }
+
+    // Only the verified WGT goes to the bundled transport. It must finish
+    // staging before we ask the same TV session for its short idle window.
+    #[cfg(any(test, windows))]
+    async fn stage_builtin(
+        &self,
+        mut input: impl tokio::io::AsyncWrite + Unpin,
+        mut output: impl tokio::io::AsyncRead + Unpin,
+        version: &str,
+        widget: &[u8],
+    ) -> Check<bool> {
+        use tokio::io::AsyncWriteExt;
+        let mut response = [0; 6];
+        timeout(TIMEOUT, async {
+            input.write_u32_le(widget.len() as u32).await?;
+            input.write_all(widget).await?;
+            output.read_exact(&mut response).await
+        })
+        .await
+        .map_err(|_| TIMED_OUT)?
+        .map_err(|_| INSTALLER)?;
+        if &response != b"STAGED" {
+            return Err(INSTALLER);
+        }
+        if !self.ready_to_install(version).await {
+            return Ok(false);
+        }
+        input.write_all(b"INSTALL").await.map_err(|_| INSTALLER)?;
+        Ok(true)
     }
 }
 
@@ -529,6 +704,7 @@ fn sdk_result(success: bool, output: &str, install: bool) -> Check<()> {
     if !success
         || log.contains("failed")
         || log.contains("unsuccessfully")
+        || log.contains("not successfully")
         || (install && !log.contains("successfully") && !log.contains("install completed"))
     {
         return Err(SDK);

@@ -72,7 +72,7 @@ On Windows and Linux, enable **Settings → Profile → Phone remote**. Use the 
 
 TV playback needs FFmpeg with H.264 and AAC encoding. The PC converts video even on a fast home network. If conversion fails, check the FFmpeg installation and free disk space. Remote TV access requires a direct home-network connection. For development testing, `dev-launch.ps1 -Gpui` defaults to loopback and `-PhoneLan` explicitly enables the network listener.
 
-Only an enrolled Windows installation can install private TV updates through the Tizen SDK. The release key and SDK paths stay on that PC. Linux and development builds can pair and play without installing TV updates. See [the remote protocol](../../PHONE-REMOTE.md#samsung-tv-on-the-home-network).
+The stable Windows installer includes a self-contained Samsung TV installer. [Private TV updates](../../PHONE-REMOTE.md#private-samsung-tv-updates-experimental) require separate enrollment on that PC. The built-in transport uses the encrypted feed without a separate SDK. Existing Tizen SDK enrollments keep using their configured tools. Linux and development builds can pair and play without installing TV updates.
 
 ## Build from the repository root
 

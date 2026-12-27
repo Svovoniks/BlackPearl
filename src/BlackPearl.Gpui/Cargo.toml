@@ -52,6 +52,7 @@ walkdir = "2"
 whatlang = "0.18"
 webrtc = "0.14"
 webpki-roots = "1"
+zeroize = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 tempfile = "3"

@@ -36,6 +36,18 @@ function Test-WindowsX64([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
+function Publish-TvInstaller([string]$Destination) {
+    # The stable desktop and its windowless remote use this same, self-contained
+    # transport. Neither the Tizen SDK nor a .NET runtime is required on the PC.
+    $helper = Join-Path $root 'src/BlackPearl.TvInstall'
+    & dotnet restore $helper --configfile (Join-Path $root 'NuGet.Config') --locked-mode
+    if ($LASTEXITCODE) { throw 'TV installer restore failed.' }
+    & dotnet publish $helper -c Release --no-restore -o $Destination
+    if ($LASTEXITCODE -or !(Test-WindowsX64 (Join-Path $Destination 'BlackPearl.TvInstall.exe'))) {
+        throw 'TV installer publish failed.'
+    }
+}
+
 # -Exe can point at a binary built before the build.rs check. A cross-build
 # with GPUI's placeholder shaders is a valid PE with no DXBC containers.
 function Test-EmbeddedShaders([string]$Path) {
@@ -177,6 +189,7 @@ if ($stable) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
             [IO.File]::Copy($entry.Value, $destination)
         }
+        Publish-TvInstaller $work
         & "$PSScriptRoot/copy-native-runtime.ps1" -Destination $work
         # ONNX Runtime also imports MSVCP140_1, in addition to the base CRT.
         if (!(Test-Path -LiteralPath "$work/msvcp140_1.dll")) { throw 'Missing msvcp140_1.dll.' }

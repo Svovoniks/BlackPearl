@@ -3,6 +3,7 @@
 function Assert-StableInstall {
     param([string]$Directory, [string]$Version)
     foreach ($name in 'BlackPearl.exe', 'libmpv-2.dll', 'ffmpeg.exe', 'ffprobe.exe', 'whisper-cli.exe',
+                      'BlackPearl.TvInstall.exe', 'media-licenses/dotnet/LICENSE.TXT', 'media-licenses/dotnet/THIRD-PARTY-NOTICES.TXT',
                       'Models/ggml-tiny-q5_1.bin', 'Models/silero_vad.onnx', 'onnxruntime.dll',
                       'webrtc-apm.dll', 'deepfilter.dll', 'rnnoise.dll', 'vulkan-1.dll', 'libcld3.dll',
                       'Assets/BlackPearl.png', 'Assets/NewEpisodes.ico', 'tesseract.exe', 'msvcp140_1.dll') {
@@ -10,7 +11,12 @@ function Assert-StableInstall {
     }
     $exe = Join-Path $Directory 'BlackPearl.exe'
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion -cne $Version) { throw 'Installed Rust version differs from the update.' }
-    $probes = [ordered]@{ 'BlackPearl.exe' = '--check-install'; 'whisper-cli.exe' = '--help'; 'tesseract.exe' = '--version' }
+    $probes = [ordered]@{
+        'BlackPearl.exe' = '--check-install'
+        'BlackPearl.TvInstall.exe' = '--check-install'
+        'whisper-cli.exe' = '--help'
+        'tesseract.exe' = '--version'
+    }
     foreach ($entry in $probes.GetEnumerator()) {
         $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory $entry.Key), $entry.Value)
         $start.UseShellExecute = $false
