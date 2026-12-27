@@ -208,6 +208,7 @@ pub(crate) struct LanguageUpdate {
     subtitles: Vec<String>,
     has_subtitles: bool,
     known: bool,
+    sidecars_checked: bool,
     missing: bool,
     needs_headers: bool,
 }
@@ -231,6 +232,7 @@ impl LanguageUpdate {
             subtitles: item.subtitle_languages,
             has_subtitles: item.has_subtitles,
             known: item.tracks_known,
+            sidecars_checked: item.sidecars_checked,
             missing: item.track_file_missing,
             needs_headers: item.needs_track_headers,
         }
@@ -250,9 +252,13 @@ impl LanguageUpdate {
         let changed = item.audio_languages != self.audio
             || item.subtitle_languages != self.subtitles
             || item.has_subtitles != self.has_subtitles
-            || item.tracks_known != self.known;
-        item.audio_languages.clone_from(&self.audio);
-        item.subtitle_languages.clone_from(&self.subtitles);
+            || item.tracks_known != self.known
+            || item.sidecars_checked != self.sidecars_checked;
+        if changed {
+            item.audio_languages.clone_from(&self.audio);
+            item.subtitle_languages.clone_from(&self.subtitles);
+        }
+        item.sidecars_checked = self.sidecars_checked;
         item.has_subtitles = self.has_subtitles;
         item.tracks_known = self.known;
         item.track_file_missing = self.missing;
@@ -311,6 +317,11 @@ impl HeaderBackfill {
             };
             if let Some(reading) = probe.read(before, settings, &mut self.sidecars) {
                 pending.push((probe, Some(reading)));
+            } else {
+                // The player or Details may have identified an untagged
+                // track since the visible catalog loaded. Publish the saved
+                // languages even when this pass has nothing to write.
+                self.changes.push(probe.clone());
             }
         }
         self.commit(library, pending)
@@ -368,6 +379,45 @@ mod tests {
             .unwrap();
         reading.details = details.clone();
         Ok(HeaderBackfill::default().commit(db, vec![(probe, Some(reading))])? != 0)
+    }
+
+    #[test]
+    fn search_publishes_detections_saved_after_the_catalog_was_loaded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Library::open(dir.path())?;
+        let path = dir.path().join("Film.mkv");
+        std::fs::write(&path, b"movie")?;
+        let row = MediaItem {
+            id: "film".into(),
+            path: path.to_string_lossy().into_owned(),
+            available: true,
+            ..Default::default()
+        };
+        db.save(&row)?;
+        let probe = row.search_headers().unwrap();
+        let (size, ticks) = probe.signature().unwrap();
+        let key = tracks::key_for(&row.path, size, ticks);
+        tracks::save_list(&db.connect()?, &row.path, &key, "a1=;s2=")?;
+        db.set_setting("sidecars:film", "")?;
+        db.set_setting("trackIndex:film", &format!(":{key}"))?;
+        let mut visible = db.all()?.remove(0);
+        assert!(visible.audio_languages.is_empty() && visible.subtitle_languages.is_empty());
+        db.cache_track_language(&path, false, 1, Some("en"))?;
+        db.cache_track_language(&path, true, 1, Some("ja"))?;
+        let mut search = HeaderBackfill::default();
+        assert_eq!(search.batch(&db, std::slice::from_ref(&probe))?, 0);
+        let updates = search.take_changes(&db)?;
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].apply_to(&mut visible));
+        assert_eq!(visible.audio_languages, ["ja"]);
+        assert_eq!(visible.subtitle_languages, ["en"]);
+        db.cache_track_language(&path, false, 1, None)?;
+        let mut next = HeaderBackfill::default();
+        assert_eq!(next.batch(&db, &[probe])?, 0);
+        assert!(next.take_changes(&db)?[0].apply_to(&mut visible));
+        assert!(visible.subtitle_languages.is_empty());
+        assert!(visible.has_subtitles);
+        Ok(())
     }
 
     #[test]
@@ -853,7 +903,8 @@ mod tests {
         assert!(indexed.missing_headers().is_none());
         assert!(!indexed.tracks_known);
         assert!(db.setting(&format!("trackList:{key}"))?.is_none());
-        // Even an existing ffprobe list cannot establish "No subtitles".
+        // The completed sidecar listing determines the subtitle result,
+        // independently of any ffprobe list previously saved by a scan.
         tracks::save_list(&db.connect()?, &row.path, &key, "a1=ja")?;
         std::fs::remove_file(dir.path().join("Film.fr.srt"))?;
         assert_eq!(

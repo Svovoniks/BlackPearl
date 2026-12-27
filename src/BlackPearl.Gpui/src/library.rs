@@ -203,6 +203,8 @@ pub struct MediaItem {
     #[serde(skip)]
     pub tracks_known: bool,
     #[serde(skip)]
+    pub(crate) sidecars_checked: bool,
+    #[serde(skip)]
     pub(crate) needs_track_headers: bool,
     #[serde(skip)]
     pub(crate) track_file_missing: bool,
@@ -299,6 +301,7 @@ impl Default for MediaItem {
             subtitle_languages: Default::default(),
             has_subtitles: Default::default(),
             tracks_known: Default::default(),
+            sidecars_checked: false,
             needs_track_headers: false,
             track_file_missing: false,
         }

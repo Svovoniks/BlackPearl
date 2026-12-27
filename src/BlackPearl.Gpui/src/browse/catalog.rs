@@ -1415,7 +1415,7 @@ impl Catalog {
                     continue;
                 }
                 if subs == "No subtitles" {
-                    if !v.tracks_known || v.has_subtitles || !v.subtitle_languages.is_empty() {
+                    if !v.sidecars_checked || v.has_subtitles || !v.subtitle_languages.is_empty() {
                         continue;
                     }
                 } else if !subs.is_empty() && !v.subtitle_languages.contains(subs) {
@@ -1682,6 +1682,50 @@ mod tests {
         loc.category = Category::Missing;
         assert_eq!(db.trail(&loc)[0].0, "Missing");
     }
+    #[test]
+    fn no_subtitles_uses_completed_file_checks_even_without_a_track_reader() -> anyhow::Result<()> {
+        use crate::library::{HeaderBackfill, Library};
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        let path = dir.path().join("Film.avi");
+        let subtitle = path.with_extension("fr.srt");
+        std::fs::write(&path, b"video")?;
+        library.save(&MediaItem {
+            id: "film".into(),
+            path: path.to_string_lossy().into_owned(),
+            title: "Film".into(),
+            available: true,
+            ..Default::default()
+        })?;
+        let mut search = Location::new(BrowsePage::Search);
+        search.search.filters[1] = "No subtitles".into();
+        let mut catalog = Catalog::new(library.all()?);
+        assert!(catalog.browse(&search).is_empty(), "not indexed yet");
+        let mut check = |expected: usize| -> anyhow::Result<()> {
+            let mut pass = HeaderBackfill::default();
+            let probe = catalog.items[0].search_headers().unwrap();
+            assert_eq!(pass.batch(&library, &[probe])?, 1);
+            assert!(pass.take_changes(&library)?[0].apply_to(&mut catalog.items[0]));
+            assert_eq!(catalog.browse(&search).len(), expected);
+            let reopened = Library::open(dir.path())?;
+            assert_eq!(
+                Catalog::new(reopened.all()?).browse(&search).len(),
+                expected
+            );
+            Ok(())
+        };
+        check(1)?;
+        std::fs::write(&subtitle, b"subtitles")?;
+        check(0)?;
+        std::fs::remove_file(&subtitle)?;
+        check(1)?;
+        std::fs::remove_file(&path)?;
+        check(0)?;
+        std::fs::write(&path, b"back")?;
+        check(1)?;
+        Ok(())
+    }
+
     #[test]
     fn search_can_match_an_early_batch_while_later_files_are_unread() -> anyhow::Result<()> {
         use crate::library::{HeaderBackfill, Library};

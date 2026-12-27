@@ -410,14 +410,16 @@ pub(super) fn resolve(item: &mut MediaItem, settings: &HashMap<String, String>) 
     });
     let sidecars = settings.get(&format!("sidecars:{}", item.id));
     let path = Path::new(&item.path);
+    // A checked file can have no track reader (e.g. AVI). Core still
+    // resolves its subtitle filter from the completed directory listing.
+    item.sidecars_checked = sidecars.is_some();
     item.needs_track_headers = sidecars.is_none()
         || key.as_ref().map_or_else(
             || container::version(path).is_some(),
             |key| needs_headers(path, key, settings),
         );
     // Other formats contribute only sidecar names to Search. A scan can
-    // retain their ffprobe data for playback without treating it as a
-    // supported language index or evidence that a video has no subtitles.
+    // retain their ffprobe data for playback separately from Search.
     if let Some(key) = key.filter(|_| container::version(path).is_some()) {
         let ordinals = settings
             .get(&format!("trackOrdinals:{key}"))
