@@ -358,11 +358,10 @@ impl Stream {
             .take(1024 * 1024 + 1)
             .read_to_end(&mut data)
             .map_err(|_| FAILED)?;
-        if data.is_empty()
-            || data.len() > 1024 * 1024
-            || !data.len().is_multiple_of(188)
-            || data[0] != 0x47
-        {
+        if data.is_empty() {
+            return Ok(crate::media_tools::empty_segment().to_vec());
+        }
+        if data.len() > 1024 * 1024 || !data.len().is_multiple_of(188) || data[0] != 0x47 {
             return Err(FAILED);
         }
         Ok(data)

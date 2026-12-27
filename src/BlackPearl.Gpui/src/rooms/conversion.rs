@@ -640,11 +640,13 @@ impl Converter {
             )?,
             "Video conversion failed."
         );
-        let length = output.metadata()?.len();
-        ensure!(
-            (1..MAX_PIECE).contains(&length),
-            "Empty or oversized stream segment."
-        );
+        let mut length = output.metadata()?.len();
+        if length == 0 {
+            let padding = crate::media_tools::empty_segment();
+            fs::write(&output, padding)?;
+            length = padding.len() as u64;
+        }
+        ensure!(length < MAX_PIECE, "Oversized stream segment.");
         Ok(Piece {
             path: output,
             length,
@@ -1070,7 +1072,7 @@ mod read_ahead_tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=red:size=96x64:rate=5:duration=800",
+                "color=red:size=96x64:rate=5:duration=796",
                 "-threads",
                 "1",
                 "-c:v",
@@ -1101,6 +1103,17 @@ mod read_ahead_tests {
             cancel: Default::default(),
             failed: Default::default(),
         });
+        // The advertised last piece starts exactly at EOF. A successful
+        // empty encode is playable padding, not an encoder failure.
+        let tail = converter.encode(199, "libx264", &AtomicBool::new(false))?;
+        assert_eq!(tail.length, 376);
+        assert!(
+            fs::read(tail.path)?
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .all(|p| p[..4] == [0x47, 0x1f, 0xff, 0x10])
+        );
         let idle = || async {
             tokio::time::timeout(Duration::from_secs(40), async {
                 while converter.cache.lock().unwrap().running {

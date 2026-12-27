@@ -3,6 +3,84 @@ use super::*;
 use std::fs;
 
 #[test]
+fn advertised_tail_remains_readable_when_the_last_frame_is_in_the_previous_piece() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    let mut packet = [0xff; 188];
+    packet[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+    let padding = packet.repeat(2);
+    for (name, seconds, ms) in [("tail.mp4", "12.010", 12010), ("short.mp4", "7.6", 12000)] {
+        f.video(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=460:sample_rate=48000:duration={seconds}"),
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "1",
+            "-c:a",
+            "aac",
+            name,
+        ])?;
+        let last = (ms - 1) / 4000;
+        for client in ["device", "tv"] {
+            let response = f.watch(
+                client,
+                json!({"type":"watch","id":name,"quality":"480p","convertAnyway":true}),
+            );
+            let id = response["streamId"].as_str().unwrap();
+            assert_eq!(response["segments"], last + 1);
+            let read = |index| {
+                f.host
+                    .media
+                    .read(client, &format!("stream/{id}/{index}"), 0, 262144)
+            };
+            assert!(read(last + 1).is_none());
+            let (length, bytes) = read(last).expect("advertised video piece");
+            if name == "tail.mp4" {
+                assert_eq!(length, 376);
+                assert_eq!(bytes, padding);
+            } else {
+                // The picture can still be playing after the audio ends.
+                assert!(length > 376);
+            }
+            for i in 0..last {
+                assert!(read(i).expect("video before the tail").0 > 376);
+            }
+        }
+        let sound = &f.host.sound;
+        let notices = watch::channel(None).0;
+        sound.sync(
+            Some((f.root.path().join(name), Some(0), ms, 100, true)),
+            false,
+        );
+        sound.listen("device", "Phone", 1, true, &notices);
+        let response = notices.borrow().clone().unwrap();
+        let id = response["stream"]["streamId"].as_str().unwrap();
+        let read = |n| sound.read("device", &format!("stream/{id}/{n}"), 0, 262144);
+        assert!(read(last + 1).is_none());
+        assert_eq!(read(last).expect("advertised audio piece").1, padding);
+        assert_eq!(notices.borrow().as_ref().unwrap()["on"], true);
+        for i in 0..last {
+            assert!(read(i).expect("audio before the tail").0 > 376);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn transport_stream_has_no_gaps_between_independently_requested_pieces() -> Result<()> {
     if !has_conversion_tools(&[])? {
         return Ok(());

@@ -123,6 +123,7 @@ impl Conversion {
             run_until(&mut cmd, 15 * 60, 16 * 1024 * 1024, || {
                 stopped.load(Ordering::Acquire)
             })
+            .filter(|bytes| !bytes.is_empty())
         })
     }
 }

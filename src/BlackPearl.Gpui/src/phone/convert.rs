@@ -36,7 +36,7 @@ fn tool(name: &str) -> Command {
 // Avoid a blocked pipe on large frames. The scratch file has no persistent
 // path and the child is reaped on both timeout and oversized output.
 fn run(cmd: &mut Command, seconds: u64, cap: u64, watch: &media::Watch) -> Option<Vec<u8>> {
-    run_until(cmd, seconds, cap, || watch.replaced())
+    run_until(cmd, seconds, cap, || watch.replaced()).filter(|bytes| !bytes.is_empty())
 }
 
 fn run_until(
@@ -74,7 +74,7 @@ fn run_until(
     out.rewind().ok()?;
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes).ok()?;
-    (!bytes.is_empty()).then_some(bytes)
+    Some(bytes)
 }
 
 static ENCODER: LazyLock<bool> = LazyLock::new(|| {
@@ -423,12 +423,11 @@ impl Conversion {
         } else {
             return None;
         }
-        let bytes = Arc::new(run(
-            &mut cmd,
-            20,
-            16 * 1024 * 1024,
-            &media::Watch::default(),
-        )?);
+        let mut data = run_until(&mut cmd, 20, 16 * 1024 * 1024, || false)?;
+        if data.is_empty() {
+            data.extend_from_slice(&media_tools::empty_segment());
+        }
+        let bytes = Arc::new(data);
         while cache.len() >= 8
             || cache.iter().map(|(_, data)| data.len()).sum::<usize>() + bytes.len()
                 > 24 * 1024 * 1024

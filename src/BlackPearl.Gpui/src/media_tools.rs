@@ -211,6 +211,17 @@ fn aac(cmd: &mut Command, map: &str, origin: f64, start_ms: u64, length_ms: u64)
     ]);
 }
 
+/// The advertised duration can extend past the last frame of a track.
+/// Like Core's TransportSegmenter.Empty, return two MPEG-TS null packets
+/// for an in-range piece only when FFmpeg succeeded with no payload.
+pub(crate) fn empty_segment() -> [u8; 376] {
+    let mut bytes = [0xff; 376];
+    for packet in bytes.as_chunks_mut::<188>().0 {
+        packet[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+    }
+    bytes
+}
+
 pub(crate) fn image_subtitle(codec: &str) -> bool {
     matches!(
         codec,
