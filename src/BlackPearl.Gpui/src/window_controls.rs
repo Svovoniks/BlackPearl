@@ -22,20 +22,57 @@ pub fn toggle_maximize(window: &Window) {
     // saved normal placement without forcing synchronous window messages.
     #[cfg(windows)]
     if window.is_maximized() {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync},
-        };
-        if let Ok(handle) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::Win32(win) = handle.as_raw()
-        {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+        if let Some(hwnd) = hwnd(window) {
             // SAFETY: the borrowed live GPUI window owns this HWND.
-            let _ = unsafe { ShowWindowAsync(HWND(win.hwnd.get() as *mut _), SW_RESTORE) };
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
         }
         return;
     }
     window.zoom_window();
+}
+
+#[cfg(windows)]
+fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(win) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(win.hwnd.get() as *mut _))
+}
+
+// A caption over the whole video intercepts clicks on the floating PiP
+// buttons on Windows. Let GPUI pick the target first, then initiate a native
+// move only for presses that reached the uncovered video.
+pub fn move_video_window(window: &Window) {
+    #[cfg(not(windows))]
+    window.start_window_move();
+
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd(window) {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::KeyboardAndMouse::ReleaseCapture,
+                WindowsAndMessaging::{
+                    GetMessagePos, HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND,
+                },
+            },
+        };
+        // SAFETY: GPUI captures this window on mouse down. Release that
+        // capture and post the move so the native modal loop runs only
+        // after the GPUI input callback returns. No pointers are passed.
+        unsafe {
+            let position = GetMessagePos();
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM((SC_MOVE | HTCAPTION) as usize),
+                LPARAM(position as isize),
+            );
+        }
+    }
 }
 
 // Wayland allocates a buffer with round(logical * scale) pixels. GPUI

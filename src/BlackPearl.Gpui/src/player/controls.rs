@@ -1465,7 +1465,7 @@ impl Player {
             if let Some(edge) = edge {
                 window.start_window_resize(edge)
             } else {
-                window.start_window_move()
+                crate::window_controls::move_video_window(window)
             }
         } else if self.session.is_some() {
             self.pending_click = Some(Instant::now());
@@ -1651,11 +1651,6 @@ impl Render for Player {
                 .left_0()
                 .top_0()
                 .size_full()
-                // Only the video is a native drag target. The overlaid
-                // playback and return buttons occlude it.
-                .when(pip && cfg!(windows), |d| {
-                    d.window_control_area(gpui::WindowControlArea::Drag)
-                })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::surface_press));
             if self.music.is_some() || self.state.audio_only {
                 surface = surface.child(self.music_view(layout, pip));
