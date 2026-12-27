@@ -33,7 +33,18 @@ def write(path, data):
     os.replace(tmp.name, path)
 
 
-def download(url, name, fallback=None):
+def download(url, name):
+    # Both Silero and Tesseract live on raw GitHub, which can return
+    # 503 throughout the retry window. The Contents API can serve the
+    # identical file at the pinned commit. fetch checks either response.
+    fallback = None
+    prefix = "https://raw.githubusercontent.com/"
+    if url.startswith(prefix):
+        owner, repo, revision, path = url[len(prefix):].split("/", 3)
+        fallback = urllib.request.Request(
+            f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={revision}",
+            headers={"Accept": "application/vnd.github.raw+json"})
+
     for attempt in range(5):
         source = fallback if fallback and attempt % 2 else url
         try:
@@ -54,9 +65,9 @@ def download(url, name, fallback=None):
             time.sleep(delay)
 
 
-def fetch(path, url, digest, fallback=None):
+def fetch(path, url, digest):
     if not path.is_file():
-        data = download(url, path.name, fallback)
+        data = download(url, path.name)
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Unexpected SHA-256 for {path.name}")
         write(path, data)
@@ -148,12 +159,7 @@ def stage(cache, media, windows):
     def model(item):
         file = item.attrib["Include"] + ".traineddata"
         url = f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{REVISION}/script/{file}"
-        # Raw GitHub sometimes returns 503 for large files throughout the
-        # retry window. Request the same pinned bytes from the Contents API.
-        api = urllib.request.Request(
-            f"https://api.github.com/repos/tesseract-ocr/tessdata_fast/contents/script/{file}?ref={REVISION}",
-            headers={"Accept": "application/vnd.github.raw+json"})
-        data = fetch(cache / file, url, item.attrib["Sha256"], api)
+        data = fetch(cache / file, url, item.attrib["Sha256"])
         write(media / "tessdata" / file, strip_word_list(data))
         print(f"Verified and prepared {file}", flush=True)
 
