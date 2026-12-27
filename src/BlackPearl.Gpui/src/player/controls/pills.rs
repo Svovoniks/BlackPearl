@@ -85,16 +85,27 @@ impl Player {
     fn pill_choices(&self) -> Vec<Pill> {
         let mut pills = vec![
             Pill::track(Menu::Audio, 0xe7f6, &self.state.audio, "Audio"),
-            Pill::track(
-                Menu::Subtitles,
-                0xe7f0,
-                &self.state.subtitles,
-                if self.state.subtitles.is_empty() {
-                    "Subtitles"
-                } else {
-                    "Off"
-                },
-            ),
+            if self.in_room
+                && let Some(name) = self.room.active_name()
+            {
+                Pill {
+                    menu: Menu::Subtitles,
+                    icon: 0xe7f0,
+                    text: name.into(),
+                    detail: String::new(),
+                }
+            } else {
+                Pill::track(
+                    Menu::Subtitles,
+                    0xe7f0,
+                    &self.state.subtitles,
+                    if self.has_subtitles() {
+                        "Off"
+                    } else {
+                        "Subtitles"
+                    },
+                )
+            },
             Pill {
                 menu: Menu::Queue,
                 icon: if self.queue.queue_mode() || self.queue.data.series.is_none() {

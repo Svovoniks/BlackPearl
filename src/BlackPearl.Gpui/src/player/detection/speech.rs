@@ -31,6 +31,10 @@ fn model() -> Detection<PathBuf> {
         .ok_or(MISSING_MODEL)
 }
 
+pub(super) fn available() -> bool {
+    model().is_ok() && media_tools::location("whisper-cli").is_some()
+}
+
 fn decode(sample: &Sample, cancel: &AtomicBool) -> Detection<Vec<u8>> {
     if sample.external {
         return Err(FAILED);

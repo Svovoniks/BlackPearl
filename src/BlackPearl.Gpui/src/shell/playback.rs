@@ -219,6 +219,7 @@ impl Playback {
                 queued.contains(&m.id).then(|| MediaItem {
                     id: m.id.clone(),
                     path: m.path.clone(),
+                    kind: m.kind.clone(),
                     season: m.season,
                     available: m.available,
                     is_virtual: m.is_virtual,
@@ -481,9 +482,27 @@ impl Playback {
                 None => Autoplay::Stop,
             }
         };
+        // Use the choice already made above, including the queue's shuffle
+        // pick. Looking up another neighbor here can advance the order.
+        let target = match &autoplay {
+            Autoplay::Queue => next.and_then(|i| self.ids.get(i)),
+            Autoplay::Episode { id, .. } => Some(id),
+            Autoplay::Stop => next_episode.as_ref(),
+        };
+        let prefetch = target
+            .and_then(|id| by_id.get(id.as_str()))
+            .filter(|m| {
+                !m.is_music()
+                    && self
+                        .current
+                        .as_ref()
+                        .is_some_and(|p| !p.is_music() && p.path != m.path)
+            })
+            .map(|m| PathBuf::from(&m.path));
         EndActions {
             next_episode,
             autoplay,
+            prefetch,
         }
     }
 }
@@ -1272,10 +1291,7 @@ impl Shell {
             }
             Tracks { audio, subtitles } => self
                 .rooms
-                .update(cx, |r, cx| r.select_tracks(*audio, *subtitles, cx)),
-            SubtitleAsset(id) => self
-                .rooms
-                .update(cx, |r, cx| r.select_subtitle_asset(id.clone(), cx)),
+                .update(cx, |r, cx| r.select_tracks(*audio, subtitles.clone(), cx)),
             AddRoomSubtitle(path) => self
                 .rooms
                 .update(cx, |r, cx| r.add_subtitle(path.clone(), cx)),
@@ -1494,6 +1510,52 @@ mod tests {
             available: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn prefetch_follows_playable_queue_then_episode_and_skips_guests_music_and_replays() {
+        let mut items = [
+            episode("e1", 1),
+            episode("e2", 2),
+            movie("video"),
+            movie("song"),
+            movie("same"),
+        ];
+        let _root = local_files(&mut items);
+        items[3].kind = "Music".into();
+        items[4].path = items[0].path.clone();
+        let offer = |tail: Option<&str>, room: bool, host: bool| {
+            let mut ids = vec![items[0].id.clone()];
+            ids.extend(tail.map(str::to_owned));
+            let playback = Playback {
+                current: Some(items[0].clone()),
+                queue: tail.is_some(),
+                ids,
+                index: Some(0),
+                room,
+                ..Default::default()
+            };
+            // Controls run on a reduced snapshot, including for queue
+            // entries that don't belong to the playing episode's show.
+            let (mut worker, rows) = playback.snapshot(&items);
+            let by_id = rows.iter().map(|m| (m.id.as_str(), m)).collect();
+            worker.controls(&rows, &by_id, host).2.prefetch
+        };
+        assert_eq!(
+            offer(None, false, false),
+            Some(items[1].path.clone().into())
+        );
+        assert_eq!(
+            offer(Some("video"), true, true),
+            Some(items[2].path.clone().into())
+        );
+        assert_eq!(
+            offer(Some("missing"), true, true),
+            Some(items[1].path.clone().into())
+        );
+        assert_eq!(offer(Some("video"), true, false), None);
+        assert_eq!(offer(Some("song"), false, false), None);
+        assert_eq!(offer(Some("same"), false, false), None);
     }
 
     #[test]

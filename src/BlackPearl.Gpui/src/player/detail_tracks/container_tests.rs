@@ -309,3 +309,56 @@ fn missing_matroska_tags_reach_the_detector() -> Result<()> {
 fn zero_mp4_languages_reach_the_detector() -> Result<()> {
     verify("mp4")
 }
+
+#[test]
+fn prefetch_caches_the_next_untagged_subtitle_before_playback() -> Result<()> {
+    if ["ffmpeg", "ffprobe"]
+        .iter()
+        .any(|tool| crate::media_tools::location(tool).is_none())
+    {
+        return Ok(());
+    }
+    let scratch = tempfile::tempdir()?;
+    let db = Library::open(&scratch.path().join("profile"))?;
+    let path = scratch.path().join("Show S01E02.mkv");
+    let sub = scratch.path().join("test.srt");
+    fs::write(
+        &sub,
+        concat!(
+            "1\n00:00:00,000 --> 00:00:01,000\n",
+            "One summer evening I took the children down to the water and watched the sun disappear ",
+            "behind the hill. They asked if they could stay a little longer, but we had to get home before dark.\n\n"
+        ),
+    )?;
+    let probe = make_video(&path, &sub)?;
+    let mut prefetch = crate::player::detection::Prefetch::default();
+    prefetch.update(Some(&path), &db, false);
+    assert_eq!(db.track_language(&path, false, 1)?, None);
+    prefetch.update(Some(&path), &db, true);
+    let start = Instant::now();
+    while db.track_language(&path, false, 1)?.is_none() {
+        ensure!(start.elapsed() < Duration::from_secs(10), "next subtitle");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(db.track_language(&path, false, 1)?.as_deref(), Some("en"));
+    // Both audio streams come before the two subtitles in this file.
+    // Only the first subtitle should get a detection, at position 3.
+    let rows = db
+        .connect()?
+        .prepare("SELECT key,value FROM settings WHERE key GLOB 'trackLanguage:*:s*'")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].0.ends_with(":s3"));
+    assert_eq!(rows[0].1, "en");
+    let mut tracks = DetailTracks::embedded(&path, &probe);
+    identify(&path, &db, &mut tracks.subtitles, false);
+    assert_eq!(tracks.subtitles[0].status, LanguageStatus::Detected);
+    assert_eq!(tracks.subtitles[0].language, "en");
+    assert_eq!(tracks.subtitles[1].status, LanguageStatus::Tagged);
+    assert_eq!(tracks.subtitles[1].language, "deu");
+    assert_eq!(tracks.code(false, 1), Some("de"));
+    Ok(())
+}

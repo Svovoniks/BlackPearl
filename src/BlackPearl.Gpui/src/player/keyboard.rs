@@ -78,10 +78,7 @@ impl Player {
                 .map(|t| (Action::Audio(t.id), t.selected))
                 .collect(),
             Menu::Subtitles => {
-                let mut choices = vec![(
-                    Action::Subtitle(-1),
-                    !self.state.subtitles.iter().any(|t| t.selected),
-                )];
+                let mut choices = vec![(Action::Subtitle(-1), self.subtitles_off())];
                 choices.extend(
                     self.state
                         .subtitles

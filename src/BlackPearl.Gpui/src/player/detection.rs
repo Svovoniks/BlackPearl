@@ -3,6 +3,8 @@
 //! Missing tools and failed decodes are never cached as a detected language.
 mod cld3;
 mod ocr;
+mod prefetch;
+pub(super) use prefetch::Prefetch;
 mod speech;
 use super::native::{LanguageStatus, Track};
 use crate::library::{Library, language};
@@ -21,6 +23,7 @@ use std::{
 };
 
 const MISSING_FFMPEG: &str = "Install FFmpeg to identify untagged subtitle languages.";
+const MAX_TRACKS: usize = 32;
 const UNREADABLE: &str = "Could not identify all subtitle languages. You can still choose a track.";
 type Detection<T> = Result<T, &'static str>;
 
@@ -163,7 +166,10 @@ impl Detector {
             } else {
                 LanguageStatus::Unknown
             };
-            if self.running() || self.attempted.len() >= 32 || !self.attempted.insert(track.id) {
+            if self.running()
+                || self.attempted.len() >= MAX_TRACKS
+                || !self.attempted.insert(track.id)
+            {
                 continue;
             }
             let path = track
@@ -219,6 +225,11 @@ impl Detector {
     }
 }
 
+fn file_version(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = path.metadata().ok()?;
+    m.is_file().then_some((m.len(), m.modified().ok()?))
+}
+
 fn detect(
     sample: &Sample,
     library: Option<&Library>,
@@ -233,16 +244,18 @@ fn detect(
     // Only embedded streams use the video's cache. A sidecar and its
     // companion packet file may change independently of the video.
     let library = library.filter(|_| !sample.external);
+    // Another viewer of this file (Details, player, or prefetch) can be
+    // halfway through the same OCR or speech sample. Read the cache after
+    // it finishes so only a failed or cancelled attempt needs a retry.
+    let _claim = library
+        .map(|db| prefetch::Claim::acquire(db, sample, cancel))
+        .transpose()?;
     if let Some(library) = library
         && let Ok(Some(value)) = library.track_language(&sample.path, sample.audio, sample.ordinal)
     {
         return Ok((!value.is_empty()).then_some(value));
     }
-    let metadata = sample
-        .path
-        .metadata()
-        .ok()
-        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let metadata = file_version(&sample.path);
     let result = if sample.audio {
         speech::detect(sample, cancel)?
     } else {
@@ -251,12 +264,7 @@ fn detect(
     if !cancel.load(Ordering::Acquire)
         && let Some(library) = library
         && metadata.is_some()
-        && sample
-            .path
-            .metadata()
-            .ok()
-            .and_then(|m| Some((m.len(), m.modified().ok()?)))
-            == metadata
+        && file_version(&sample.path) == metadata
     {
         let _ = library.cache_track_language(
             &sample.path,
@@ -420,7 +428,7 @@ fn vobsub_companion(path: &Path, extension: &str) -> Option<PathBuf> {
     matches.next().is_none().then(|| first.path())
 }
 
-fn media_input(program: &str, sample: &Sample) -> Command {
+fn local_input(program: &str) -> Command {
     let mut command = tool(program);
     command.args([
         "-v",
@@ -430,6 +438,11 @@ fn media_input(program: &str, sample: &Sample) -> Command {
         "-format_whitelist",
         FORMATS,
     ]);
+    command
+}
+
+fn media_input(program: &str, sample: &Sample) -> Command {
+    let mut command = local_input(program);
     if sample.sidecar("idx")
         && let Some(sub) = vobsub_companion(&sample.path, "sub")
     {

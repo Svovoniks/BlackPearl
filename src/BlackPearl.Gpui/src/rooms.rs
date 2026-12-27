@@ -504,24 +504,22 @@ impl Rooms {
     pub fn select_tracks(
         &mut self,
         audio: Option<i32>,
-        subtitles: Option<i32>,
+        subtitles: Option<crate::player::SubtitleSelection>,
         cx: &mut Context<Self>,
     ) {
-        let track = |index| Track {
+        use crate::player::SubtitleSelection;
+        let embedded = |index| Track {
             index,
             asset_id: None,
         };
-        self.change_tracks(audio.map(track), subtitles.map(track), cx);
-    }
-    pub fn select_subtitle_asset(&mut self, id: String, cx: &mut Context<Self>) {
-        self.change_tracks(
-            None,
-            Some(Track {
+        let subtitles = subtitles.map(|choice| match choice {
+            SubtitleSelection::Embedded(index) => embedded(index),
+            SubtitleSelection::Asset(id) => Track {
                 index: 0,
                 asset_id: Some(id),
-            }),
-            cx,
-        );
+            },
+        });
+        self.change_tracks(audio.map(embedded), subtitles, cx);
     }
     fn change_tracks(
         &mut self,

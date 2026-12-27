@@ -283,6 +283,28 @@ impl SessionTracks {
         };
         self.shows.entry(show.to_owned()).or_default()[usize::from(subtitles)] = Some(choice);
     }
+    pub(super) fn remember_asset(
+        &mut self,
+        show: Option<&str>,
+        id: &str,
+        assets: &[(String, String, String)],
+        tracks: &[Track],
+    ) {
+        let Some(show) = show else { return };
+        let Some((_, name, source)) = assets.iter().find(|(key, _, _)| key == id) else {
+            return;
+        };
+        if let Some(track) = tracks.iter().find(|t| t.external.as_ref() == Some(source)) {
+            self.remember(Some(show), true, track.id, tracks);
+        } else if let Some(language) = crate::library::subtitle_language(std::path::Path::new(name))
+        {
+            self.shows.entry(show.to_owned()).or_default()[1] = Some(Choice::Track {
+                language: Some(language),
+                title: None,
+            });
+        }
+    }
+
     pub fn selected(&self, show: Option<&str>, subtitles: bool, tracks: &[Track]) -> Option<i64> {
         self.shows.get(show?)?[usize::from(subtitles)]
             .as_ref()?

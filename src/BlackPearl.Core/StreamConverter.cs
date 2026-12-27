@@ -246,8 +246,9 @@ public sealed class StreamConverter : IDisposable
     {
         if (run is not { } old) return;
         run = null;
-        old.Cancellation.Cancel();
+        // Cancelling the read can immediately resume Convert and close its process handle.
         if (old.Process is { } process) Ffmpeg.Kill(process);
+        old.Cancellation.Cancel();
     }
 
     private async Task Convert(Run current)
@@ -276,12 +277,13 @@ public sealed class StreamConverter : IDisposable
                 else if (elsewhere is { } other && (!Busy(current) || current.Produced >= SliceSegments)) Start(other);
             }
         }
+        Process? process = null;
         try
         {
             var info = new ProcessStartInfo(ffmpeg) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var argument in Ffmpeg.ConversionArguments(input, Stream, name, current.Start)) info.ArgumentList.Add(argument);
             PlaybackDiagnostics.Record("stream-convert", new { state = "run", stream = Stream.Id, from = current.Start, encoder = name });
-            using var process = Process.Start(info) ?? throw new IOException("ffmpeg did not start.");
+            process = Process.Start(info) ?? throw new IOException("ffmpeg did not start.");
             lock (gate) { if (run != current) { Ffmpeg.Kill(process); return; } current.Process = process; }
             // The video being watched on this PC comes first.
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
@@ -301,6 +303,12 @@ public sealed class StreamConverter : IDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
         catch (Exception ex) when (ex is IOException or InvalidDataException or System.ComponentModel.Win32Exception or InvalidOperationException) { errors = ex.Message; }
+        finally
+        {
+            // Stop holds gate while it uses the handle. Detach it first, even on a natural exit or a read error.
+            lock (gate) current.Process = null;
+            process?.Dispose();
+        }
         lock (gate)
         {
             if (run != current || disposed) return;

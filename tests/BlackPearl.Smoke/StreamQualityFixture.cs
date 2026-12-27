@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using LibVLCSharp.Shared;
 using BlackPearl.Core;
 
@@ -44,6 +46,7 @@ static class StreamQualityFixture
         RoomStream Offer(string id) => new(id, "sample", quality.Id, 480, quality.VideoKbps, probe!.DurationMs, StreamConverter.SegmentMs, (int)((probe.DurationMs + StreamConverter.SegmentMs - 1) / StreamConverter.SegmentMs));
         var stream = Offer("plain");
         check(stream.Segments == 8 && HostRoomCoordinator.ValidStream(stream), "thirty seconds of video are offered as eight four-second pieces");
+        await Withdraw(ffmpeg!, directory, probe!, Offer("withdrawn"), check);
 
         var work = Path.Combine(directory, "work"); Directory.CreateDirectory(work);
         using var store = SegmentStore.TryCreate(work, stream.Segments, reserveBytes: 0)!;
@@ -243,6 +246,26 @@ static class StreamQualityFixture
         using var fallback = new StreamConverter(ffmpeg!, new StreamInput(video, probe, 0, null), Offer("fallback"), fallbackStore, "hevc_none");
         check(await fallback.LengthAsync(0, limit.Token) > 0 && !fallback.Encoder.StartsWith("hevc") && Ffmpeg.HevcEncoder is null,
             $"when the HEVC encoder converts nothing the stream is converted by the next one ({fallback.Encoder}), and later streams are planned without HEVC");
+    }
+
+    // Keep ffmpeg waiting for input so the worker is reading its output when the host withdraws the stream.
+    // Losing the process handle to the cancelled read used to leave ffmpeg running or throw on Windows.
+    static async Task Withdraw(string ffmpeg, string directory, VideoProbe probe, RoomStream stream, Action<bool, string> check)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var store = SegmentStore.TryCreate(Path.Combine(directory, "withdrawn"), stream.Segments, reserveBytes: 0)!;
+        using var converter = new StreamConverter(ffmpeg, new StreamInput($"tcp://{listener.LocalEndpoint}", probe, 0, null), stream, store);
+        var waiting = converter.LengthAsync(0, limit.Token);
+        using var input = await listener.AcceptSocketAsync(limit.Token);
+        converter.Dispose();
+        try { await waiting; check(false, "withdrawing a stream stops the waiting read"); }
+        catch (ObjectDisposedException) { check(converter.Failure is null, "withdrawing a stream stops the waiting read without a conversion failure"); }
+        var closed = false;
+        try { closed = await input.ReceiveAsync(new byte[1], SocketFlags.None, limit.Token) == 0; }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted) { closed = true; }
+        catch (OperationCanceledException) { }
+        check(closed, "withdrawing a stream stops ffmpeg even while it waits for input");
     }
 
     // --stream-frame <video> <seconds> <quality> <picture.png> [--audio <track>] [--subtitle <track>]

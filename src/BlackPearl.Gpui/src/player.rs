@@ -15,6 +15,7 @@ mod queue;
 use crate::queues::QueueChange;
 pub(crate) use queue::{QueueData, QueueRequest, QueueRow};
 mod room;
+pub(crate) use room::SubtitleSelection;
 mod sync;
 mod volume;
 use volume::Volume;
@@ -81,9 +82,8 @@ pub enum PlayerEvent {
     },
     Tracks {
         audio: Option<i32>,
-        subtitles: Option<i32>,
+        subtitles: Option<SubtitleSelection>,
     },
-    SubtitleAsset(String),
     AddRoomSubtitle(PathBuf),
     Quality(String),
     AnswerQuality(bool),
@@ -100,6 +100,7 @@ pub enum PlayerEvent {
 pub(crate) struct EndActions {
     pub next_episode: Option<String>,
     pub autoplay: Autoplay,
+    pub prefetch: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -201,6 +202,7 @@ pub struct Player {
     library: Option<crate::library::Library>,
     detector: detection::Detector,
     audio_detector: detection::Detector,
+    prefetch: detection::Prefetch,
     voice_pressed: bool,
     voice_duck: f32,
     media: media::Controls,
@@ -308,6 +310,7 @@ impl Player {
             library: None,
             detector: Default::default(),
             audio_detector: Default::default(),
+            prefetch: Default::default(),
             voice_pressed: false,
             voice_duck: 1.,
             media: media::Controls::new(window),
@@ -384,6 +387,7 @@ impl Player {
         self.library = Some(library);
     }
     pub fn open(&mut self, path: PathBuf, title: String, start_ms: i64, cx: &mut Context<Self>) {
+        self.prefetch.opening(&path);
         self.clear_session(cx);
         self.title = title;
         cx.emit(PlayerEvent::Ready(false));
@@ -507,6 +511,7 @@ impl Player {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.prefetch.cancel();
         self.clear_session(cx);
         self.media.clear();
         self.close_pip(cx);
@@ -544,6 +549,7 @@ impl Player {
     ) {
         self.is_host = !self.in_room || is_host;
         if !self.is_host {
+            self.prefetch.cancel();
             self.countdown = None;
             self.countdown_paused = false;
             if self.shuffle {
@@ -777,6 +783,7 @@ impl Player {
     }
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        self.prefetch.cancel();
         self.release_held_frame(cx);
         self.error = Some(error.clone());
         cx.emit(PlayerEvent::Error(error));
@@ -866,6 +873,15 @@ impl Player {
                 && self
                     .detector
                     .enrich(&mut state.subtitles, self.library.as_ref());
+            if self.is_host
+                && let Some(library) = &self.library
+            {
+                self.prefetch.update(
+                    self.end_actions.prefetch.as_deref(),
+                    library,
+                    state.ready && !self.detector.running() && !self.audio_detector.running(),
+                );
+            }
             if state.ready != self.state.ready {
                 cx.emit(PlayerEvent::Ready(state.ready));
             }
@@ -1054,8 +1070,7 @@ impl Player {
                 live && self.may_change_tracks() && !self.state.audio.is_empty()
             }
             Action::Menu(Menu::Subtitles) => {
-                live && (self.is_host
-                    || (self.may_change_tracks() && !self.state.subtitles.is_empty()))
+                live && (self.is_host || (self.may_change_tracks() && self.has_subtitles()))
             }
             Action::Search | Action::Load => live && self.state.ready && self.is_host,
             Action::Pip => live,
@@ -1188,23 +1203,16 @@ impl Player {
                     .remember(self.show_key.as_deref(), false, id, &self.state.audio);
                 self.send(Command::Audio(id));
                 let sub = self.preferred_subtitle(Some(id), true);
-                if let Some(sub) = sub {
-                    self.send(Command::Subtitle(sub));
-                }
-                self.publish_tracks(Some(id), sub, cx);
+                self.choose_tracks(Some(id), sub, cx);
             }
             Action::Subtitle(id) => {
                 self.tracks
                     .remember(self.show_key.as_deref(), true, id, &self.state.subtitles);
                 self.manual_subtitles = true;
-                self.send(Command::Subtitle(id));
-                self.publish_tracks(None, Some(id), cx);
+                self.choose_tracks(None, Some(id), cx);
             }
             Action::Asset(index) => {
-                if let Some((id, _, _)) = self.room.assets.get(index) {
-                    self.manual_subtitles = true;
-                    cx.emit(PlayerEvent::SubtitleAsset(id.clone()));
-                }
+                self.choose_asset(index, cx);
             }
             Action::AnswerQuality(switch) => {
                 self.room.offer = None;
@@ -1526,6 +1534,14 @@ impl Player {
                 .collect::<Vec<_>>()
         };
         let selected = |tracks: &[native::Track]| tracks.iter().find(|t| t.selected).map(|t| t.id);
+        let (subtitles, selected_subtitle) = if self.in_room {
+            self.room.phone_subtitles(&self.state.subtitles)
+        } else {
+            (
+                tracks(&self.state.subtitles),
+                selected(&self.state.subtitles),
+            )
+        };
         json!({
             "media":self.session.is_some(),"title":self.title,"detail":self.caption,
             "playing":self.intends_playback(),"positionMs":self.position_ms(),"durationMs":self.duration_ms(),
@@ -1533,8 +1549,8 @@ impl Player {
             "shuffle":self.shuffle,"fullscreen":self.fullscreen,
             "hasPrevious":self.can(Action::Previous),"hasNext":self.can(Action::Next),
             "canControl":self.can_control,"canChangeTracks":self.state.ready && self.may_change_tracks(),
-            "audioTracks":tracks(&self.state.audio),"subtitleTracks":tracks(&self.state.subtitles),
-            "audioTrack":selected(&self.state.audio),"subtitleTrack":selected(&self.state.subtitles).unwrap_or(-1)
+            "audioTracks":tracks(&self.state.audio),"subtitleTracks":subtitles,
+            "audioTrack":selected(&self.state.audio),"subtitleTrack":selected_subtitle.unwrap_or(-1)
         })
     }
     pub fn phone_command(
@@ -1567,11 +1583,17 @@ impl Player {
             {
                 Action::Audio(id)
             }
-            ("subtitle-track", Some(id))
-                if self.may_change_tracks()
-                    && (id == -1 || self.state.subtitles.iter().any(|t| t.id == id)) =>
-            {
-                Action::Subtitle(id)
+            ("subtitle-track", Some(id)) if self.may_change_tracks() => {
+                if self.in_room {
+                    let Some(action) = self.room.phone_choice(&self.state.subtitles, id) else {
+                        return;
+                    };
+                    action
+                } else if id == -1 || self.state.subtitles.iter().any(|t| t.id == id) {
+                    Action::Subtitle(id)
+                } else {
+                    return;
+                }
             }
             ("mute", _) => Action::Sound,
             ("volume", Some(vol)) => return self.set_volume(vol.clamp(0, 100) as u8, cx),

@@ -10,8 +10,8 @@ use std::path::Path;
 
 #[derive(Default)]
 pub(crate) struct DetailTracks {
-    audio: Vec<Track>,
-    subtitles: Vec<Track>,
+    pub(super) audio: Vec<Track>,
+    pub(super) subtitles: Vec<Track>,
 }
 
 fn describe(t: &Track) -> String {
@@ -40,7 +40,7 @@ fn describe(t: &Track) -> String {
 }
 
 impl DetailTracks {
-    pub fn read(file: &Path, data: &Value) -> Self {
+    pub(super) fn embedded(file: &Path, data: &Value) -> Self {
         let mut result = Self::default();
         for s in data["streams"].as_array().into_iter().flatten() {
             let list = match s["codec_type"].as_str() {
@@ -77,6 +77,11 @@ impl DetailTracks {
             Track::apply_headers(&mut result.audio, true, &headers);
             Track::apply_headers(&mut result.subtitles, false, &headers);
         }
+        result
+    }
+
+    pub fn read(file: &Path, data: &Value) -> Self {
+        let mut result = Self::embedded(file, data);
         for path in subtitle_files(file) {
             result.subtitles.push(Track {
                 id: result.subtitles.len() as i64 + 1,

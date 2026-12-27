@@ -880,7 +880,7 @@ impl Player {
                     Action::Subtitle(-1),
                     "Off".into(),
                     None,
-                    !self.state.subtitles.iter().any(|t| t.selected),
+                    self.subtitles_off(),
                     cx,
                 ));
                 for track in &self.state.subtitles {
