@@ -77,6 +77,15 @@ struct Layout {
     shuffle: bool,
     episode_end: bool,
 }
+// A resumed file has a saved position before mpv knows its length.
+// Don't show a full bar for that first frame or an unbounded stream.
+fn timeline_fraction(position: i64, duration: i64) -> f32 {
+    if duration <= 0 {
+        return 0.;
+    }
+    position.clamp(0, duration) as f32 / duration as f32
+}
+
 impl Layout {
     fn new(w: f32, h: f32, episode_end: bool) -> Self {
         let dock_width = (w - if h < 420. { 20. } else { 32. }).clamp(1., 1010.);
@@ -300,15 +309,7 @@ impl Player {
                     .min_w_0()
                     .h(px(46.))
                     .overflow_hidden()
-                    .when(!full, |el| {
-                        el.on_mouse_down(MouseButton::Left, |event, window, _| {
-                            if event.click_count == 2 {
-                                window.zoom_window()
-                            } else {
-                                window.start_window_move()
-                            }
-                        })
-                    })
+                    .when(!full, crate::window_controls::titlebar)
                     .child(
                         header_chip()
                             .px(px(12.))
@@ -476,7 +477,7 @@ impl Player {
 
     fn timeline(&self, layout: Layout, cx: &Context<Self>) -> impl IntoElement + use<> {
         let position = self.scrub.unwrap_or(self.position_ms());
-        let fraction = (position as f64 / self.duration_ms().max(1) as f64).clamp(0., 1.) as f32;
+        let fraction = timeline_fraction(position, self.duration_ms());
         let filled = layout.seek_width * fraction;
         let enabled = self.can_control && self.duration_ms() > 0;
         let accent = self.theme.accent;
@@ -532,7 +533,7 @@ impl Player {
                     .bg(rgba(0xffffff40)),
             )
             .when_some(self.room.buffered, |d, end| {
-                let fraction = (end as f64 / self.duration_ms().max(1) as f64).clamp(0., 1.) as f32;
+                let fraction = timeline_fraction(end, self.duration_ms());
                 d.child(
                     div()
                         .absolute()
@@ -1458,6 +1459,7 @@ impl Player {
         if event.click_count == 2 {
             self.pending_click = None;
             self.activate(Action::Fullscreen, window, cx);
+            cx.stop_propagation();
         } else if self.pip == Some(window.window_handle()) {
             let edge = resize_edge(event.position, window.viewport_size());
             if let Some(edge) = edge {
@@ -1591,7 +1593,7 @@ impl Render for Player {
         let edge = pip
             .then(|| resize_edge(window.mouse_position(), viewport))
             .flatten();
-        let mut root = div()
+        let mut root = crate::window_controls::fill_surface(div(), window)
             .when_some(edge, |d, edge| {
                 use gpui::{CursorStyle::*, ResizeEdge::*};
                 d.cursor(match edge {
@@ -1614,7 +1616,6 @@ impl Render for Player {
                 }
             }))
             .relative()
-            .size_full()
             .overflow_hidden()
             .bg(rgb(0x000000))
             .font_family(BODY_FONT)
@@ -1650,6 +1651,11 @@ impl Render for Player {
                 .left_0()
                 .top_0()
                 .size_full()
+                // Only the video is a native drag target. The overlaid
+                // playback and return buttons occlude it.
+                .when(pip && cfg!(windows), |d| {
+                    d.window_control_area(gpui::WindowControlArea::Drag)
+                })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::surface_press));
             if self.music.is_some() || self.state.audio_only {
                 surface = surface.child(self.music_view(layout, pip));
@@ -1821,6 +1827,12 @@ mod tests {
             assert_eq!(layout.volume(0.), 100);
             assert_eq!(layout.volume(h - VOLUME_BOTTOM - VOLUME_HEIGHT / 2.), 50);
         }
+    }
+    #[test]
+    fn resume_waits_for_a_known_duration_before_filling_the_track() {
+        assert_eq!(timeline_fraction(22000, 0), 0.);
+        assert_eq!(timeline_fraction(22000, 88000), 0.25);
+        assert_eq!(timeline_fraction(90000, 88000), 1.);
     }
     #[test]
     fn elapsed_time_format() {

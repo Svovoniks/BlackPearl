@@ -498,6 +498,7 @@ impl Rooms {
                     .ml(px(-6.))
                     .mb(px(12.))
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .children(
                         cards
                             .into_iter()
@@ -516,6 +517,7 @@ impl Rooms {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.guest.home_scroll)
             .child(content)
             .into_any_element()

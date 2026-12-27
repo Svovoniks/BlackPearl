@@ -535,7 +535,7 @@ impl Browse {
             Choice::Mystery(i, n) => {
                 self.home.choice[i] = n;
                 self.home.fixed = true;
-                self.home.draw(&self.db, false);
+                self.home.turn_card(&self.db, false, cx.reduce_motion());
             }
         }
         cx.notify();

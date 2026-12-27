@@ -21,6 +21,7 @@ mod shell;
 mod theme;
 mod turn;
 mod updates;
+mod window_controls;
 
 use std::{env, path::PathBuf};
 

@@ -196,6 +196,7 @@ pub struct Frame {
 
 #[derive(Default)]
 pub struct Updates {
+    seek_epoch: u64,
     pub frame: Option<Frame>,
     pub state: Option<Playback>,
     pub error: Option<String>,
@@ -246,6 +247,7 @@ impl Output {
 }
 
 pub struct Session {
+    seek_epoch: std::cell::Cell<u64>,
     tx: Sender<Command>,
     output: Arc<Output>,
     worker: Option<thread::JoinHandle<()>>,
@@ -287,16 +289,26 @@ impl Session {
             tx,
             output,
             worker: Some(worker),
+            seek_epoch: Default::default(),
         })
     }
     pub fn resize(&self, w: u32, h: u32) {
         self.output.resize(w, h);
     }
     pub fn send(&self, cmd: Command) {
-        let _ = self.tx.send(cmd);
+        let seeking = matches!(cmd, Command::Seek(_));
+        if self.tx.send(cmd).is_ok() && seeking {
+            self.seek_epoch.set(self.seek_epoch.get().wrapping_add(1));
+        }
     }
     pub fn take(&self) -> Updates {
-        std::mem::take(&mut *self.output.inbox.lock().unwrap())
+        let mut updates = std::mem::take(&mut *self.output.inbox.lock().unwrap());
+        // A seek moves the thumb immediately. A sample in flight or a
+        // previously queued seek must not undo it, even for one paint.
+        if updates.seek_epoch != self.seek_epoch.get() {
+            updates.state = None;
+        }
+        updates
     }
     pub fn finished(&self) -> bool {
         self.worker
@@ -431,8 +443,11 @@ impl Client {
             result
         }
     }
-    fn millis(&self, key: &str) -> i64 {
-        (self.property(key).parse::<f64>().unwrap_or(0.).max(0.) * 1000.).round() as i64
+    fn millis(&self, key: &str) -> Option<i64> {
+        let value = self.property(key).parse::<f64>().ok()?;
+        value
+            .is_finite()
+            .then(|| (value.max(0.) * 1000.).round() as i64)
     }
     fn tracks(&self, state: &mut Playback, headers: &crate::library::TrackHeaders) {
         let mut channels = Vec::new();
@@ -544,7 +559,7 @@ impl Client {
         let render = Renderer::new(&client, output.clone())?;
         thread::scope(|scope| {
             let renderer = scope.spawn(move || render.run(updates));
-            let result = client.control(&o.path, rx, &output.inbox);
+            let result = client.control(&o, rx, &output.inbox);
             output.stop.store(true, Ordering::Release);
             let _ = output.wake.try_send(());
             renderer
@@ -553,7 +568,8 @@ impl Client {
             result
         })
     }
-    fn control(&self, path: &Path, rx: Receiver<Command>, inbox: &Inbox) -> Result<()> {
+    fn control(&self, options: &Options, rx: Receiver<Command>, inbox: &Inbox) -> Result<()> {
+        let path = options.path.as_path();
         // Register the same files that Details offers before track selection.
         // Append one path per argument so list separators remain literal.
         if !path.to_string_lossy().contains("://") && !crate::library::audio_path(path) {
@@ -570,12 +586,16 @@ impl Client {
         // This is the decoder worker. Read once, never on the UI thread or
         // again for a later audio switch or added sidecar.
         let headers = crate::library::track_headers(path).unwrap_or_default();
-        let mut state = Playback::default();
+        let mut state = Playback {
+            position: options.start_ms.max(0),
+            ..Default::default()
+        };
         let mut loaded = false;
         let mut dirty = false;
         let mut refresh_tracks = false;
         let mut last_update = Instant::now();
         let mut deferred_seek = None;
+        let mut seek_epoch = 0_u64;
         loop {
             loop {
                 // Only this thread calls wait_event. Copy all fields before the next poll.
@@ -625,22 +645,29 @@ impl Client {
                 refresh_tracks = false;
                 dirty = true;
             }
-            if dirty || (loaded && last_update.elapsed() >= Duration::from_millis(120)) {
-                if loaded {
-                    if !state.audio_only && state.aspect.is_none() {
-                        state.aspect = self
-                            .property("video-out-params/aspect")
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|n| n.is_finite() && *n > 0.);
-                    }
-                    state.position = self.millis("time-pos");
-                    state.duration = self.millis("duration");
-                    state.ready = self.property("paused-for-cache") != "yes";
-                    state.paused = self.property("pause") == "yes";
-                    state.ended = self.property("eof-reached") == "yes" && state.paused;
+            if loaded && (dirty || last_update.elapsed() >= Duration::from_millis(120)) {
+                if !state.audio_only && state.aspect.is_none() {
+                    state.aspect = self
+                        .property("video-out-params/aspect")
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n > 0.);
                 }
-                inbox.lock().unwrap().state = Some(state.clone());
+                // mpv can briefly report the old demux position or no
+                // timestamp while decoding up to the requested frame.
+                let seeking = self.property("seeking") == "yes";
+                if !seeking && let Some(position) = self.millis("time-pos") {
+                    state.position = position;
+                }
+                if let Some(duration) = self.millis("duration").filter(|d| *d > 0) {
+                    state.duration = duration;
+                }
+                state.ready = self.property("paused-for-cache") != "yes";
+                state.paused = self.property("pause") == "yes";
+                state.ended = !seeking && self.property("eof-reached") == "yes" && state.paused;
+                let mut updates = inbox.lock().unwrap();
+                updates.state = Some(state.clone());
+                updates.seek_epoch = seek_epoch;
                 last_update = Instant::now();
                 dirty = false;
             }
@@ -651,9 +678,14 @@ impl Client {
             };
             match cmd {
                 Command::Stop => return Ok(()),
-                Command::Seek(ms) if !loaded => {
-                    deferred_seek = Some(ms);
-                    continue;
+                Command::Seek(ms) => {
+                    // One FIFO consumer counts even superseded startup seeks.
+                    seek_epoch = seek_epoch.wrapping_add(1);
+                    state.position = ms;
+                    if !loaded {
+                        deferred_seek = Some(ms);
+                        continue;
+                    }
                 }
                 Command::Audio(_) | Command::Subtitle(_) | Command::AddSubtitle(_) => {
                     refresh_tracks = true
@@ -782,6 +814,43 @@ mod tests {
         assert_eq!(seconds(-10), "0.000");
         assert_eq!(seconds(124005), "124.005");
         assert_eq!(seconds(1), "0.001");
+    }
+
+    #[test]
+    fn later_seeks_supersede_in_flight_progress_but_keep_errors() {
+        let (tx, _rx) = mpsc::channel();
+        let (wake, _) = mpsc::sync_channel(1);
+        let session = Session {
+            seek_epoch: Default::default(),
+            tx,
+            output: Arc::new(Output {
+                inbox: Default::default(),
+                size: AtomicU64::new(0),
+                stop: AtomicBool::new(false),
+                wake,
+            }),
+            worker: None,
+        };
+        let publish = |epoch, ms| {
+            let mut inbox = session.output.inbox.lock().unwrap();
+            inbox.seek_epoch = epoch;
+            inbox.state = Some(Playback {
+                position: ms,
+                ..Default::default()
+            });
+        };
+        publish(0, 22000);
+        session.send(Command::Seek(60000));
+        assert!(session.take().state.is_none());
+        session.send(Command::Pause(true));
+        session.send(Command::Seek(0));
+        publish(1, 60000);
+        session.output.inbox.lock().unwrap().error = Some("audio".into());
+        let stale = session.take();
+        assert_eq!(stale.error.as_deref(), Some("audio"));
+        assert!(stale.state.is_none());
+        publish(2, 0);
+        assert_eq!(session.take().state.unwrap().position, 0);
     }
 
     fn wait(session: &Session, name: &str, condition: impl Fn(&Updates) -> bool) {

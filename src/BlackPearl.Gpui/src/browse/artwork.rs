@@ -5,11 +5,24 @@ use std::sync::Arc;
 
 // WPF's clipped UniformToFill artwork starts at the image's top-left.
 // Keep GPUI's normal decoder and aspect calculation, changing only the origin.
-fn cover_image(image: Arc<RenderImage>, radius: f32) -> impl IntoElement {
+fn cover_image(
+    image: Arc<RenderImage>,
+    radius: f32,
+    original_width: Option<f32>,
+) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let mut scaled = ObjectFit::Cover.get_bounds(bounds, image.size(0));
+            // Fold the already cropped artwork with its card. Recomputing
+            // Cover at the narrow width would pan across the poster.
+            let mut original = bounds;
+            if let Some(width) = original_width {
+                original.size.width = px(width);
+            }
+            let mut scaled = ObjectFit::Cover.get_bounds(original, image.size(0));
+            if original.size.width > px(0.) {
+                scaled.size.width *= bounds.size.width / original.size.width;
+            }
             scaled.origin = bounds.origin;
             let _ = window.paint_image(
                 bounds,
@@ -28,6 +41,7 @@ fn cover_image(image: Arc<RenderImage>, radius: f32) -> impl IntoElement {
 pub(super) struct Cover {
     source: gpui::Resource,
     radius: f32,
+    original_width: Option<f32>,
     fallback: Option<Box<dyn FnOnce() -> AnyElement>>,
 }
 
@@ -36,8 +50,13 @@ impl Cover {
         Self {
             source: gpui::Resource::Path(PathBuf::from(path).into()),
             radius,
+            original_width: None,
             fallback: None,
         }
+    }
+    pub(super) fn original_width(mut self, width: f32) -> Self {
+        self.original_width = Some(width);
+        self
     }
     pub(super) fn with_fallback(mut self, fallback: impl FnOnce() -> AnyElement + 'static) -> Self {
         self.fallback = Some(Box::new(fallback));
@@ -53,7 +72,9 @@ impl RenderOnce for Cover {
                 .rounded(px(self.radius))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
-            Some(Ok(data)) => cover_image(data, self.radius).into_any_element(),
+            Some(Ok(data)) => {
+                cover_image(data, self.radius, self.original_width).into_any_element()
+            }
             Some(Err(_)) if self.fallback.is_some() => self.fallback.unwrap()(),
             _ => div().size_full().into_any_element(),
         }
@@ -152,7 +173,7 @@ impl Browse {
                         div()
                             .size_full()
                             .opacity(0.32)
-                            .child(cover_image(image, 0.)),
+                            .child(cover_image(image, 0., None)),
                     ),
                 )
                 .child(
@@ -482,7 +503,7 @@ pub(super) fn home_backdrop(
             .object_fit(ObjectFit::Fill)
             .into_any_element()
     } else {
-        cover_image(image, 20.).into_any_element()
+        cover_image(image, 20., None).into_any_element()
     }))
 }
 

@@ -748,7 +748,11 @@ impl Browse {
                         .with_fallback(fallback),
                 )
             } else {
-                frame.child(artwork::Cover::new(path, 12.).with_fallback(fallback))
+                frame.child(
+                    artwork::Cover::new(path, 12.)
+                        .original_width(w)
+                        .with_fallback(fallback),
+                )
             };
         } else {
             frame = frame.child(fallback());
