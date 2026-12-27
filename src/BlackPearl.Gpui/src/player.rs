@@ -1146,7 +1146,7 @@ impl Player {
             Action::Exit => cx.emit(PlayerEvent::CloseWindow),
             Action::Open => cx.emit(PlayerEvent::OpenFile),
             Action::Minimize => window.minimize_window(),
-            Action::Maximize => window.zoom_window(),
+            Action::Maximize => crate::window_controls::toggle_maximize(window),
             Action::Play => self.toggle_pause(cx),
             Action::Stop if self.in_room => {
                 self.set_paused(true, cx);

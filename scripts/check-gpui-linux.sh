@@ -144,6 +144,11 @@ def ink_bottom(left, right):
     raise AssertionError(f'Missing header text in {screen}')
 bottoms = (ink_bottom(90, 166), ink_bottom(237, 311))
 assert all(abs(y - round(36 * scale)) <= 1 for y in bottoms), (screen, bottoms)
+# The fallback serif must leave visible space before the rail divider.
+brand_right = max(x for y in range(round(12*scale), round(42*scale))
+                  for x in range(round(90*scale), round(211*scale))
+                  if min(rgb[3*(width*y+x):3*(width*y+x+1)]) > 155)
+assert brand_right < round(197*scale), (screen, brand_right)
 assert len({(root/(name+'.png')).read_bytes() for name in ('library','invitation','rooms')})==3
 assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
 assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'Some pages did not change'
@@ -526,6 +531,14 @@ drag_thumb() {
     move 222 380
 }
 click 74 92; move 222 380; capture shelf
+# A vertical wheel step over a card must scroll the page by the same
+# amount as a step over the banner, with the same first poster.
+move 500 250; xdotool click 5; move 222 380; capture page-wheel
+move 500 250; xdotool click 4; sleep 0.35
+move 500 665; xdotool click 5; move 222 380; capture shelf-wheel
+move 500 250; xdotool click 4; sleep 0.35
+move 500 665; xdotool keydown Shift_L click 5 keyup Shift_L; move 222 380; capture horizontal
+move 500 665; xdotool keydown Shift_L click 4 keyup Shift_L; sleep 0.35
 click 1216 667; move 222 380; capture shelf-next
 click 74 176; move 222 380; capture grid
 # An outside left click dismisses the context menu without opening a film.
@@ -678,6 +691,10 @@ for name, x, rect in (
     ('playback',1243,(300,190,950,780))):
     assert changed(name,name+'-end',rect), name
     assert changed(name,name+'-end',(x,160,x+1,810)), name
+assert changed('shelf','page-wheel',(242,542,1200,807))
+assert not changed('page-wheel','shelf-wheel',(242,542,1200,807))
+assert changed('shelf','horizontal',(242,542,1200,807))
+assert not changed('shelf','horizontal',(240,56,1000,390))
 assert changed('shelf','shelf-next',(242,542,1200,807))
 left = (310,375,800,772)
 right = (910,310,1180,774)

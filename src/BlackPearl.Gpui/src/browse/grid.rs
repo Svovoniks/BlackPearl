@@ -61,6 +61,24 @@ fn progress_lip(t: Theme, w: f32, h: f32, progress: f32) -> gpui::Img {
     .rounded_b(px(12.))
 }
 
+const POSTER_PADDING: f32 = 14.;
+
+// Fade the placeholder while the folding edges are still in the padding.
+// Leave a few pixels for glyph overhang and fractional display scaling.
+fn placeholder_opacity(width: f32, visible: f32) -> f32 {
+    let inset = (width - visible) / 2.;
+    (1. - inset / (POSTER_PADDING - 4.)).clamp(0., 1.)
+}
+
+#[test]
+fn folding_poster_hides_the_placeholder_before_the_edges_reach_the_text() {
+    assert_eq!(placeholder_opacity(128., 128.), 1.);
+    assert!(0. < placeholder_opacity(128., 118.) && placeholder_opacity(128., 118.) < 1.);
+    for width in 1..=100 {
+        assert_eq!(placeholder_opacity(128., width as f32), 0.);
+    }
+}
+
 impl Browse {
     pub fn title(&self) -> Option<String> {
         let loc = &self.route.location;
@@ -711,11 +729,23 @@ impl Browse {
         h: f32,
         contain: bool,
     ) -> Div {
+        self.frame_at_width(art, title, w, h, contain, w)
+    }
+
+    pub(super) fn frame_at_width(
+        &self,
+        art: Option<&str>,
+        title: &str,
+        w: f32,
+        h: f32,
+        contain: bool,
+        visible: f32,
+    ) -> Div {
         let t = self.theme;
         let mut frame = center()
             .relative()
             .flex_none()
-            .w(px(w))
+            .w(px(visible))
             .h(px(h))
             .rounded(px(12.))
             .bg(t.elevated)
@@ -726,9 +756,13 @@ impl Browse {
             col()
                 .items_center()
                 .justify_center()
-                .w_full()
+                // Use the same layout for missing and undecodable posters.
+                // Only the outer card changes width during a turn.
+                .w(px(w))
+                .flex_none()
                 .h_full()
-                .px(px(14.))
+                .px(px(POSTER_PADDING))
+                .when(visible < w, |s| s.opacity(placeholder_opacity(w, visible)))
                 .gap(px(12.))
                 .child(icon(0xe714, 30., t.muted))
                 .child(
@@ -748,7 +782,11 @@ impl Browse {
                         .with_fallback(fallback),
                 )
             } else {
-                frame.child(artwork::Cover::new(path, 12.).with_fallback(fallback))
+                frame.child(
+                    artwork::Cover::new(path, 12.)
+                        .original_width(w)
+                        .with_fallback(fallback),
+                )
             };
         } else {
             frame = frame.child(fallback());

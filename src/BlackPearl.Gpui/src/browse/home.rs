@@ -1,6 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{cmp::Reverse, sync::Arc};
+use std::{cmp::Reverse, sync::Arc, time::Instant};
 
 pub(super) const MYSTERY: [&[&str]; 3] = [
     &["anything", "a movie", "a show", "an anime"],
@@ -65,6 +65,7 @@ pub(super) struct Home {
     pub choice: [usize; 3],
     pub fixed: bool,
     pick: Option<String>,
+    flip: Option<(Instant, Option<String>)>,
     can_draw: bool,
     mystery_art: RefCell<Option<MysteryArt>>,
 }
@@ -74,7 +75,7 @@ pub(super) struct Home {
 struct MysteryArt {
     theme: Theme,
     glow: Arc<gpui::Image>,
-    backs: Arc<gpui::Image>,
+    backs: [Arc<gpui::Image>; 2],
 }
 
 impl MysteryArt {
@@ -98,8 +99,10 @@ impl MysteryArt {
         ));
         // MainWindow.xaml: rotate each 128 × 190 card around its bottom
         // midpoint. The extra area around the deck is for SoftShadow.Card.
-        let backs = svg(format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="420" height="274" viewBox="-60 -30 420 274">
+        // Rasterize the two backs once so the flip can slide them
+        // independently without constructing a new SVG on every frame.
+        let backs = [(-60, 8, -11), (120, 164, 11)].map(|(left, x, angle)| svg(format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="274" viewBox="{left} -30 240 274">
             <defs>
                 <filter id="shadow" x="-25%" y="-20%" width="150%" height="140%">
                     <feGaussianBlur stdDeviation="8"/>
@@ -117,11 +120,45 @@ impl MysteryArt {
                     <text x="64" y="113" text-anchor="middle" font-family="Segoe UI, Noto Sans, sans-serif" font-size="46" font-weight="bold" fill="#{accent:06x}" opacity=".55">?</text>
                 </g>
             </defs>
-            <use xlink:href="#back" transform="translate(8 8) rotate(-11 64 190)"/>
-            <use xlink:href="#back" transform="translate(164 8) rotate(11 64 190)"/>
+            <use xlink:href="#back" transform="translate({x} 8) rotate({angle} 64 190)"/>
         </svg>"##
-        ));
+        )));
         Self { theme, glow, backs }
+    }
+}
+
+// The face swaps at the narrowest point. The backs take a little
+// longer to fan out, as in the original desktop deck.
+struct Flip {
+    old_face: bool,
+    face_width: f32,
+    gather: f32,
+    opacity: f32,
+}
+
+impl Flip {
+    const FOLD: f32 = 170.;
+    const END: f32 = Self::FOLD + 420.;
+
+    fn at(ms: f32) -> Self {
+        if ms < Self::FOLD {
+            let gather = (ms / Self::FOLD).powi(2);
+            Self {
+                old_face: true,
+                face_width: 1. - gather,
+                gather,
+                opacity: 1. - 0.75 * (ms / 130.).min(1.),
+            }
+        } else {
+            let elapsed = ms - Self::FOLD;
+            let remaining = |duration: f32| (1. - elapsed / duration).max(0.).powi(3);
+            Self {
+                old_face: false,
+                face_width: 1. - remaining(300.),
+                gather: remaining(420.),
+                opacity: 0.25 + 0.75 * (elapsed / 220.).min(1.),
+            }
+        }
     }
 }
 
@@ -215,7 +252,28 @@ impl Home {
         });
         self.rows[row].truncate(7);
     }
-    pub fn draw(&mut self, db: &Catalog, redraw: bool) {
+    // The folding face is only artwork. Actions always resolve the latest draw,
+    // including when another click arrives before GPUI has repainted.
+    fn current_pick<'a>(&self, db: &'a Catalog) -> Option<&'a Card> {
+        db.title(self.pick.as_deref()?)
+    }
+
+    pub fn turn_card(&mut self, db: &Catalog, redraw: bool, reduced: bool) {
+        let before = self.pick.clone();
+        self.draw(db, redraw);
+        if reduced {
+            self.flip = None;
+        } else if !self
+            .flip
+            .as_ref()
+            .is_some_and(|(time, _)| time.elapsed().as_secs_f32() * 1000. < Flip::FOLD)
+        {
+            // Repeated clicks during the fold update only the reveal.
+            self.flip = Some((Instant::now(), before));
+        }
+    }
+
+    fn draw(&mut self, db: &Catalog, redraw: bool) {
         let pool = || self.unseen.iter().chain(&self.seen).copied();
         let current = self
             .pick
@@ -550,6 +608,7 @@ impl Browse {
                             .gap(px(14.))
                             .w_full()
                             .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
                             .pt(px(10.))
                             .pr(px(14.))
                             .pb(px(26.))
@@ -564,7 +623,7 @@ impl Browse {
                     ),
                 );
         }
-        page = page.child(self.mystery(cx)).child(
+        page = page.child(self.mystery(window, cx)).child(
             row()
                 .mb(px(16.))
                 .flex_wrap()
@@ -641,6 +700,7 @@ impl Browse {
                             .gap(px(14.))
                             .w_full()
                             .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
                             .pt(px(10.))
                             .pr(px(14.))
                             .pb(px(26.))
@@ -662,6 +722,7 @@ impl Browse {
             .size_full()
             .track_scroll(&self.route.page)
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .child(page)
             .into_any_element()
     }
@@ -979,9 +1040,26 @@ impl Browse {
             })
     }
 
-    fn mystery(&self, cx: &mut Context<Self>) -> Div {
+    fn mystery(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let pick = self.home.pick.as_deref().and_then(|id| self.db.title(id));
+        let elapsed = self
+            .home
+            .flip
+            .as_ref()
+            .map_or(Flip::END, |(at, _)| at.elapsed().as_secs_f32() * 1000.);
+        if elapsed < Flip::END {
+            window.request_animation_frame();
+        }
+        let flip = Flip::at(elapsed);
+        let pick = self.home.current_pick(&self.db);
+        let face = if flip.old_face {
+            self.home
+                .flip
+                .as_ref()
+                .and_then(|(_, id)| self.db.title(id.as_deref()?))
+        } else {
+            pick
+        };
         let populated = !self.home.seen.is_empty() || !self.home.unseen.is_empty();
         let mut prompt = col().flex_1().min_w_0().child(
             serif("Can't decide?", 30., t.ink)
@@ -1045,8 +1123,15 @@ impl Browse {
                     .gap(px(9.))
                     .child(icon(0xf5b0, 12., t.accent))
                     .child("Play")
-                    .when_some(pick, |s, pick| {
-                        s.on_click(self.emit(self.play_pick(pick), cx))
+                    .when(pick.is_some(), |s| {
+                        s.on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(card) = this.home.current_pick(&this.db) {
+                                this.menu = None;
+                                cx.stop_propagation();
+                                cx.emit(this.play_pick(card));
+                                cx.notify();
+                            }
+                        }))
                     })
                     .when(pick.is_none(), |s| {
                         s.opacity(0.4).cursor(gpui::CursorStyle::Arrow)
@@ -1059,7 +1144,7 @@ impl Browse {
                     .child("Draw another")
                     .when(self.home.can_draw, |s| {
                         s.on_click(cx.listener(|this, _, _, cx| {
-                            this.home.draw(&this.db, true);
+                            this.home.turn_card(&this.db, true, cx.reduce_motion());
                             cx.notify();
                         }))
                     })
@@ -1077,7 +1162,7 @@ impl Browse {
                         .child("Random again")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.home.fixed = false;
-                            this.home.draw(&this.db, true);
+                            this.home.turn_card(&this.db, true, cx.reduce_motion());
                             cx.notify();
                         })),
                 )
@@ -1095,28 +1180,45 @@ impl Browse {
             *art = None;
         }
         let art = art.get_or_insert_with(|| MysteryArt::new(t));
-        cards = cards.child(
-            img(art.backs.clone())
-                .absolute()
-                .left(px(-60.))
-                .top(px(-30.))
-                .w(px(420.))
-                .h(px(274.)),
-        );
+        for (index, back) in art.backs.iter().enumerate() {
+            let shift = flip.gather * 68.;
+            cards = cards.child(
+                img(back.clone())
+                    .absolute()
+                    .left(px(if index == 0 {
+                        -60. + shift
+                    } else {
+                        120. - shift
+                    }))
+                    .top(px(-30. - 6. * flip.gather))
+                    .w(px(240.))
+                    .h(px(274.)),
+            );
+        }
         let mut title = String::new();
         let mut caption = String::new();
-        if let Some(c) = pick {
-            let main = c.main;
-            let m = &self.db.items[main];
+        if let Some(c) = face {
+            let m = &self.db.items[c.main];
             cards = cards.child(
                 div()
                     .id("picked")
-                    .cursor_pointer()
-                    .tab_stop(true)
-                    .child(self.frame(c.art.as_deref(), &c.title, 128., 190., false))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.activate(main, Level::Title, cx)),
-                    ),
+                    .when(pick.is_some(), |s| {
+                        s.cursor_pointer()
+                            .tab_stop(true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(card) = this.home.current_pick(&this.db) {
+                                    this.activate(card.main, Level::Title, cx);
+                                }
+                            }))
+                    })
+                    .child(self.frame_at_width(
+                        c.art.as_deref(),
+                        &c.title,
+                        128.,
+                        190.,
+                        false,
+                        (128. * flip.face_width).max(1.),
+                    )),
             );
             title = c.title.clone();
             let state = if !c.started {
@@ -1148,9 +1250,15 @@ impl Browse {
             .flex_none()
             .items_center()
             .child(cards)
-            .child(semibold(title, 14., t.ink).max_w(px(300.)).truncate())
+            .child(
+                semibold(title, 14., t.ink)
+                    .opacity(flip.opacity)
+                    .max_w(px(300.))
+                    .truncate(),
+            )
             .child(
                 text(caption, 12., t.muted)
+                    .opacity(flip.opacity)
                     .mt(px(2.))
                     .max_w(px(300.))
                     .truncate(),
@@ -1377,7 +1485,6 @@ mod hidden_resume {
 fn mystery_deck_renders_stripes_question_marks_and_glow() {
     let art = MysteryArt::new(Theme::new("sage", false));
     let renderer = gpui::SvgRenderer::new(Arc::new(()));
-    let deck = renderer.render_single_frame(&art.backs.bytes, 1.).unwrap();
     let glow = renderer.render_single_frame(&art.glow.bytes, 1.).unwrap();
     let channel =
         |image: &gpui::RenderImage, logical_width: usize, x: usize, y: usize, index: usize| {
@@ -1387,12 +1494,70 @@ fn mystery_deck_renders_stripes_question_marks_and_glow() {
         };
     // On sage the green channel rises from 51 on the back, to 70 on
     // stripes, to >130 on the bold mark. Sample well inside each card.
-    for center in [114, 306] {
-        let green = |x, y| channel(&deck, 420, x, y, 1);
+    for (back, center) in art.backs.iter().zip([114, 126]) {
+        let deck = renderer.render_single_frame(&back.bytes, 1.).unwrap();
+        let green = |x, y| channel(&deck, 240, x, y, 1);
         assert!((center - 32..center + 32).any(|x| green(x, 90) == 51));
         assert!((center - 32..center + 32).any(|x| (68..=72).contains(&green(x, 90))));
         assert!((center - 16..center + 16).any(|x| (114..160).any(|y| green(x, y) > 130)));
     }
     assert!(channel(&glow, 320, 262, 50, 3) >= 54);
     assert_eq!(channel(&glow, 320, 100, 50, 3), 0);
+}
+
+#[test]
+fn mystery_face_changes_only_on_edge_and_deck_returns_to_rest() {
+    let closing = Flip::at(135.);
+    assert!(closing.old_face && closing.face_width < 0.5 && closing.gather > 0.5);
+    let turn = Flip::at(Flip::FOLD);
+    assert!(!turn.old_face && turn.face_width == 0. && turn.gather == 1.);
+    let opening = Flip::at(Flip::FOLD + 90.);
+    assert!(!opening.old_face && opening.face_width > 0.5 && opening.gather > 0.);
+    let resting = Flip::at(Flip::END);
+    assert_eq!(
+        (resting.face_width, resting.gather, resting.opacity),
+        (1., 0., 1.)
+    );
+}
+
+#[test]
+fn mystery_play_follows_the_latest_draw_even_during_the_fold() {
+    let db = Catalog::new(
+        ["Red", "Blue"]
+            .map(|name| MediaItem {
+                id: name.into(),
+                path: format!("{name}.mp4"),
+                title: name.into(),
+                kind: "Movie".into(),
+                available: true,
+                ..Default::default()
+            })
+            .into(),
+    );
+    let mut home = Home {
+        fixed: true,
+        pick: Some("Red".into()),
+        ..Home::default()
+    };
+    home.collect_titles(&db);
+    let play_id = |home: &Home| {
+        home.current_pick(&db)
+            .map(|card| db.items[db.home_pick(card)].id.as_str())
+    };
+    assert_eq!(play_id(&home), Some("Red"));
+    home.turn_card(&db, true, false);
+    assert_eq!(home.flip.as_ref().unwrap().1.as_deref(), Some("Red"));
+    assert_eq!(play_id(&home), Some("Blue"));
+    home.choice[0] = 2; // No shows in this library.
+    home.turn_card(&db, false, false);
+    assert!(home.flip.is_some());
+    assert_eq!(play_id(&home), None);
+
+    home.choice[0] = 1;
+    home.turn_card(&db, false, true);
+    assert!(play_id(&home).is_some());
+    assert!(
+        home.flip.is_none(),
+        "Reduced motion must skip the card turn"
+    );
 }

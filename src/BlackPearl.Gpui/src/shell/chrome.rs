@@ -258,6 +258,20 @@ impl Shell {
         for (page, code) in self.entries() {
             navigation = navigation.child(self.nav_button(page, code, fold, aimed, cx));
         }
+        // The Noto Serif fallback is wider than Sitka. Size the actual
+        // shaped word to leave the divider a 16 DIP gutter, even on Linux.
+        let brand = "BlackPearl";
+        let brand_width = window
+            .text_system()
+            .layout_line(
+                brand,
+                px(21.),
+                &[crate::theme::display_style().to_run(brand.len())],
+                None,
+            )
+            .width;
+        let available = 212. - 1. - 16. - (12. + 42. + 28. + 9.);
+        let brand_size = 21. * (available / f32::from(brand_width)).min(1.);
         let header = div()
             .relative()
             .h(px(40. + 44. * fold))
@@ -295,15 +309,15 @@ impl Shell {
                                 .relative()
                                 .top(
                                     px(36. - 12. - (40. - 28.) / 2.)
-                                        - display_baseline(window, 21., 28.),
+                                        - display_baseline(window, brand_size, 28.),
                                 )
                                 .font_family(DISPLAY_FONT)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(21.))
+                                .text_size(px(brand_size))
                                 .line_height(px(28.))
                                 .whitespace_nowrap()
                                 .opacity((1. - 3. * fold).max(0.))
-                                .child("BlackPearl"),
+                                .child(brand),
                         )
                     }),
             );
@@ -403,13 +417,7 @@ impl Shell {
                 div()
                     .flex_1()
                     .h_full()
-                    .on_mouse_down(MouseButton::Left, |e, w, _| {
-                        if e.click_count == 2 {
-                            w.zoom_window()
-                        } else {
-                            w.start_window_move()
-                        }
-                    }),
+                    .map(crate::window_controls::titlebar),
             );
         for (id, glyph) in [
             ("minimize", 0xe921),
@@ -442,7 +450,7 @@ impl Shell {
                     .child(icon(glyph, 10., t.ink))
                     .on_click(cx.listener(move |s, _, w, cx| match id {
                         "minimize" => w.minimize_window(),
-                        "maximize" => w.zoom_window(),
+                        "maximize" => crate::window_controls::toggle_maximize(w),
                         _ => {
                             s.shutdown(cx);
                             w.remove_window();
@@ -622,13 +630,7 @@ impl Shell {
                                 self.page.name().to_owned()
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, |e, w, _| {
-                            if e.click_count == 2 {
-                                w.zoom_window()
-                            } else {
-                                w.start_window_move()
-                            }
-                        }),
+                        .map(crate::window_controls::titlebar),
                 )
             });
         let body = div()
@@ -810,8 +812,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let root = div()
-            .size_full()
+        let root = crate::window_controls::fill_surface(div(), window)
             .relative()
             .bg(t.canvas)
             .text_color(t.ink)
