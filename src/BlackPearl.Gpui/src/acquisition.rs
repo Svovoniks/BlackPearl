@@ -14,7 +14,7 @@ use std::{
 };
 
 pub(crate) mod background;
-mod configure;
+pub(crate) mod configure;
 mod downloads;
 mod follow;
 mod listing;

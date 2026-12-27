@@ -716,6 +716,9 @@ try {
         Stop-SupersededChecks $root $branch $head
         $local = Get-CheckState (Get-CheckRecordPath $root $head)
         if ($local.State -in 'passed', 'running') { $checksNote = "release checks $($local.State) already" }
+        elseif (!$IsWindows -and $body.Contains('<!-- blackpearl-windows-check -->')) {
+            $checksNote = 'Windows checks requested on Actions. Verify and copy the passed record for this head before -Merge (see UPDATES.md).'
+        }
         else { $checksNote = "release checks running in the background, log $(Start-BackgroundChecks $root $head $Sdk $branch)" }
         Write-Host "Pull request: $($pull.html_url)"
         Write-Host "Head: $head ($(if ($NoRelease) { 'not released' } else { "BlackPearl $Version" }); $checksNote)"

@@ -127,6 +127,56 @@ jobs:
         shell: pwsh
         run: ./scripts/release-checks.ps1 -Lane ${{ matrix.lane }}
 
+  # Opt-in for maintainers shipping from Linux. Check the exact PR commit on
+  # one Windows runner in addition to the normal parallel compatibility lanes.
+  windows-release-check:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body, '<!-- blackpearl-windows-check -->')
+    runs-on: windows-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache/restore@v4
+        with:
+          path: .nuget/packages
+          key: nuget-${{ hashFiles('**/packages.lock.json') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .tools/models
+          key: models-${{ hashFiles('src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .tools/native/*.dll
+          key: voice-native-${{ hashFiles('src/native/**', 'src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
+      - name: Run the full release checks on a clean copy
+        shell: pwsh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:PR_HEAD) { throw 'Wrong release checkout' }
+          . ./scripts/ship.ps1
+          Save-BuildCache $PWD.Path
+          pwsh -NoProfile -File ./scripts/ship.ps1 -CheckCommit $env:PR_HEAD -Branch $env:PR_BRANCH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = Get-CheckRecordPath $PWD.Path $env:PR_HEAD
+          $result = Get-CheckState $file
+          if ($result.State -cne 'passed' -or $result.Commit -cne $env:PR_HEAD -or $result.Branch -cne $env:PR_BRANCH) {
+            throw 'Missing or mismatched Windows release check result'
+          }
+          Write-Host "Windows check SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+          Write-Host "Windows check record $([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)))"
+
   linux:
     needs: plan
     if: needs.plan.outputs.checked != 'true' || needs.plan.outputs.package == 'true'

@@ -84,6 +84,24 @@ branch from before it runs its checks at once, until it merges `master`.
 (queued, running, passed, failed with the error and log, or interrupted), the workflow,
 and the review verdict.
 
+**Starting a release from Linux.** Include `<!-- blackpearl-windows-check -->` in
+the pull request description before opening it or pushing a new head. For an
+existing PR, put the marker in both the live description before the push and
+the summary file. The same-repository `windows-release-check` job runs
+`ship.ps1 -CheckCommit` on the head SHA in a clean Windows worktree, in addition
+to the normal CI lanes. It needs no publishing credentials. This adds a Windows
+runner for the duration of the full test suite only on opted-in pull requests.
+
+After the job succeeds, use the last two lines of that step in the successful
+run for the current commit. Decode the Base64 record, verify its SHA-256 and
+check that the JSON names the exact commit and branch with state `passed`.
+Copy the verified bytes unchanged to
+`<git-common-dir>/blackpearl-checks/<full-head-sha>.json`, preserving any
+existing local run. Confirm the result with `ship.ps1 -Status`. Never create a
+record from a summary or use a record for another commit. The normal
+`-Merge` gates still apply, including the independent review and the full
+workflow on the same commit.
+
 **Review.** `scripts/review-pr.ps1 -Pr N` checks out the head in a fresh temp
 worktree and prints the description, changed files, CI state, release check state,
 and earlier verdicts. It copies the cached voice libraries and models into the

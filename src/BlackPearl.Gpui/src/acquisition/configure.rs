@@ -1,4 +1,4 @@
-//! The picker's provider settings use the installed plugin's schema. Preserve
+//! Settings and the acquisition picker share the same schema editor. Preserve
 //! unlisted fields and existing JSON types, including custom choice values.
 use super::*;
 use serde::Deserialize;
@@ -7,24 +7,25 @@ use std::fs;
 use view::{col, row};
 
 #[derive(Deserialize)]
-struct Field {
+pub(crate) struct Field {
     key: String,
-    label: String,
+    pub(crate) label: String,
     #[serde(default, rename = "type")]
-    kind: String,
-    choices: Option<Vec<String>>,
+    pub(crate) kind: String,
+    pub(crate) choices: Option<Vec<String>>,
     default: Option<Value>,
-    help: Option<String>,
+    pub(crate) help: Option<String>,
 }
-pub(super) struct Config {
+pub(crate) struct Config {
     pub title: String,
     path: PathBuf,
-    fields: Vec<(Field, Entity<TextInput>)>,
+    pub(crate) fields: Vec<(Field, Entity<TextInput>)>,
     error: String,
 }
 
 fn read(path: &std::path::Path) -> Result<Value> {
-    anyhow::ensure!(!path.is_symlink(), "Can't edit a linked settings file.");
+    plugin::check_unlinked(path.parent().context("No plugin folder.")?)?;
+    plugin::check_unlinked(path)?;
     if !path.try_exists()? {
         return Ok(serde_json::json!({}));
     }
@@ -41,26 +42,108 @@ fn as_text(value: &Value) -> String {
     }
 }
 
+impl Field {
+    fn initial(&mut self, options: &Value) -> String {
+        let value = self
+            .key
+            .split('.')
+            .try_fold(options, |node, key| node.get(key))
+            .filter(|v| !v.is_null())
+            .or(self.default.as_ref())
+            .map(as_text)
+            .unwrap_or_default();
+        if self.kind == "choice" {
+            let choices = self.choices.get_or_insert_default();
+            if !value.is_empty() && !choices.contains(&value) {
+                choices.push(value.clone());
+            }
+        }
+        value
+    }
+
+    fn apply(&self, root: &mut Value, text: &str) -> Result<()> {
+        // As in WPF, passwords and selected choice strings are literal.
+        let text = match self.kind.as_str() {
+            "choice" | "password" => text,
+            _ => text.trim(),
+        };
+        let mut parts = self.key.split('.').peekable();
+        let mut node = root;
+        while let Some(key) = parts.next() {
+            anyhow::ensure!(!key.is_empty(), "A setting is missing its key.");
+            let object = node
+                .as_object_mut()
+                .context("Expected a settings object.")?;
+            if parts.peek().is_some() {
+                node = object.entry(key).or_insert_with(|| serde_json::json!({}));
+                if node.is_null() {
+                    *node = serde_json::json!({});
+                }
+                continue;
+            }
+            if text.is_empty() {
+                object.remove(key);
+            } else if !object.get(key).is_some_and(|v| as_text(v) == text) {
+                let value = if self.kind == "number" {
+                    Value::from(
+                        text.parse::<i32>()
+                            .with_context(|| format!("Enter a whole number for {}.", self.label))?,
+                    )
+                } else {
+                    Value::from(text)
+                };
+                object.insert(key.to_owned(), value);
+            }
+            break;
+        }
+        Ok(())
+    }
+}
+
+fn schema(path: &std::path::Path) -> Result<Vec<Field>> {
+    plugin::check_unlinked(path)?;
+    let data = fs::read_to_string(path)?;
+    let fields: Vec<Field> = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
+    anyhow::ensure!(!fields.is_empty(), "The plugin defines no settings.");
+    Ok(fields)
+}
+
+fn save_fields<'a>(
+    path: &std::path::Path,
+    values: impl Iterator<Item = (&'a Field, &'a str)>,
+) -> Result<()> {
+    let mut root = read(path)?;
+    for (spec, text) in values {
+        spec.apply(&mut root, text)?;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("No plugin folder.")?)?;
+    serde_json::to_writer_pretty(&mut file, &root)?;
+    file.persist(path)?;
+    Ok(())
+}
+
 impl Config {
     fn new(plugin: &Plugin, t: Theme, cx: &mut Context<Acquisition>) -> Result<Self> {
-        let schema = fs::read_to_string(plugin.schema.as_ref().context("No settings schema.")?)?;
-        let specs: Vec<Field> = serde_json::from_str(schema.trim_start_matches('\u{feff}'))?;
-        let path = plugin.dir.join("settings.json");
+        Self::open(
+            &plugin.name,
+            plugin.dir.join("settings.json"),
+            plugin.schema.as_deref().context("No settings schema.")?,
+            t,
+            cx,
+        )
+    }
+
+    pub(crate) fn open(
+        name: &str,
+        path: PathBuf,
+        file: &std::path::Path,
+        t: Theme,
+        cx: &mut App,
+    ) -> Result<Self> {
         let v = read(&path)?;
         let mut fields = Vec::new();
-        for mut spec in specs {
-            let original = spec.key.split('.').try_fold(&v, |node, k| node.get(k));
-            let value = original
-                .filter(|o| !o.is_null())
-                .or(spec.default.as_ref())
-                .map(as_text)
-                .unwrap_or_default();
-            if spec.kind == "choice" {
-                let choices = spec.choices.get_or_insert_default();
-                if !value.is_empty() && !choices.contains(&value) {
-                    choices.push(value.clone())
-                }
-            }
+        for mut spec in schema(file)? {
+            let value = spec.initial(&v);
             let input = cx.new(|cx| {
                 let mut i = TextInput::new("", t, cx);
                 i.set_masked(spec.kind == "password", cx);
@@ -70,54 +153,19 @@ impl Config {
             fields.push((spec, input));
         }
         Ok(Self {
-            title: format!("{} settings", plugin.name),
+            title: format!("{name} settings"),
             path,
             fields,
             error: String::new(),
         })
     }
-    fn save(&self, cx: &App) -> Result<()> {
-        let mut root = read(&self.path)?;
-        for (spec, input) in &self.fields {
-            let text = input.read(cx).value();
-            let text = if spec.kind == "password" {
-                text
-            } else {
-                text.trim()
-            };
-            let mut parts = spec.key.split('.').peekable();
-            let mut node = &mut root;
-            while let Some(k) = parts.next() {
-                anyhow::ensure!(!k.is_empty(), "A setting is missing its key.");
-                if !node.is_object() {
-                    *node = serde_json::json!({});
-                }
-                let object = node.as_object_mut().unwrap();
-                if parts.peek().is_some() {
-                    node = object.entry(k).or_insert(Value::Null);
-                    continue;
-                }
-                if text.is_empty() {
-                    object.remove(k);
-                } else if !object.get(k).is_some_and(|x| as_text(x) == text) {
-                    let value = if spec.kind == "number" {
-                        Value::from(
-                            text.parse::<i32>()
-                                .context("Enter a whole number for numeric settings.")?,
-                        )
-                    } else {
-                        Value::from(text)
-                    };
-                    object.insert(k.into(), value);
-                }
-                break;
-            }
-        }
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.path.parent().context("No plugin folder.")?)?;
-        serde_json::to_writer_pretty(&mut file, &root)?;
-        file.persist(&self.path)?;
-        Ok(())
+    pub(crate) fn save(&self, cx: &App) -> Result<()> {
+        save_fields(
+            &self.path,
+            self.fields
+                .iter()
+                .map(|(spec, input)| (spec, input.read(cx).value())),
+        )
     }
 }
 
@@ -210,5 +258,73 @@ impl Acquisition {
                         },
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Field, Result, fs, read, save_fields, schema};
+    use serde_json::json;
+
+    #[test]
+    fn schema_changes_preserve_other_fields() -> Result<()> {
+        let mut data = json!({"one":{"two":2},"extra":true});
+        let mut field: Field =
+            serde_json::from_value(json!({"key":"one.three","label":"Three","type":"number"}))?;
+        field.apply(&mut data, "3")?;
+        assert_eq!(data, json!({"one":{"two":2,"three":3},"extra":true}));
+        field.key = "extra.child".into();
+        assert!(field.apply(&mut data, "4").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_plugin_editors_keep_custom_choices_types_and_credentials() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("schema.json");
+        let path = root.path().join("settings.json");
+        fs::write(
+            &file,
+            "\u{feff}".to_string()
+                + r#"[
+            {"key":"downloader","type":"choice","label":"Download with","choices":["magnet","qbittorrent"]},
+            {"key":"baseUrl","label":"Mirror"},
+            {"key":"resolution","label":"Quality","type":"number","default":"1080"},
+            {"key":"login.password","label":"Password","type":"password"},
+            {"key":"login.username","label":"Username"}
+        ]"#,
+        )?;
+        let existing = json!({"downloader":"aria2","baseUrl":5,"login":{"password":"  literal "},"custom":true,"titles":{"A":{"id":1}}});
+        fs::write(&path, format!("\u{feff}{existing}"))?;
+        let data = read(&path)?;
+        let mut fields = schema(&file)?;
+        let values = fields
+            .iter_mut()
+            .map(|f| f.initial(&data))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields[0].choices.as_ref().unwrap(),
+            &["magnet", "qbittorrent", "aria2"]
+        );
+        let save = |values: &[String]| {
+            save_fields(&path, fields.iter().zip(values.iter().map(String::as_str)))
+        };
+        save(&values)?;
+        let mut expected = existing;
+        expected["resolution"] = json!(1080);
+        assert_eq!(read(&path)?, expected);
+        let mut changed = values;
+        changed[0] = "magnet".into();
+        changed[2] = "not numeric".into();
+        assert!(save(&changed).is_err());
+        assert_eq!(read(&path)?, expected);
+        changed[2].clear();
+        changed[3].clear();
+        save(&changed)?;
+        expected["downloader"] = json!("magnet");
+        expected.as_object_mut().unwrap().remove("resolution");
+        expected["login"] = json!({});
+        assert_eq!(read(&path)?, expected);
+        Ok(())
     }
 }

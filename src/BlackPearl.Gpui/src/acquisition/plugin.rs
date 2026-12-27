@@ -31,29 +31,7 @@ pub(crate) struct Plugin {
     pub timeout: u64,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    id: Option<String>,
-    name: Option<String>,
-    description: Option<String>,
-    content_types: Vec<String>,
-    command: String,
-    arguments: Option<Vec<String>>,
-    timeout_seconds: Option<i64>,
-    #[serde(default)]
-    interactive: bool,
-    settings_schema: Option<String>,
-}
-
-fn normalized_type(kind: &str) -> Option<&'static str> {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "anime" => Some("anime"),
-        "show" | "shows" | "tv" | "series" => Some("show"),
-        "movie" | "movies" | "film" | "films" => Some("movie"),
-        _ => None,
-    }
-}
+pub(crate) mod manifest;
 
 pub(crate) fn check_unlinked(path: &Path) -> Result<()> {
     let info = match path.symlink_metadata() {
@@ -96,57 +74,29 @@ pub(crate) fn discover(root: &Path) -> Vec<Plugin> {
 }
 
 pub(super) fn discover_in(plugins: &Path) -> Vec<Plugin> {
-    let Ok(entries) = fs::read_dir(plugins) else {
+    let Ok((installed, _)) = manifest::discover(plugins) else {
         return Vec::new();
     };
-    let mut dirs: Vec<_> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    dirs.sort_by_key(|d| d.to_string_lossy().to_lowercase());
-    let mut seen = HashSet::new();
-    dirs.into_iter()
-        .filter_map(|dir| {
-            let file = dir.join("plugin.json");
-            check_unlinked(&dir).ok()?;
-            check_unlinked(&file).ok()?;
-            let json = fs::read_to_string(file).ok()?;
-            let m: Manifest = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
-            let types: HashSet<_> = m
-                .content_types
-                .iter()
-                .map(|k| normalized_type(k))
-                .collect::<Option<_>>()?;
-            let folder = dir.file_name()?.to_str()?;
-            let value = |s: Option<String>| {
-                s.as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(folder)
-                    .to_owned()
-            };
-            let id = value(m.id);
-            let name = value(m.name);
-            if m.command.trim().is_empty() || types.is_empty() || !seen.insert(id.to_lowercase()) {
-                return None;
-            }
-            let schema = m.settings_schema.map(|s| dir.join(s)).filter(|p| {
-                p.canonicalize()
-                    .is_ok_and(|x| plugins.canonicalize().is_ok_and(|d| x.starts_with(d)))
-            });
-            Some(Plugin {
-                id,
-                name,
-                description: m.description,
-                dir,
+    installed
+        .into_iter()
+        .map(|m| {
+            let schema = m
+                .schema_file(plugins)
+                .ok()
+                .flatten()
+                .filter(|path| path.is_file());
+            Plugin {
+                id: m.id,
+                name: m.name,
+                description: (!m.description.is_empty()).then_some(m.description),
+                dir: plugins.join(m.folder),
                 schema,
                 interactive: m.interactive,
-                types,
-                command: m.command.trim().to_owned(),
-                arguments: m.arguments.unwrap_or_default(),
-                timeout: m.timeout_seconds.unwrap_or(120).clamp(5, 3600) as u64,
-            })
+                types: m.types.into_iter().collect(),
+                command: m.command,
+                arguments: m.arguments,
+                timeout: m.timeout,
+            }
         })
         .collect()
 }
@@ -255,9 +205,7 @@ impl Plugin {
     }
     pub fn defaults(&self, r: &Request) -> Option<Options> {
         let path = self.dir.join("settings.json");
-        if path.is_symlink() {
-            return None;
-        }
+        check_unlinked(&path).ok()?;
         let json = fs::read_to_string(path).ok()?;
         let v: serde_json::Value =
             serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;

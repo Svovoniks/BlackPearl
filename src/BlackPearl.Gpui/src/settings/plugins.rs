@@ -1,5 +1,8 @@
 use super::*;
-use crate::acquisition::plugin;
+use crate::acquisition::plugin::manifest::{
+    Descriptor as Plugin, clean_child, discover, manifest, part, target,
+};
+use crate::acquisition::{configure::Config, plugin};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -38,17 +41,6 @@ struct Catalog {
     rows: Vec<Plugin>,
     warnings: Vec<String>,
 }
-#[derive(Clone)]
-struct Plugin {
-    folder: String,
-    id: String,
-    name: String,
-    description: String,
-    group: String,
-    types: String,
-    requires: BTreeSet<String>,
-    schema: Option<String>,
-}
 #[derive(Default)]
 pub(super) struct Plugins {
     installed: Vec<Plugin>,
@@ -57,40 +49,7 @@ pub(super) struct Plugins {
     busy: bool,
     status: String,
     available: Option<bool>,
-    form: Option<Form>,
-}
-struct Form {
-    name: String,
-    path: PathBuf,
-    fields: Vec<(Field, Entity<TextInput>)>,
-}
-#[derive(Deserialize)]
-struct Field {
-    key: String,
-    label: String,
-    #[serde(rename = "type", default)]
-    kind: String,
-    choices: Option<Vec<String>>,
-    default: Option<Value>,
-    help: Option<String>,
-}
-fn part(name: &str) -> bool {
-    !name.is_empty()
-        && name.trim() == name
-        && !name.ends_with('.')
-        && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\0'])
-        && !name.starts_with('.')
-        && name.chars().all(|c| !c.is_control())
-}
-fn clean_child(root: &Path, name: &str) -> Result<PathBuf> {
-    ensure!(part(name), "Invalid plugin file name.");
-    let path = root.join(name);
-    plugin::check_unlinked(&path)?;
-    Ok(path)
-}
-fn target(root: &Path, folder: &str, path: &str) -> Result<PathBuf> {
-    path.split('/')
-        .try_fold(clean_child(root, folder)?, |dir, p| clean_child(&dir, p))
+    form: Option<Config>,
 }
 fn install(path: &Path, file: &Asset) -> Result<()> {
     replace(path, &file.bytes, file.executable)
@@ -114,94 +73,6 @@ fn replace(path: &Path, content: &[u8], executable: bool) -> Result<()> {
     let _ = executable;
     temp.persist(path)?;
     Ok(())
-}
-fn manifest(folder: &str, bytes: &[u8]) -> Result<Plugin> {
-    let value: Value =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))?;
-    let get = |key: &str| value[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let strings = |key: &str| {
-        value[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-    };
-    let command = get("command").ok_or_else(|| anyhow!("No plugin command."))?;
-    let mut types = Vec::new();
-    for v in strings("contentTypes") {
-        let kind = match v.trim().to_lowercase().as_str() {
-            "anime" => "Anime",
-            "show" | "shows" | "tv" | "series" => "Shows",
-            "movie" | "movies" | "film" | "films" => "Movies",
-            _ => anyhow::bail!("Unknown plugin content type."),
-        };
-        if !types.contains(&kind) {
-            types.push(kind);
-        }
-    }
-    ensure!(!types.is_empty(), "No content types.");
-    let mut requires = BTreeSet::new();
-    for name in strings("requires").map(str::trim) {
-        ensure!(part(name), "Invalid support folder.");
-        requires.insert(name.to_owned());
-    }
-    for path in [command]
-        .into_iter()
-        .chain(strings("arguments"))
-        .chain(get("settingsSchema"))
-    {
-        let normalized = path.trim().replace('\\', "/");
-        if let Some((name, _)) = normalized
-            .strip_prefix("../")
-            .and_then(|path| path.split_once('/'))
-        {
-            ensure!(part(name), "Invalid support folder.");
-            requires.insert(name.to_owned());
-        }
-    }
-    requires.remove(folder);
-    Ok(Plugin {
-        folder: folder.to_owned(),
-        id: get("id").unwrap_or(folder).to_owned(),
-        name: get("name").unwrap_or(folder).to_owned(),
-        description: get("description").unwrap_or_default().into(),
-        group: get("group").unwrap_or_default().into(),
-        types: types.join(" · "),
-        requires,
-        schema: get("settingsSchema").map(str::to_owned),
-    })
-}
-fn discover(root: &Path) -> Result<(Vec<Plugin>, Vec<String>)> {
-    let mut plugins = Vec::new();
-    let mut warnings = Vec::new();
-    if !root.try_exists()? {
-        return Ok((plugins, warnings));
-    }
-    let mut ids = BTreeSet::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let folder = entry.file_name().to_string_lossy().to_string();
-        if !part(&folder) {
-            continue;
-        }
-        let path = target(root, &folder, MANIFEST)?;
-        if !path.is_file() {
-            continue;
-        }
-        match fs::read(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| manifest(&folder, &bytes))
-        {
-            Ok(plugin) if ids.insert(plugin.id.to_lowercase()) => plugins.push(plugin),
-            Ok(_) => warnings.push(format!("{folder} · duplicate plugin ID.")),
-            Err(e) => warnings.push(format!("{folder} · {e}")),
-        }
-    }
-    plugins.sort_by_key(|p| p.folder.to_lowercase());
-    Ok((plugins, warnings))
 }
 impl Catalog {
     fn load() -> Result<Self> {
@@ -396,103 +267,19 @@ fn remove(root: &Path, plugin: &Plugin, catalog: Option<&Catalog>) -> Result<()>
     }
     Ok(())
 }
-fn read_options(path: &Path) -> Result<Value> {
-    if path.try_exists()? {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
-    } else {
-        Ok(json!({}))
-    }
-}
-fn nested(value: &mut Value, key: &str, new: Value) -> Result<()> {
-    let mut current = value;
-    for part in key.split('.') {
-        ensure!(!part.is_empty(), "Invalid setting key.");
-        let object = current
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("Expected an object for {key}."))?;
-        current = object.entry(part).or_insert_with(|| json!({}));
-    }
-    *current = new;
-    Ok(())
-}
-impl Form {
-    fn open(root: &Path, p: &Plugin, theme: Theme, cx: &mut Context<Settings>) -> Result<Self> {
-        let path = target(root, &p.folder, LOCAL)?;
-        let options = read_options(&path)?;
-        let schema = p.schema.as_deref().unwrap_or_default().replace('\\', "/");
-        let file = if let Some((support, name)) =
-            schema.strip_prefix("../").and_then(|s| s.split_once('/'))
-        {
-            target(root, support, name)?
-        } else {
-            target(root, &p.folder, &schema)?
-        };
-        let fields: Vec<Field> = serde_json::from_slice(&fs::read(file)?)?;
-        ensure!(!fields.is_empty(), "The plugin defines no settings.");
-        let fields = fields
-            .into_iter()
-            .map(|field| {
-                let current = field
-                    .key
-                    .split('.')
-                    .try_fold(&options, |v, k| v.get(k))
-                    .or(field.default.as_ref());
-                let text = current
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_default();
-                let input = cx.new(|cx| {
-                    let mut input = TextInput::new("", theme, cx);
-                    input.set_masked(field.kind == "password", cx);
-                    input.set_value(text, cx);
-                    input
-                });
-                (field, input)
-            })
-            .collect();
-        Ok(Self {
-            name: p.name.clone(),
-            path,
-            fields,
-        })
-    }
-    fn save(&self, cx: &App) -> Result<()> {
-        let mut options = read_options(&self.path)?;
-        for (field, text) in &self.fields {
-            let text = text.read(cx).value();
-            let value = match field.kind.as_str() {
-                "number" => json!(
-                    text.trim()
-                        .parse::<i32>()
-                        .map_err(|_| anyhow!("Enter a whole number for {}.", field.label))?
-                ),
-                "choice" => {
-                    ensure!(
-                        field
-                            .choices
-                            .as_ref()
-                            .is_some_and(|list| list.iter().any(|v| v == text)),
-                        "Choose a value for {}.",
-                        field.label
-                    );
-                    json!(text)
-                }
-                "" | "text" | "password" => json!(text),
-                _ => anyhow::bail!("Unknown field type for {}.", field.label),
-            };
-            nested(&mut options, &field.key, value)?;
-        }
-        replace(&self.path, &serde_json::to_vec_pretty(&options)?, false)
-    }
+fn open_settings(root: &Path, p: &Plugin, theme: Theme, cx: &mut App) -> Result<Config> {
+    let path = target(root, &p.folder, LOCAL)?;
+
+    let file = p
+        .schema_file(root)?
+        .ok_or_else(|| anyhow!("No settings schema."))?;
+    Config::open(&p.name, path, &file, theme, cx)
 }
 
 enum Change {
     Refresh(bool),
     Install(Vec<Plugin>),
-    Remove(Plugin),
+    Remove(Box<Plugin>),
 }
 impl Settings {
     fn plugins_root(&self) -> Result<PathBuf> {
@@ -600,8 +387,8 @@ impl Settings {
         .detach();
         Ok(())
     }
-    fn plugin_form(&self, form: &Form, cx: &Context<Self>) -> Div {
-        let mut card = self.card().child(title(format!("{} settings", form.name)));
+    fn plugin_form(&self, form: &Config, cx: &Context<Self>) -> Div {
+        let mut card = self.card().child(title(form.title.clone()));
         for (i, (field, input)) in form.fields.iter().enumerate() {
             card = card.child(label_text(field.label.clone()).mt(px(12.)).mb(px(4.)));
             if field.kind == "choice" {
@@ -797,7 +584,7 @@ impl Settings {
                     .flex_1()
                     .min_w(px(155.))
                     .child(title(plugin.name.clone()))
-                    .child(self.hint(plugin.types.clone()))
+                    .child(self.hint(plugin.type_names()))
                     .when(!plugin.description.is_empty(), |d| {
                         d.child(self.hint(plugin.description.clone()))
                     }),
@@ -830,7 +617,7 @@ impl Settings {
                     free,
                     cx,
                     move |s, _, cx| {
-                        s.plugins.form = Some(Form::open(&s.plugins_root()?, &p, s.theme, cx)?);
+                        s.plugins.form = Some(open_settings(&s.plugins_root()?, &p, s.theme, cx)?);
                         Ok(())
                     },
                 ));
@@ -840,7 +627,7 @@ impl Settings {
                 let answer=window.prompt(PromptLevel::Warning,&format!("Remove {}",p.name),Some("Remove the plugin and its saved settings? You can install it again later."),&["Remove","Cancel"],cx);
                 let item=p.clone();
                 cx.spawn(async move|view,cx|{
-                    if answer.await==Ok(0){let _=view.update(cx,|s,cx|if let Err(e)=s.change_plugins(Change::Remove(item),cx){s.message(e,cx);});}
+                    if answer.await==Ok(0){let _=view.update(cx,|s,cx|if let Err(e)=s.change_plugins(Change::Remove(Box::new(item)),cx){s.message(e,cx);});}
                 }).detach();
                 Ok(())
             }));
@@ -940,7 +727,7 @@ mod tests {
     fn manifests_find_shared_dependencies_and_validate_types() {
         let value=br#"{"command":"../runtime/app","arguments":["../support/file"],"requires":["data"],"contentTypes":["show","anime","series"]}"#;
         let row = manifest("sample", value).unwrap();
-        assert_eq!(row.types, "Shows · Anime");
+        assert_eq!(row.type_names(), "Shows · Anime");
         assert_eq!(
             row.requires,
             ["data", "runtime", "support"].map(str::to_owned).into()
@@ -986,12 +773,5 @@ mod tests {
         remove(&root, &newer.rows[1], Some(&newer))?;
         assert!(!installed.exists());
         Ok(())
-    }
-    #[test]
-    fn schema_changes_preserve_other_fields() {
-        let mut data = json!({"one":{"two":2},"extra":true});
-        nested(&mut data, "one.three", json!(3)).unwrap();
-        assert_eq!(data, json!({"one":{"two":2,"three":3},"extra":true}));
-        assert!(nested(&mut data, "extra.child", json!(false)).is_err());
     }
 }
