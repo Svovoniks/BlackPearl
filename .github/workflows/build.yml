@@ -231,6 +231,9 @@ jobs:
           cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clean --profile dev --manifest-path src/BlackPearl.Gpui/Cargo.toml
+      - name: Check Windows dependency downloads
+        shell: pwsh
+        run: ./scripts/gpui-download-checks.ps1
       - name: Prepare Windows media components
         shell: pwsh
         run: ./scripts/prepare-gpui-windows.ps1 -MediaDirectory .tools/gpui-media
