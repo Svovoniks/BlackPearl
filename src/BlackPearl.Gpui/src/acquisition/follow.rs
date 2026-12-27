@@ -125,6 +125,10 @@ pub(super) struct EpisodeRef {
     pub token: Option<String>,
 }
 impl EpisodeRef {
+    #[cfg(any(test, all(windows, feature = "stable-desktop")))]
+    pub(super) fn coordinates(&self) -> (&str, i32, i32) {
+        (&self.key, self.season, self.episode)
+    }
     fn matches(&self, e: &Tracked) -> bool {
         self.season == e.season && self.episode == e.episode && self.token == e.token
     }

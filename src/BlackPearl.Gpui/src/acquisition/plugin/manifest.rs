@@ -1,5 +1,6 @@
 //! Validate once for the plugin manager, picker, phone and automatic checks.
 //! A bad or duplicate manifest only hides that provider, never its siblings.
+use super::wire;
 use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use std::{
@@ -9,17 +10,19 @@ use std::{
 };
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Manifest {
     id: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    #[serde(rename = "contenttypes")]
     content_types: Vec<String>,
     command: String,
     arguments: Option<Vec<String>>,
-    timeout_seconds: Option<i64>,
+    #[serde(default, rename = "timeoutseconds", deserialize_with = "wire::integer")]
+    timeout_seconds: Option<i32>,
     #[serde(default)]
     interactive: bool,
+    #[serde(rename = "settingsschema")]
     settings_schema: Option<String>,
     group: Option<String>,
     requires: Option<Vec<String>>,
@@ -84,7 +87,11 @@ impl Descriptor {
         let Some(file) = &self.schema else {
             return Ok(None);
         };
-        let file = file.replace('\\', "/");
+        let file = relative_reference(file);
+        ensure!(
+            !file.is_empty() && !file.ends_with('/'),
+            "Invalid settings schema path."
+        );
         let (folder, relative) = file
             .strip_prefix("../")
             .and_then(|p| p.split_once('/'))
@@ -93,8 +100,23 @@ impl Descriptor {
     }
 }
 
+// Schema references may include current-directory components. Keep the
+// single supported ../sibling form and pass every real component through
+// target(), including checks for links. Archive paths stay strict.
+fn relative_reference(path: &str) -> String {
+    let mut parts = path.split(['/', '\\']).peekable();
+    let mut kept = Vec::new();
+    while let Some(part) = parts.next() {
+        if part != "." || parts.peek().is_none() {
+            kept.push(part);
+        }
+    }
+    kept.join("/")
+}
+
 pub(crate) fn manifest(folder: &str, bytes: &[u8]) -> Result<Descriptor> {
-    let m: Manifest = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))?;
+    let wire::Object(m): wire::Object<Manifest> =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))?;
     let command = m.command.trim().to_owned();
     ensure!(!command.is_empty(), "No plugin command.");
     let mut types = Vec::new();
@@ -116,7 +138,7 @@ pub(crate) fn manifest(folder: &str, bytes: &[u8]) -> Result<Descriptor> {
         requires.insert(name.to_owned());
     }
     for path in std::iter::once(&command).chain(&arguments).chain(&schema) {
-        let path = path.trim().replace('\\', "/");
+        let path = relative_reference(path.trim());
         if let Some((support, _)) = path.strip_prefix("../").and_then(|p| p.split_once('/')) {
             ensure!(part(support), "Invalid support folder.");
             requires.insert(support.to_owned());
@@ -180,6 +202,62 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Descriptor>, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_manifest_and_schema_are_shared_by_both_editors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("provider");
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.schema.json");
+        fs::write(&file, "[]")?;
+        for schema in ["./settings.schema.json", r".\.\settings.schema.json"] {
+            fs::write(
+                dir.join("plugin.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "ID": "MyProvider", "Command":"go", "ContentTypes":["tv"],
+                    "timeoutSeconds":"15", "SettingsSchema":schema
+                }))?,
+            )?;
+            let (rows, warnings) = discover(root.path())?;
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(rows[0].schema_file(root.path())?.as_ref(), Some(&file));
+            let picker = super::super::discover_in(root.path());
+            assert_eq!(picker[0].schema.as_ref(), Some(&file));
+            assert_eq!(picker[0].id, "MyProvider");
+            assert_eq!(picker[0].timeout, 15);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schema_paths_stay_inside_checked_plugin_and_support_folders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut row = manifest("demo", br#"{"contentTypes":["show"],"command":"x","settingsSchema":"../runtime/./schema.json"}"#)?;
+        assert_eq!(
+            row.schema_file(root.path())?,
+            Some(root.path().join("runtime/schema.json"))
+        );
+        for bad in [
+            "../../other/secret",
+            "./../../other/secret",
+            "/absolute/path",
+            r"C:\secret",
+            "dir/../secret",
+            "./",
+            "nested/.",
+        ] {
+            row.schema = Some(bad.into());
+            assert!(row.schema_file(root.path()).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            fs::create_dir(root.path().join("demo"))?;
+            std::os::unix::fs::symlink("..", root.path().join("demo/out"))?;
+            row.schema = Some("./out/./schema.json".into());
+            assert!(row.schema_file(root.path()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn settings_and_acquisition_choose_the_same_valid_providers() -> Result<()> {

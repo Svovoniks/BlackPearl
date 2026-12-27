@@ -21,6 +21,8 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(any(test, all(windows, feature = "stable-desktop")))]
+mod wpf;
 
 const SCHEME: &str = if cfg!(feature = "stable-desktop") {
     "blackpearl-downloads"
@@ -255,21 +257,29 @@ fn fingerprint(path: &Path) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
+fn desktop() -> Result<PathBuf> {
+    match crate::profile::setting("DESKTOP") {
+        Some(path) => Ok(std::path::absolute(path)?),
+        None => platform::desktop(),
+    }
+}
+
+fn shortcut_name(n: usize, app: &str, ext: &str) -> String {
+    format!(
+        "{n} new episode{} - {app}.{ext}",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
 // Derive the target ourselves. A path from a copied database is never a
 // deletion target. Leave any shortcut edited or replaced by its owner alone.
 fn sync_shortcut(lib: &Library, list: &[Pending], folder: &Path, exe: &Path) -> Result<()> {
-    let name = |n: usize| {
-        folder.join(format!(
-            "{n} new episode{} - {}.{}",
-            if n == 1 { "" } else { "s" },
-            if cfg!(feature = "stable-desktop") {
-                "BlackPearl"
-            } else {
-                "BlackPearl GPUI"
-            },
-            platform::EXT
-        ))
+    let app = if cfg!(feature = "stable-desktop") {
+        "BlackPearl"
+    } else {
+        "BlackPearl GPUI"
     };
+    let name = |n| folder.join(shortcut_name(n, app, platform::EXT));
     let ids = list.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
     if let Some(old) = shortcut(lib)? {
         let path = name(old.ids.len());
@@ -335,13 +345,19 @@ pub(super) fn synchronize(root: &Path, lib: &Library, schedule: bool) -> Result<
         Ok(())
     };
     let icon = prefs.enabled && prefs.desktop_icon;
-    if icon || shortcut(lib)?.is_some() {
+    let existing = shortcut(lib)?.is_some();
+    #[cfg(all(windows, feature = "stable-desktop"))]
+    let legacy = wpf::State::read(lib)?;
+    #[cfg(all(windows, feature = "stable-desktop"))]
+    let existing = existing || legacy.is_some();
+    if icon || existing {
         let list = if icon { pending(lib)? } else { Vec::new() };
-        if !list.is_empty() || shortcut(lib)?.is_some() {
-            let desktop = match crate::profile::setting("DESKTOP") {
-                Some(path) => std::path::absolute(path)?,
-                None => platform::desktop()?,
-            };
+        if !list.is_empty() || existing {
+            let desktop = desktop()?;
+            #[cfg(all(windows, feature = "stable-desktop"))]
+            if let Some(old) = legacy {
+                old.migrate(lib, &list, &desktop, &exe, windows::wpf_link)?;
+            }
             sync_shortcut(lib, &list, &desktop, &exe)?;
         }
     }
@@ -442,16 +458,32 @@ impl Engine {
                 if !follow::settings(&self.lib)?.desktop_icon {
                     return Ok(());
                 }
-                let Some(old) = shortcut(&self.lib)?.filter(|s| s.token == token) else {
+                let old = {
+                    // A click can be the first launch after an update, or race
+                    // with the running app taking over the WPF shortcut.
+                    #[cfg(all(windows, feature = "stable-desktop"))]
+                    let _lock = lock(&self.root)?;
+                    let saved = shortcut(&self.lib)?;
+                    #[cfg(all(windows, feature = "stable-desktop"))]
+                    let saved = match saved {
+                        None => wpf::activation(&self.lib, &list, &token)?,
+                        current => current,
+                    };
+                    saved.filter(|s| s.token == token)
+                };
+                let Some(old) = old else {
                     return Ok(());
                 };
-                (
-                    Action::Approve,
-                    list.into_iter()
-                        .filter(|p| old.ids.contains(&p.id))
-                        .map(|p| p.id)
-                        .collect::<Vec<_>>(),
-                )
+                let ids = list
+                    .into_iter()
+                    .filter(|p| old.ids.contains(&p.id))
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>();
+                #[cfg(all(windows, feature = "stable-desktop"))]
+                if ids.is_empty() {
+                    return synchronize(&self.root, &self.lib, false);
+                }
+                (Action::Approve, ids)
             }
             Invocation::Check | Invocation::Review(None) => return Ok(()),
             cmd => {
@@ -529,7 +561,7 @@ mod tests {
     const A: &str = "1234567890abcdefabcdef0123456789";
     const B: &str = "bbcdef1234567890abcdeffedcba1234";
 
-    fn fixture(root: &Path) -> Result<Engine> {
+    pub(super) fn fixture(root: &Path) -> Result<Engine> {
         let lib = Library::open(root)?;
         lib.set_setting(
             "follow-settings",
@@ -542,7 +574,8 @@ mod tests {
                 "key":"test","title":"A & B","episodes":[
                     {"season":2,"episode":3,"status":"pending","token":A,"startAt":at,
                      "releases":[{"id":"example","title":"Example 1080p & commentary"}]},
-                    {"season":2,"episode":4,"status":"pending","token":B,"startAt":at}
+                    {"season":2,"episode":4,"status":"pending","token":B,"startAt":at,
+                     "releases":[{"id":"example2","title":"Example second batch"}]}
                 ]
             })
             .to_string(),

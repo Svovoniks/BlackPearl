@@ -103,9 +103,10 @@ impl Field {
 fn schema(path: &std::path::Path) -> Result<Vec<Field>> {
     plugin::check_unlinked(path)?;
     let data = fs::read_to_string(path)?;
-    let fields: Vec<Field> = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
+    let fields: Vec<plugin::wire::Object<Field>> =
+        serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
     anyhow::ensure!(!fields.is_empty(), "The plugin defines no settings.");
-    Ok(fields)
+    Ok(fields.into_iter().map(|field| field.0).collect())
 }
 
 fn save_fields<'a>(
@@ -288,7 +289,7 @@ mod tests {
             "\u{feff}".to_string()
                 + r#"[
             {"key":"downloader","type":"choice","label":"Download with","choices":["magnet","qbittorrent"]},
-            {"key":"baseUrl","label":"Mirror"},
+            {"Key":"baseUrl","LABEL":"Mirror","Type":"text"},
             {"key":"resolution","label":"Quality","type":"number","default":"1080"},
             {"key":"login.password","label":"Password","type":"password"},
             {"key":"login.username","label":"Username"}

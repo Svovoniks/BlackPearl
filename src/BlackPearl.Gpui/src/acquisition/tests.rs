@@ -160,6 +160,25 @@ fn followed_example(root: &std::path::Path) -> Result<(Engine, String, Request)>
 }
 
 #[test]
+fn refused_download_is_not_recorded_as_sent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (engine, _, _) = followed_example(temp.path())?;
+    fs::write(engine.plugins[0].dir.join("refuse"), "")?;
+    let ready = engine.check("")?.ready;
+    assert_eq!(ready.len(), 2);
+    let result = engine.act(Action::Approve, ready)?;
+    assert!(
+        result.message.contains("Download refused"),
+        "{}",
+        result.message
+    );
+    assert!(result.downloads.iter().all(|d| !d.success));
+    let shows = follow::shows(&engine.lib)?;
+    assert!(shows[0].episodes.iter().all(|e| e.status == "failed"));
+    Ok(())
+}
+
+#[test]
 fn follows_claim_only_the_approved_releases_and_never_repeat_them() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (engine, key, req) = followed_example(temp.path())?;
@@ -324,6 +343,9 @@ fn fixture_child() {
             {"id":"episode-three","title":"Example S01E03","matches":true,"episode":"S01E03"},
             {"id":"episode-two","title":"Example S01E02","matches":true,"episode":"S01E02"},
             {"id":"other","title":"Example S01E04","matches":false,"episode":"S01E04"}]}),
+        "acquire" if std::path::Path::new("refuse").exists() => {
+            json!({"Success":false,"Message":"Download refused"})
+        }
         "acquire" => {
             fs::write("approved.json", data).unwrap();
             json!({"status":"queued","message":"Accepted"})

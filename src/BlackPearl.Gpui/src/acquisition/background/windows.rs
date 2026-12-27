@@ -37,13 +37,11 @@ pub(super) fn desktop() -> Result<PathBuf> {
     }
 }
 
-pub(super) fn shortcut(exe: &Path, args: &str, title: &str) -> Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("episodes.lnk");
-    // Run in a private STA so an existing GPUI worker's COM mode is unchanged.
+// Use a private STA so an existing GPUI worker's COM mode is unchanged.
+fn shell_link<T: Send>(work: impl FnOnce(&IShellLinkW) -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         scope
-            .spawn(|| -> Result<()> {
+            .spawn(|| {
                 struct Apartment;
                 impl Drop for Apartment {
                     fn drop(&mut self) {
@@ -55,29 +53,88 @@ pub(super) fn shortcut(exe: &Path, args: &str, title: &str) -> Result<Vec<u8>> {
                     let _guard = Apartment;
                     let link: IShellLinkW =
                         CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-                    let target = HSTRING::from(exe.as_os_str());
-                    link.SetPath(&target)?;
-                    link.SetArguments(&HSTRING::from(args))?;
-                    link.SetDescription(&HSTRING::from(
-                        title.chars().take(125).collect::<String>(),
-                    ))?;
-                    let icon = exe.with_file_name("Assets").join("NewEpisodes.ico");
-                    let icon = if icon.is_file() {
-                        HSTRING::from(icon.as_os_str())
-                    } else {
-                        target
-                    };
-                    link.SetIconLocation(&icon, 0)?;
-                    link.cast::<IPersistFile>()?
-                        .Save(&HSTRING::from(path.as_os_str()), true)?;
+                    work(&link)
                 }
-                Ok(())
             })
             .join()
-            .map_err(|_| anyhow::anyhow!("Creating the desktop shortcut failed."))
-    })??;
+            .map_err(|_| anyhow::anyhow!("Accessing the desktop shortcut failed."))?
+    })
+}
+
+pub(super) fn shortcut(exe: &Path, args: &str, title: &str) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("episodes.lnk");
+    shell_link(|link| unsafe {
+        let target = HSTRING::from(exe.as_os_str());
+        link.SetPath(&target)?;
+        link.SetArguments(&HSTRING::from(args))?;
+        link.SetDescription(&HSTRING::from(title.chars().take(125).collect::<String>()))?;
+        let icon = exe.with_file_name("Assets").join("NewEpisodes.ico");
+        let icon = if icon.is_file() {
+            HSTRING::from(icon.as_os_str())
+        } else {
+            target
+        };
+        link.SetIconLocation(&icon, 0)?;
+        link.cast::<IPersistFile>()?
+            .Save(&HSTRING::from(path.as_os_str()), true)?;
+        Ok(())
+    })?;
     Ok(fs::read(path)?)
 }
+
+#[cfg(feature = "stable-desktop")]
+pub(super) fn wpf_link(path: &Path, exe: &Path, args: &str) -> Result<bool> {
+    use ::windows::Win32::{System::Com::STGM_READ, UI::Shell::SLGP_RAWPATH};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    fn text(buf: &[u16]) -> OsString {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        OsString::from_wide(&buf[..len])
+    }
+
+    // Inspect the saved fields only. Never resolve, execute or save a file
+    // found on the desktop, even if its name matches DesktopIcon.Name.
+    shell_link(|link| unsafe {
+        if link
+            .cast::<IPersistFile>()?
+            .Load(&HSTRING::from(path.as_os_str()), STGM_READ)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mut buf = vec![0; 32768];
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        if !text(&buf).eq_ignore_ascii_case(exe.as_os_str()) {
+            return Ok(false);
+        }
+        link.GetArguments(&mut buf)?;
+        if text(&buf) != args {
+            return Ok(false);
+        }
+        link.GetWorkingDirectory(&mut buf)?;
+        if !exe
+            .parent()
+            .is_some_and(|dir| text(&buf).eq_ignore_ascii_case(dir.as_os_str()))
+        {
+            return Ok(false);
+        }
+        link.GetDescription(&mut buf)?;
+        if !buf.starts_with(&"Download ".encode_utf16().collect::<Vec<_>>())
+            || link.GetHotkey()? != 0
+        {
+            return Ok(false);
+        }
+        let mut index = 0;
+        link.GetIconLocation(&mut buf, &mut index)?;
+        let icon = text(&buf);
+        let badge = exe.with_file_name("Assets").join("NewEpisodes.ico");
+        Ok(index == 0
+            && (icon.eq_ignore_ascii_case(exe.as_os_str())
+                || icon.eq_ignore_ascii_case(badge.as_os_str())))
+    })
+}
+
 pub(super) fn prepare(_file: &tempfile::NamedTempFile) -> Result<()> {
     Ok(())
 }
@@ -241,4 +298,55 @@ pub(super) fn remove(token: &str) {
             &HSTRING::from(APP),
         );
     }
+}
+
+#[cfg(all(test, feature = "stable-desktop"))]
+#[test]
+fn installed_wpf_link_survives_the_first_sync_and_cleans_up_after_activation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let desktop = dir.path();
+    let e = super::tests::fixture(&desktop.join("Legacy profile"))?;
+    let path = desktop.join("2 new episodes - BlackPearl.lnk");
+    let exe = env::current_exe()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let args = format!(
+        r#"--data-dir "{}" blackpearl-downloads:desktop?token={token}"#,
+        e.lib.root.display()
+    );
+    shell_link(|link| unsafe {
+        let target = HSTRING::from(exe.as_os_str());
+        link.SetPath(&target)?;
+        link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap().as_os_str()))?;
+        link.SetIconLocation(&target, 0)?;
+        link.SetArguments(&HSTRING::from(args.as_str()))?;
+        link.SetDescription(&HSTRING::from("Download A & B S02E03, A & B S02E04"))?;
+        link.cast::<IPersistFile>()?
+            .Save(&HSTRING::from(path.as_os_str()), true)?;
+        Ok(())
+    })?;
+    assert!(!wpf_link(&path, &exe.with_file_name("Other.exe"), &args)?);
+    assert!(!wpf_link(&path, &exe, &format!("{args} extra"))?);
+    e.lib.set_setting(
+        "follow-desktop",
+        &serde_json::json!({
+            "token":token,"path":path,
+            "episodes":[
+                {"show":"test","season":2,"episode":3},
+                {"show":"test","season":2,"episode":4}
+            ]
+        })
+        .to_string(),
+    )?;
+    let before = fingerprint(&path)?;
+    let list = pending(&e.lib)?;
+    wpf::State::read(&e.lib)?
+        .unwrap()
+        .migrate(&e.lib, &list, desktop, &exe, wpf_link)?;
+    sync_shortcut(&e.lib, &list, desktop, &exe)?;
+    assert_eq!(fingerprint(&path)?, before);
+    e.activate(Invocation::Desktop(token))?;
+    assert!(pending(&e.lib)?.is_empty());
+    sync_shortcut(&e.lib, &[], desktop, &exe)?;
+    assert!(!path.exists());
+    Ok(())
 }

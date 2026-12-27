@@ -258,7 +258,14 @@ fn remove(root: &Path, plugin: &Plugin, catalog: Option<&Catalog>) -> Result<()>
                 for (name, data) in files {
                     let file = target(root, folder, name)?;
                     if fs::read(&file).is_ok_and(|bytes| bytes == data.bytes) {
-                        fs::remove_file(file)?;
+                        fs::remove_file(&file)?;
+                        // Prune only now-empty parents of catalog files, up
+                        // to the checked support folder. Preserve additions.
+                        for dir in file.ancestors().skip(1).take_while(|d| *d != path) {
+                            if fs::remove_dir(dir).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 let _ = fs::remove_dir(path);
@@ -749,6 +756,8 @@ mod tests {
         }
         let app = source.join("runtime/app");
         replace(&app, b"one", true)?;
+        replace(&source.join("runtime/lib/helpers.ps1"), b"helper", false)?;
+        replace(&source.join("runtime/scripts/other"), b"other", false)?;
         let load = || Catalog::from_source(source.as_os_str());
         let catalog = load()?;
         assert_eq!(catalog.rows.len(), 2);
@@ -770,8 +779,12 @@ mod tests {
         assert!(executable(&installed.metadata()?));
         remove(&root, first, Some(&newer))?;
         assert_eq!(fs::read(&installed)?, b"two");
+        let extra = root.join("runtime/scripts/custom");
+        fs::write(&extra, b"keep")?;
         remove(&root, &newer.rows[1], Some(&newer))?;
         assert!(!installed.exists());
+        assert!(!root.join("runtime/lib").exists());
+        assert_eq!(fs::read(extra)?, b"keep");
         Ok(())
     }
 }

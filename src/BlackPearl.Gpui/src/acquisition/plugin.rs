@@ -32,6 +32,7 @@ pub(crate) struct Plugin {
 }
 
 pub(crate) mod manifest;
+pub(crate) mod wire;
 
 pub(crate) fn check_unlinked(path: &Path) -> Result<()> {
     let info = match path.symlink_metadata() {
@@ -116,7 +117,7 @@ struct Response {
     status: Option<String>,
     message: Option<String>,
     stage: Option<String>,
-    choices: Option<Vec<Choice>>,
+    choices: Option<Vec<wire::Object<Choice>>>,
 }
 
 #[derive(Default, Debug)]
@@ -235,9 +236,11 @@ impl Plugin {
                 format!("{} failed (exit code {exit}).", self.name)
             }
         };
-        if last.starts_with('{')
-            && let Ok(value) = serde_json::from_str::<Response>(&last)
-        {
+        if last.starts_with('{') {
+            // A malformed structured reply cannot confirm a download, even
+            // when the plugin process itself returned exit code zero.
+            let wire::Object(value) = serde_json::from_str::<wire::Object<Response>>(&last)
+                .context("The plugin returned an invalid reply.")?;
             let success = value.success.unwrap_or_else(|| {
                 value
                     .status
@@ -266,7 +269,12 @@ impl Plugin {
                     (true, Some("releases")) => String::new(),
                     _ => fallback(success),
                 });
-            let choices = value.choices.unwrap_or_default();
+            let choices: Vec<_> = value
+                .choices
+                .unwrap_or_default()
+                .into_iter()
+                .map(|wire::Object(choice)| choice)
+                .collect();
             ensure!(
                 choices.iter().all(|c| !c.id.trim().is_empty()),
                 "The plugin returned a choice without an ID."
@@ -439,5 +447,46 @@ impl Plugin {
             );
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_protocol_replies_preserve_choices_and_failures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("test");
+        fs::create_dir(&dir)?;
+        fs::write(
+            dir.join("plugin.json"),
+            br#"{"command":"test","contentTypes":["movie"]}"#,
+        )?;
+        let plugin = discover_in(root.path()).remove(0);
+        let parse = |reply: &str| plugin.response(0, reply.to_owned(), String::new());
+
+        let reply = parse(
+            r#"{"STatus":"ok","Stage":"releases","CHOICES":[
+            {"Id":"XyZ","Title":"HD","Resolution":"1080","SuggestedFilter":"HeVC","Matches":true},
+            {"Id":"ABC","Title":"SD","Resolution":480}
+        ]}"#,
+        )?;
+        assert!(reply.success);
+        assert_eq!(reply.stage.as_deref(), Some("releases"));
+        let choice = &reply.choices[0];
+        assert_eq!(choice.id, "XyZ");
+        assert_eq!(choice.resolution, Some(1080));
+        assert_eq!(choice.suggested_filter.as_deref(), Some("HeVC"));
+        assert!(choice.matches);
+        assert_eq!(reply.choices[1].resolution, Some(480));
+
+        let failed = parse(r#"{"success":true,"SuCcEsS":false,"Message":"No room"}"#)?;
+        assert!(!failed.success);
+        assert_eq!(failed.message, "No room");
+        assert!(!parse(r#"{"Status":"failed"}"#)?.success);
+        assert!(parse(r#"{"Success":false,"Choices":"invalid"}"#).is_err());
+        assert!(parse("Download queued")?.success);
+        Ok(())
     }
 }

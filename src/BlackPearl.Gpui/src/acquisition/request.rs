@@ -28,7 +28,9 @@ pub(crate) struct Choice {
     #[serde(default)]
     pub matches: bool,
     pub episode: Option<String>,
+    #[serde(default, deserialize_with = "super::plugin::wire::integer")]
     pub resolution: Option<i32>,
+    #[serde(rename = "suggestedfilter")]
     pub suggested_filter: Option<String>,
     #[serde(default)]
     pub assignable: bool,
