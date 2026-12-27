@@ -75,16 +75,29 @@ impl Resources {
             },
         );
     }
-    pub fn progress(&self, id: &str, item: &str, ended: bool) -> bool {
+    // Phone progress may outlive playback. A TV can only update the
+    // exact conversion it is currently watching, even on a rewatch.
+    pub fn progress(
+        &self,
+        id: &str,
+        item: &str,
+        ended: bool,
+        expected_stream: Option<&str>,
+    ) -> Option<bool> {
         let mut streams = self.streams.lock().unwrap();
         let Some(stream) = streams.get_mut(id).filter(|s| s.id == item) else {
-            return false;
+            return expected_stream.is_none().then_some(false);
         };
+        if let Some(expected) = expected_stream
+            && stream.conversion.as_ref()?.id != expected
+        {
+            return None;
+        }
         let rewatch = stream.rewatch;
         if ended {
             stream.rewatch = false
         }
-        rewatch
+        Some(rewatch)
     }
     pub fn artwork(&self, path: Option<&str>) -> Option<String> {
         let path = path.filter(|s| !s.is_empty())?;
@@ -221,6 +234,7 @@ pub(super) fn attach(
     channel: Arc<RTCDataChannel>,
     host: Arc<Host>,
     identity: watch::Receiver<Option<String>>,
+    tv_session: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
     let (send, mut reads) = mpsc::channel::<ReadRequest>(64);
     let active = Arc::new(Mutex::new(HashMap::<u32, Arc<AtomicBool>>::new()));
@@ -291,8 +305,11 @@ pub(super) fn attach(
             if read.canceled.load(Ordering::Acquire) {
                 continue;
             }
-            let result =
-                tokio::time::timeout(Duration::from_secs(30), serve(&host, &channel, &read)).await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                serve(&host, &channel, &read, tv_session.as_deref()),
+            )
+            .await;
             let mut active = active.lock().unwrap();
             if active
                 .get(&read.id)
@@ -337,7 +354,21 @@ impl Host {
     }
 }
 
-async fn serve(host: &Arc<Host>, channel: &RTCDataChannel, read: &ReadRequest) -> Result<()> {
+async fn serve(
+    host: &Arc<Host>,
+    channel: &RTCDataChannel,
+    read: &ReadRequest,
+    tv_session: Option<&str>,
+) -> Result<()> {
+    let allowed = || {
+        !read.canceled.load(Ordering::Acquire)
+            && !host.stopped.load(Ordering::Acquire)
+            && host.allow_resource(&read.phone, &read.resource)
+            && tv_session.is_none_or(|session| host.tv.current(&read.phone, session))
+    };
+    if !allowed() {
+        return Ok(());
+    }
     let media = host.clone();
     let phone = read.phone.clone();
     let resource = read.resource.clone();
@@ -349,7 +380,7 @@ async fn serve(host: &Arc<Host>, channel: &RTCDataChannel, read: &ReadRequest) -
             .or_else(|| media.read_media(&phone, &resource, offset, count))
     });
     let data = tokio::time::timeout(Duration::from_secs(5), job).await;
-    if read.canceled.load(Ordering::Acquire) || host.stopped.load(Ordering::Acquire) {
+    if !allowed() {
         return Ok(());
     }
     let Ok(data) = data else {
@@ -386,7 +417,7 @@ async fn serve(host: &Arc<Host>, channel: &RTCDataChannel, read: &ReadRequest) -
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        if read.canceled.load(Ordering::Acquire) || host.stopped.load(Ordering::Acquire) {
+        if !allowed() {
             break;
         }
         channel

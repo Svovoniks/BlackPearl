@@ -180,7 +180,7 @@ impl Settings {
             } else {
                 "Background hosting and sign-in are disabled for this launch."
             }).ml(px(28.)).mt(px(6.)))
-            .child(row().mt(px(16.)).gap(px(10.)).child(self.hint(if enabled{self.phone_status.clone()}else{"Off. Phones can't connect.".to_string()}).flex_1())
+            .child(row().mt(px(16.)).gap(px(10.)).child(self.hint(if enabled{self.remote.status.clone()}else{"Off. Phones can't connect.".to_string()}).flex_1())
                 .child(self.button("pair",if self.pairing.is_some(){"Cancel pairing"}else{"Pair a phone"},enabled,cx,|s,_,cx|{
                     if s.pairing.is_some(){s.close_pairing(cx);}
                     else{s.save_profile(cx)?;cx.emit(SettingsEvent::PairPhone);}
@@ -196,53 +196,9 @@ impl Settings {
                     .child(self.hint("Scan this code in BlackPearl Mobile within 10 minutes.")),
             );
         }
-        let mut paired = self.card().child(title("Paired phones").mb(px(12.)));
-        let mut phones: Vec<Value> =
-            serde_json::from_str(&self.values["phoneRemotePhones"]).unwrap_or_default();
-        phones.sort_by_key(|p| std::cmp::Reverse(p["lastSeen"].as_i64().unwrap_or(0)));
-        if phones.is_empty() {
-            paired = paired.child(self.hint(
-                "No phones yet. Choose Pair a phone and scan the code with BlackPearl Mobile.",
-            ));
-        }
-        for (index, phone) in phones.iter().enumerate() {
-            let Some(id) = phone["id"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let when = phone["lastSeen"]
-                .as_i64()
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .map(|date| {
-                    date.with_timezone(&chrono::Local)
-                        .format("Last used %b %d, %Y")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            paired = paired.child(
-                row()
-                    .my(px(6.))
-                    .child(
-                        col()
-                            .flex_1()
-                            .child(label_text(
-                                phone["name"].as_str().unwrap_or("Phone").to_owned(),
-                            ))
-                            .child(self.hint(when)),
-                    )
-                    .child(
-                        self.button(("forget", index), "Remove", true, cx, move |s, _, cx| {
-                            let current = s
-                                .library
-                                .setting("phoneRemotePhones")?
-                                .unwrap_or_else(|| "[]".to_owned());
-                            let mut phones: Vec<Value> = serde_json::from_str(&current)?;
-                            phones.retain(|p| p["id"] != id);
-                            s.save("phoneRemotePhones", serde_json::to_string(&phones)?, cx)
-                        }),
-                    ),
-            );
-        }
-        page.child(main).child(paired)
+        page.child(main)
+            .when(enabled, |page| page.child(self.samsung_tv(cx)))
+            .child(self.paired_devices(cx))
     }
     fn change_metadata(
         &mut self,

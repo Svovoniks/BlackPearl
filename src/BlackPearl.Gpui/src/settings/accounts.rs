@@ -143,7 +143,7 @@ fn sign_in(account: &SubtitleAccount) -> Result<()> {
     let response = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("BlackPearl v", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("BlackPearl v", env!("BLACKPEARL_VERSION")))
         .build()?
         .post("https://api.opensubtitles.com/api/v1/login")
         .header("Api-Key", key)

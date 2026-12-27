@@ -67,7 +67,7 @@ pub(super) fn random_hex<const N: usize>() -> String {
     hex(&buf)
 }
 
-fn valid_hex(text: &str, length: usize) -> bool {
+pub(super) fn valid_hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -136,6 +136,11 @@ impl Signal {
         }
         Some(mac)
     }
+    #[cfg(test)]
+    pub fn sign_lan_offer(&mut self, key: &str) {
+        self.auth =
+            URL_SAFE_NO_PAD.encode(self.mac(key, "phone-lan").unwrap().finalize().into_bytes());
+    }
     pub fn verify(&self, key: &str, lan: bool) -> bool {
         let Ok(auth) = URL_SAFE_NO_PAD.decode(&self.auth) else {
             return false;
@@ -185,24 +190,53 @@ pub(super) struct Paired {
     pub secret: String,
     pub paired_at: i64,
     pub last_seen: i64,
+    #[serde(default, alias = "Television")]
+    pub television: bool,
+    #[serde(default, alias = "ControlTv")]
+    pub control_tv: bool,
 }
 
 impl Host {
+    #[cfg(test)]
     pub(super) fn secret(&self, phone: &str) -> Option<String> {
+        self.device_secret(phone, false)
+    }
+
+    pub(super) fn device_secret(&self, phone: &str, television: bool) -> Option<String> {
         if phone == "pair" {
-            return self.code();
+            return if television {
+                self.tv.code()
+            } else {
+                self.code()
+            };
         }
         let saved = self.db.setting("phoneRemotePhones").ok()??;
         serde_json::from_str::<Vec<Paired>>(&saved)
             .ok()?
             .into_iter()
-            .find(|p| p.id.eq_ignore_ascii_case(phone) && valid_hex(&p.secret, 64))
+            .find(|p| {
+                p.id.eq_ignore_ascii_case(phone)
+                    && p.television == television
+                    && valid_hex(&p.secret, 64)
+            })
             .map(|p| p.secret)
+    }
+
+    #[cfg(test)]
+    pub(super) fn greet(&self, phone: &str, key: &str, name: &str) -> Result<Paired> {
+        self.greet_device(phone, key, name, false, None)
     }
 
     // Read, update and write in the same transaction. A concurrent lastSeen
     // update must never put back a phone removed through Settings.
-    pub(super) fn greet(&self, phone: &str, key: &str, name: &str) -> Result<Paired> {
+    pub(super) fn greet_device(
+        &self,
+        phone: &str,
+        key: &str,
+        name: &str,
+        television: bool,
+        endpoint: Option<television::Endpoint>,
+    ) -> Result<Paired> {
         let mut db = self.db.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
@@ -213,10 +247,15 @@ impl Host {
         let mut phones: Vec<Paired> = store::get_json(&tx, "phoneRemotePhones")?;
         let now = chrono::Utc::now().timestamp_millis();
         let mut slot = self.pairing.lock().unwrap();
+        let mut registry = self.tv.registry.lock().unwrap();
         let paired = if phone == "pair" {
             ensure!(
-                slot.as_ref()
-                    .is_some_and(|(active, until)| active == key && Instant::now() < *until),
+                if television {
+                    registry.accepts(key, &phones)
+                } else {
+                    slot.as_ref()
+                        .is_some_and(|(active, until)| active == key && Instant::now() < *until)
+                },
                 "Expired code"
             );
             let name: String = name
@@ -229,18 +268,24 @@ impl Host {
                 id: random_hex::<16>(),
                 secret: random_hex::<32>(),
                 name: if name.is_empty() {
-                    "Phone".into()
+                    if television { "TV" } else { "Phone" }.into()
                 } else {
                     name
                 },
                 paired_at: now,
                 last_seen: now,
+                television,
+                control_tv: false,
             });
             phones.len() - 1
         } else {
             let i = phones
                 .iter()
-                .position(|p| p.id.eq_ignore_ascii_case(phone) && p.secret == key)
+                .position(|p| {
+                    p.id.eq_ignore_ascii_case(phone)
+                        && p.television == television
+                        && p.secret == key
+                })
                 .ok_or_else(|| anyhow::anyhow!("Phone removed"))?;
             phones[i].last_seen = now;
             i
@@ -248,10 +293,18 @@ impl Host {
         store::put(&tx, "phoneRemotePhones", &serde_json::to_string(&phones)?)?;
         tx.commit()?;
         if phone == "pair" {
-            slot.take();
+            if television {
+                registry.consume();
+            } else {
+                slot.take();
+            }
+        }
+        let device = phones.remove(paired);
+        if let Some(endpoint) = endpoint {
+            registry.connect(&device, endpoint);
         }
         self.event(PhoneEvent::Changed);
-        Ok(phones.remove(paired))
+        Ok(device)
     }
 }
 

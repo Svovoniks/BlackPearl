@@ -1181,6 +1181,42 @@ fn subtitles_off_works_when_player_has_no_explicit_off_track() {
 }
 
 #[test]
+fn tv_cannot_fall_back_to_files_take_over_the_pc_or_write_unrelated_progress() -> Result<()> {
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    let ask =
+        |msg: Value| catalog::request_for(&f.host, "tv", &msg, Some("first")).unwrap_or_default();
+    f.save("invalid", None, "")?;
+    let mut song = f.host.db.all()?.remove(0);
+    song.id = "song".into();
+    song.kind = "Music".into();
+    song.path = f.root.path().join("song.mp3").display().to_string();
+    std::fs::write(&song.path, [0; 4])?;
+    f.host.db.save(&song)?;
+    assert_eq!(
+        ask(json!({"type":"watch","id":"song"}))["code"],
+        "unsupported"
+    );
+    for quality in ["original", "auto", "720p"] {
+        let response =
+            ask(json!({"type":"watch","id":"invalid","quality":quality,"network":"home"}));
+        assert_eq!(response["code"], "conversion", "{response}");
+        assert!(response.get("resource").is_none());
+    }
+    for command in [
+        json!({"type":"watch","id":"invalid","takeOver":true}),
+        json!({"type":"play","id":"invalid"}),
+        json!({"type":"mark-watched","id":"invalid","watched":true,"level":"movie"}),
+    ] {
+        assert_eq!(ask(command)["code"], "not-allowed");
+    }
+    ask(json!({"type":"progress","id":"invalid","positionMs":18000,"ended":true}));
+    assert!(f.host.db.setting("watched:invalid")?.is_none());
+    assert!(f.host.db.setting("position:invalid")?.is_none());
+    Ok(())
+}
+
+#[test]
 fn converted_media_and_subtitles_when_ffmpeg_is_present() -> Result<()> {
     use std::process::Command;
     if ["ffmpeg", "ffprobe"]
@@ -1312,6 +1348,48 @@ fn converted_media_and_subtitles_when_ffmpeg_is_present() -> Result<()> {
         .read("device", &format!("subtitle/{id}/0"), 0, 262144)
         .unwrap();
     assert!(String::from_utf8(bytes)?.contains("Night Signal"));
+
+    // This clip is smaller than every preset. The same request that
+    // returned the original file for a phone must still convert for a TV.
+    let _out = f.host.test_tv("tv", "first");
+    let ask =
+        |msg: Value| catalog::request_for(&f.host, "tv", &msg, Some("first")).unwrap_or_default();
+    let mut last = Value::Null;
+    for quality in ["auto", "original", "1080p"] {
+        let tv = ask(json!({"type":"watch","id":"silent","quality":quality,"network":"home"}));
+        assert_eq!(tv["kind"], "hls", "{tv}");
+        assert_eq!(tv["quality"], "480p");
+        assert!(tv.get("resource").is_none());
+        let current = tv["streamId"].as_str().unwrap();
+        assert!(resources.read("tv", "file/silent", 0, 10).is_none());
+        assert!(
+            resources
+                .read("tv", &format!("stream/{id}/0"), 0, 10)
+                .is_none()
+        );
+        assert!(
+            resources
+                .read("tv", &format!("stream/{current}/0"), 0, 10)
+                .is_some()
+        );
+        let progress = |stream: &Value, item: &str, position: i64| {
+            ask(
+                json!({"type":"progress","id":item,"streamId":stream,"positionMs":position,"durationMs":6000}),
+            );
+        };
+        progress(&last, "silent", 6000);
+        progress(&tv["streamId"], "other", 6000);
+        assert!(f.host.db.setting("watched:silent")?.is_none());
+        progress(&tv["streamId"], "silent", 1500);
+        assert_eq!(
+            f.host.db.setting("position:silent")?.as_deref(),
+            Some("1500")
+        );
+        last = tv["streamId"].clone();
+    }
+    ask(json!({"type":"stream-stop"}));
+    ask(json!({"type":"progress","id":"silent","streamId":last,"positionMs":6000,"ended":true}));
+    assert!(f.host.db.setting("watched:silent")?.is_none());
     Ok(())
 }
 

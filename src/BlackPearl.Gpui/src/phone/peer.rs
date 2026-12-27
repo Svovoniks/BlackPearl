@@ -25,6 +25,7 @@ enum Event {
     Message(Value),
     Ice(Value),
     Closed,
+    Selected(television::Route),
 }
 type Events = mpsc::Sender<(u8, u64, Event)>;
 
@@ -56,6 +57,7 @@ impl Connection {
         link: u8,
         serial: u64,
         events: Events,
+        loopback: bool,
     ) -> Result<(Self, String)> {
         let (ice_servers, relay) = crate::turn::servers(
             ice["iceServers"]
@@ -74,8 +76,11 @@ impl Connection {
             },
             ..Default::default()
         };
+        let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+        settings.set_include_loopback_candidate(loopback);
         let pc = Arc::new(
             APIBuilder::new()
+                .with_setting_engine(settings)
                 .build()
                 .new_peer_connection(config)
                 .await?,
@@ -98,6 +103,19 @@ impl Connection {
             }
             Box::pin(async {})
         }));
+        if link == 0 {
+            let notify = events.clone();
+            pc.sctp()
+                .transport()
+                .ice_transport()
+                .on_selected_candidate_pair_change(Box::new(move |pair| {
+                    let route = television::Route::selected(&pair.to_string());
+                    let notify = notify.clone();
+                    Box::pin(async move {
+                        let _ = notify.send((link, serial, Event::Selected(route))).await;
+                    })
+                }));
+        }
         let notify = events.clone();
         pc.on_ice_candidate(Box::new(move |candidate| {
             if let Some(c) = candidate.and_then(|c| c.to_json().ok()) {
@@ -118,7 +136,7 @@ impl Connection {
                         channel.on_message(Box::new(move |msg| {
                             if msg.is_string
                                 && msg.data.len() <= 65536
-                                && let Ok(value) = serde_json::from_slice::<Value>(&msg.data)
+                                && let Some(value) = television::decode(&msg.data)
                             {
                                 let _ = notify.try_send((link, serial, Event::Message(value)));
                             }
@@ -174,6 +192,12 @@ struct Session {
     serial: u64,
     greeted: bool,
     device: String,
+    session: String,
+    television: bool,
+    loopback: bool,
+    route: television::Route,
+    home: Option<std::net::IpAddr>,
+    forward: Option<mpsc::Sender<Value>>,
     ping: bool,
     last_state: Option<(Instant, Value)>,
     sound: watch::Sender<Option<Value>>,
@@ -182,8 +206,10 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(id) = self.authorized.borrow().as_ref() {
-            self.host.media.disconnected(id);
-            titles::disconnect(&self.host, id);
+            if self.host.tv.disconnect(id, &self.session) {
+                self.host.media.disconnected(id);
+                titles::disconnect(&self.host, id);
+            }
             self.host.connected.fetch_sub(1, Ordering::AcqRel);
             self.host.event(PhoneEvent::Changed);
         }
@@ -191,7 +217,13 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn new(host: Arc<Host>, identity: Arc<Mutex<String>>, events: Events) -> Self {
+    fn new(
+        host: Arc<Host>,
+        identity: Arc<Mutex<String>>,
+        events: Events,
+        session: String,
+        forward: mpsc::Sender<Value>,
+    ) -> Self {
         Self {
             host,
             identity,
@@ -202,12 +234,40 @@ impl Session {
             serial: 0,
             greeted: false,
             device: String::new(),
+            session,
+            television: false,
+            loopback: false,
+            route: Default::default(),
+            home: None,
+            forward: Some(forward),
             ping: false,
             last_state: None,
             sound: watch::channel(None).0,
         }
     }
+    fn select(&mut self, route: television::Route) -> Result<()> {
+        if self.route != route {
+            // A TV which moves between peers must reconnect. A phone can keep
+            // its desktop controls but must qualify again for TV access.
+            ensure!(!self.television || self.home.is_none(), "TV route changed");
+            self.route = route;
+            self.home = None;
+            if let Some(id) = self.authorized.borrow().as_ref() {
+                self.host.tv.route(id, &self.session, None, route.relayed);
+            }
+        }
+        Ok(())
+    }
+
+    fn live(&self) -> bool {
+        self.authorized
+            .borrow()
+            .as_ref()
+            .is_none_or(|id| self.host.tv.online(id, &self.session))
+    }
+
     async fn send(&self, msg: Value) -> Result<()> {
+        ensure!(self.live(), "Session ended");
         let text = msg.to_string();
         ensure!(text.len() <= 65536, "Remote message too large");
         if let Some(remote) = &self.remote {
@@ -216,7 +276,7 @@ impl Session {
         Ok(())
     }
     async fn state(&mut self, force: bool) -> Result<()> {
-        if self.authorized.borrow().is_none() {
+        if self.television || self.authorized.borrow().is_none() {
             return Ok(());
         }
         let mut state = self.host.state.borrow().clone();
@@ -241,7 +301,16 @@ impl Session {
         self.send(state).await
     }
     async fn activate(&mut self, as_id: &str, key: &str, name: &str) -> Result<()> {
-        let Ok(device) = self.host.greet(as_id, key, name) else {
+        let endpoint = television::Endpoint {
+            session: self.session.clone(),
+            address: self.home,
+            relayed: self.route.relayed,
+            out: self.forward.take().unwrap(),
+        };
+        let Ok(device) = self
+            .host
+            .greet_device(as_id, key, name, self.television, Some(endpoint))
+        else {
             self.send(error(
                 "pairing",
                 "That pairing code has expired. Show a new one on the PC.",
@@ -249,14 +318,17 @@ impl Session {
             .await?;
             anyhow::bail!("Not paired")
         };
-        if as_id == "pair" {
-            self.send(json!({"type":"paired","phoneId":device.id,"secret":device.secret,"pc":self.host.name,"pcId":self.host.id})).await?;
-        }
         *self.identity.lock().unwrap() = device.id.clone();
         self.host.media.connected(&device.id);
         self.host.connected.fetch_add(1, Ordering::AcqRel);
         self.device = device.name.clone();
-        self.authorized.send_replace(Some(device.id));
+        self.authorized.send_replace(Some(device.id.clone()));
+        if as_id == "pair" {
+            self.send(json!({"type":"paired","phoneId":device.id,"secret":device.secret,"pc":self.host.name,"pcId":self.host.id})).await?;
+            self.host.event(PhoneEvent::Paired {
+                television: self.television,
+            });
+        }
         self.host.event(PhoneEvent::Changed);
         self.state(true).await
     }
@@ -266,10 +338,22 @@ impl Session {
         offer: &Signal,
         key: &str,
         ice: &Value,
-        lan: Option<&Value>,
         requests: &mpsc::Sender<(String, Value)>,
     ) -> Result<()> {
+        ensure!(self.live(), "Session ended");
         let kind = msg["type"].as_str().unwrap_or_default();
+        if (self.television || kind.starts_with("tv-")) && self.home.is_none() {
+            self.home = self.route.home(self.loopback);
+            if let Some(id) = self.authorized.borrow().as_ref() {
+                self.host
+                    .tv
+                    .route(id, &self.session, self.home, self.route.relayed);
+            }
+        }
+        ensure!(
+            !self.television || self.home.is_some(),
+            "TV needs a direct LAN connection"
+        );
         if kind == "hello" && !self.greeted {
             if msg["protocol"] != 1 {
                 self.send(error(
@@ -288,21 +372,21 @@ impl Session {
                 .is_some_and(|f| f.iter().any(|k| k == "ping"));
             self.device = msg["device"]
                 .as_str()
-                .unwrap_or("Phone")
+                .unwrap_or(if self.television { "TV" } else { "Phone" })
                 .chars()
                 .take(80)
                 .collect();
-            let mut welcome = json!({"type":"welcome","protocol":1,"app":env!("CARGO_PKG_VERSION"),"pc":self.host.name,
+            let mut welcome = json!({"type":"welcome","protocol":1,"app":crate::VERSION,"pc":self.host.name,
                 "pcId":self.host.id,"canStart":self.host.can_start,
-                "features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","versions","shuffle","tracks","acquire","add-title","sound","ping","media-links"]});
+                "features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","versions","tv-targets-v1","shuffle","tracks","acquire","add-title","sound","ping","media-links"]});
             if self.host.background {
                 welcome["features"]
                     .as_array_mut()
                     .unwrap()
                     .retain(|v| v != "sound");
             }
-            if let Some(lan) = lan {
-                welcome["lan"] = lan.clone()
+            if let Some(lan) = self.host.tv.advertised() {
+                welcome["lan"] = lan;
             }
             self.send(welcome).await?;
             self.greeted = true;
@@ -315,6 +399,24 @@ impl Session {
             return Ok(());
         }
         let phone = self.authorized.borrow().clone();
+        if let Some(id) = phone.as_deref() {
+            if self.television
+                && !matches!(kind, "hello" | "pair" | "ping" | "pong")
+                && !self.host.tv.allowed(id, &self.session, &msg)
+            {
+                self.send(denied(&msg)).await?;
+                return Ok(());
+            }
+            if matches!(
+                kind,
+                "tv-state" | "tv-enroll" | "tv-targets" | "tv-command" | "tv-result" | "tv-ready"
+            ) {
+                if let Some(reply) = self.host.tv_request(id, &self.session, &msg) {
+                    self.send(reply).await?;
+                }
+                return Ok(());
+            }
+        }
         match kind {
             "ping" => {
                 self.send(json!({"type":"pong","number":msg["number"].as_i64().unwrap_or(0)}))
@@ -399,7 +501,14 @@ impl Session {
             self.serial += 1;
             let response = match timeout(
                 Duration::from_secs(10),
-                Connection::answer(ice, sdp, link, self.serial, self.events.clone()),
+                Connection::answer(
+                    ice,
+                    sdp,
+                    link,
+                    self.serial,
+                    self.events.clone(),
+                    self.loopback,
+                ),
             )
             .await
             {
@@ -415,6 +524,11 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn denied(msg: &Value) -> Value {
+    json!({"type":"error","code":"not-allowed","request":msg["request"].as_i64().unwrap_or_default(),
+        "message":"Enable this TV action in PC settings."})
 }
 
 pub(super) fn state_changed(old: &Value, new: &Value, elapsed: Duration) -> bool {
@@ -468,6 +582,11 @@ async fn session(
             route.send(&reply)
         }
     };
+    let loopback = route.issued.is_some()
+        && route
+            .lan
+            .as_ref()
+            .is_some_and(|i| i["addresses"][0] == "127.0.0.1");
     let (main, answer) = timeout(
         Duration::from_secs(15),
         Connection::answer(
@@ -476,11 +595,26 @@ async fn session(
             0,
             0,
             events.clone(),
+            loopback,
         ),
     )
     .await??;
     send("sdp", json!({"type":"answer","sdp":answer}));
-    let mut session = Session::new(host.clone(), identity, events);
+    let (forward, mut forwarded) = mpsc::channel(128);
+    let mut session = Session::new(
+        host.clone(),
+        identity,
+        events,
+        offer.session.clone(),
+        forward,
+    );
+    session.television = route.television;
+    session.loopback = loopback;
+    ensure!(
+        !session.television || route.issued.is_some(),
+        "TV needs LAN signaling"
+    );
+    let tv_session = session.television.then(|| offer.session.clone());
     session.links.insert(0, main);
     let mut state = host.state.subscribe();
     let mut sound = session.sound.subscribe();
@@ -490,19 +624,26 @@ async fn session(
     let (requests, mut queue) = mpsc::channel::<(String, Value)>(32);
     let (responses, mut replies) = mpsc::channel(32);
     let mut jobs = JoinSet::new();
+    let job_session = tv_session.clone();
     jobs.spawn(async move {
         while let Some((id, msg)) = queue.recv().await {
             let host = host.clone();
+            let tv_session = job_session.clone();
             let response = tokio::task::spawn_blocking(move || {
                 if host.stopped.load(Ordering::Acquire) {
                     return None;
+                }
+                if let Some(session) = tv_session.as_deref()
+                    && !host.tv.allowed(&id, session, &msg)
+                {
+                    return Some(denied(&msg));
                 }
                 match msg["type"].as_str() {
                     Some(
                         "acquire-options" | "acquire-browse" | "acquire-start" | "title-search"
                         | "title-details" | "title-add",
                     ) => titles::request(&host, &id, &msg),
-                    _ => catalog::request(&host, &id, &msg),
+                    _ => catalog::request_for(&host, &id, &msg, tv_session.as_deref()),
                 }
             })
             .await;
@@ -520,7 +661,11 @@ async fn session(
                 if session.authorized.borrow().is_none() && started.elapsed()>Duration::from_secs(45){break}
                 if session.ping{pings+=1;session.send(json!({"type":"ping","number":pings})).await?}
             }
-            Ok(())=state.changed()=>session.state(false).await?,
+            Ok(())=state.changed(),if !session.television=>session.state(false).await?,
+            message=forwarded.recv()=>match message {
+                Some(message)=>session.send(message).await?,
+                None=>break,
+            },
             Ok(())=sound.changed()=>{
                 let message=sound.borrow_and_update().clone();
                 if let Some(message)=message {session.send(message).await?;}
@@ -532,11 +677,15 @@ async fn session(
                 match event{
                     Event::Channel(dc) if dc.label()=="media-v1"=>{
                         if conn.media.is_some(){break}
-                        conn.media=Some(media::attach(dc,session.host.clone(),session.authorized.subscribe()));
+                        conn.media=Some(media::attach(dc,session.host.clone(),session.authorized.subscribe(),tv_session.clone()));
                     }
                     Event::Channel(dc)=>{
                         if session.remote.replace(dc).is_some(){break}
+                        if let Some(pair) = conn.pc.sctp().transport().ice_transport().get_selected_candidate_pair().await {
+                            session.select(television::Route::selected(&pair.to_string()))?;
+                        }
                     }
+                    Event::Selected(route)=>session.select(route)?,
                     Event::Closed if link==0=>break,
                     Event::Closed=>{
                         session.links.remove(&link);
@@ -546,7 +695,7 @@ async fn session(
                     Event::Ice(mut body)=>{
                         body["type"]=json!("media-link");body["link"]=json!(link);session.send(body).await?
                     }
-                    Event::Message(msg)=>session.message(msg,&offer,&key,&route.ice,route.lan.as_ref(),&requests).await?,
+                    Event::Message(msg)=>session.message(msg,&offer,&key,&route.ice,&requests).await?,
                 }
             }
         }
@@ -578,6 +727,8 @@ mod tests {
             host.clone(),
             Arc::new(Mutex::new("pair".into())),
             mpsc::channel(8).0,
+            offer.session.clone(),
+            mpsc::channel(8).0,
         );
         let (requests, mut queue) = mpsc::channel(8);
         let ice = Value::Null;
@@ -599,18 +750,14 @@ mod tests {
             command.clone(),
             browse.clone(),
         ] {
-            session
-                .message(msg, &offer, &key, &ice, None, &requests)
-                .await?;
+            session.message(msg, &offer, &key, &ice, &requests).await?;
         }
         assert!(session.greeted && session.ping);
         assert!(session.authorized.borrow().is_none());
         assert!(queue.try_recv().is_err());
         assert!(ui.try_recv().is_err());
         for msg in [pair, command, browse, search, acquire] {
-            session
-                .message(msg, &offer, &key, &ice, None, &requests)
-                .await?;
+            session.message(msg, &offer, &key, &ice, &requests).await?;
         }
         let id = session.authorized.borrow().clone().unwrap();
         assert_eq!(queue.try_recv()?.0, id);

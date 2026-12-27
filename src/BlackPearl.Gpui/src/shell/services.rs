@@ -92,9 +92,8 @@ impl Shell {
     }
 
     pub(super) fn phone_status(&self, cx: &mut Context<Self>) {
-        self.settings.update(cx, |s, cx| {
-            s.set_phone_status(self.phone.status(), self.phone.pairing(), cx)
-        });
+        self.settings
+            .update(cx, |s, cx| s.set_phone_status(&self.phone, cx));
     }
 
     fn phone_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -109,6 +108,20 @@ impl Shell {
                 break;
             };
             match event {
+                PhoneEvent::Paired { television } => {
+                    self.status = if television {
+                        "TV paired. Open BlackPearl on the TV to browse."
+                    } else {
+                        "Phone paired. It can now control BlackPearl."
+                    }
+                    .into();
+                    if television {
+                        self.settings
+                            .update(cx, |s, cx| s.tv_message(&self.status, cx));
+                    }
+                    self.phone_status(cx);
+                    cx.notify();
+                }
                 PhoneEvent::Changed => {
                     crate::diagnostics::record("phone.connection.changed", &[]);
                     self.phone_status(cx);

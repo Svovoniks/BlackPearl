@@ -34,6 +34,7 @@ fn text(value: Value) -> Message {
 pub(super) struct Route {
     pub target: String,
     pub issued: Option<String>,
+    pub television: bool,
     pub ice: Value,
     pub lan: Option<Value>,
     out: mpsc::Sender<Message>,
@@ -53,6 +54,7 @@ impl Route {
 struct Link {
     phone: Arc<Mutex<String>>,
     signed_as: String,
+    television: bool,
     key: String,
     target: String,
     candidates: mpsc::Sender<Value>,
@@ -92,19 +94,22 @@ impl Router {
             return false;
         };
         let lan = route.issued.is_some();
-        if !signal.appropriate(&host.key, route.issued.as_deref()) {
+        if (route.television && !lan) || !signal.appropriate(&host.key, route.issued.as_deref()) {
             return false;
         }
         let session = signal.session.to_ascii_lowercase();
         let phone = signal.phone.to_ascii_lowercase();
         let existing = self.links.get(&session);
         let key = if let Some(link) = existing {
-            if link.signed_as != phone || route.target != link.target {
+            if link.television != route.television
+                || link.signed_as != phone
+                || route.target != link.target
+            {
                 return false;
             }
             Some(link.key.clone())
         } else if signal.kind == "sdp" {
-            host.secret(&phone)
+            host.device_secret(&phone, route.television)
         } else {
             return false;
         };
@@ -158,6 +163,7 @@ impl Router {
         let identity = Arc::new(Mutex::new(phone.clone()));
         let (candidates, rx) = mpsc::channel(64);
         let target = route.target.clone();
+        let television = route.television;
         let task = tokio::spawn(peer::serve(
             host.clone(),
             identity.clone(),
@@ -172,6 +178,7 @@ impl Router {
             Link {
                 phone: identity,
                 signed_as: phone,
+                television,
                 key,
                 target,
                 candidates,
@@ -189,6 +196,12 @@ pub(super) async fn run(host: Arc<Host>) {
     let lan = listener(&host).await;
     let advertised = lan.as_ref().map(|(_, value)| value.clone());
     let mut tasks = JoinSet::new();
+    let refresh = advertised
+        .as_ref()
+        .is_some_and(|i| i["addresses"][0] != "127.0.0.1");
+    let mut last_addresses = Instant::now();
+    host.tv.listen(advertised.clone());
+    host.event(PhoneEvent::Changed);
     if let Some((listener, info)) = lan {
         tasks.spawn(home(host.clone(), routes.clone(), listener, info));
     }
@@ -197,7 +210,18 @@ pub(super) async fn run(host: Arc<Host>) {
         tokio::select! {
             _=sleep(Duration::from_secs(2))=>{
                 host.expire();
-                let Ok(phones)=host.current_phones() else { break };
+                if refresh && last_addresses.elapsed() >= Duration::from_secs(15) {
+                    if let Some(mut lan) = host.tv.advertised() {
+                        let current = json!(addresses());
+                        if lan["addresses"] != current {
+                            lan["addresses"] = current;
+                            host.tv.listen(Some(lan));
+                            host.event(PhoneEvent::Changed);
+                        }
+                    }
+                    last_addresses = Instant::now();
+                }
+                let Ok(phones)=host.refresh_devices() else { break };
                 routes.lock().unwrap().links.retain(|_,link| {
                     if link.task.is_finished() { return false; }
                     let id=link.phone.lock().unwrap();
@@ -205,9 +229,9 @@ pub(super) async fn run(host: Arc<Host>) {
                     // drop that in-flight reply. greet() rechecks expiration
                     // atomically and ungreeted sessions have their own timeout.
                     if *id=="pair" { return true; }
-                    let known=phones.iter().any(|p|p.id.eq_ignore_ascii_case(&id)
+                    let known=phones.iter().any(|p|p.id.eq_ignore_ascii_case(&id) && p.television == link.television
                         && (link.signed_as=="pair" || p.secret==link.key))
-                        || (link.signed_as=="pair" && host.secret(&id).is_some());
+                        || (link.signed_as=="pair" && host.device_secret(&id, link.television).is_some());
                     if !known {host.media.stop(&id);}
                     known
                 });
@@ -326,6 +350,7 @@ async fn connect(
                     let route = Route {
                         target: target.into(),
                         issued: None,
+                        television: false,
                         ice: ice.clone(),
                         lan: lan.clone(),
                         out: out.clone(),
@@ -338,6 +363,30 @@ async fn connect(
         }
     }
     Ok(String::new())
+}
+
+fn addresses() -> Vec<String> {
+    // Ask the OS which address it would use for an outbound packet. UDP
+    // connect selects a route without sending a packet.
+    let primary = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .ok()
+        .and_then(|socket| {
+            socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        });
+    let mut list = Vec::new();
+    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let IpAddr::V4(addr) = iface.ip()
+            && !addr.is_loopback()
+            && !addr.is_link_local()
+            && !addr.is_unspecified()
+            && !list.contains(&addr)
+        {
+            list.push(addr);
+        }
+    }
+    list.sort_by_key(|a| (primary != Some((*a).into()), !a.is_private()));
+    list.into_iter().take(8).map(|a| a.to_string()).collect()
 }
 
 async fn listener(host: &Host) -> Option<(TcpListener, Value)> {
@@ -371,24 +420,22 @@ async fn listener(host: &Host) -> Option<(TcpListener, Value)> {
             let addresses = if local {
                 vec![ip.to_string()]
             } else {
-                let mut list = Vec::new();
-                for iface in if_addrs::get_if_addrs().unwrap_or_default() {
-                    if let IpAddr::V4(addr) = iface.ip()
-                        && !addr.is_loopback()
-                        && !addr.is_link_local()
-                        && !addr.is_unspecified()
-                        && !list.contains(&addr)
-                    {
-                        list.push(addr);
-                    }
-                }
-                list.sort_by_key(|a| !a.is_private());
-                list.into_iter().take(8).map(|a| a.to_string()).collect()
+                addresses()
             };
             return Some((listener, json!({"port":port,"addresses":addresses})));
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(super) async fn test_home(host: Arc<Host>) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let info = json!({"port":address.port(),"addresses":["127.0.0.1"]});
+    host.tv.listen(Some(info.clone()));
+    let task = tokio::spawn(home(host, Routes::default(), listener, info));
+    Ok((format!("ws://{address}/remote"), task))
 }
 
 async fn home(host: Arc<Host>, routes: Routes, listener: TcpListener, info: Value) {
@@ -482,12 +529,12 @@ async fn local_socket(
         Ok::<_, anyhow::Error>((ws, hello))
     })
     .await??;
-    if hello["type"] != "remote-phone"
-        || hello["number"] != 1
-        || !hello["target"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&host.id))
-    {
+    let television = hello["type"] == "remote-tv";
+    let target_ok = hello["target"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(&host.id))
+        || (television && (hello["target"].is_null() || hello["target"] == ""));
+    if (!television && hello["type"] != "remote-phone") || hello["number"] != 1 || !target_ok {
         let reason = if hello["number"] != 1 {
             "Update BlackPearl and BlackPearl Mobile."
         } else {
@@ -508,6 +555,7 @@ async fn local_socket(
     let route = Route {
         target: format!("lan:{target}"),
         issued: Some(session.clone()),
+        television,
         ice,
         lan: Some(info),
         out,

@@ -41,11 +41,21 @@ fn number(msg: &Value, field: &str) -> Option<i32> {
     msg[field].as_i64()?.try_into().ok()
 }
 
+#[cfg(test)]
 pub(super) fn request(host: &Host, phone: &str, msg: &Value) -> Option<Value> {
+    request_for(host, phone, msg, None)
+}
+
+pub(super) fn request_for(
+    host: &Host,
+    phone: &str,
+    msg: &Value,
+    tv_session: Option<&str>,
+) -> Option<Value> {
     if host.stopped.load(Ordering::Acquire) {
         return None;
     }
-    let mut response = match handle(host, phone, msg) {
+    let mut response = match handle(host, phone, msg, tv_session) {
         Ok(value) => value?,
         Err(_) if matches!(msg["type"].as_str(), Some("progress" | "stream-stop")) => return None,
         Err(_) => error("failed", "The PC couldn't do that. Try again."),
@@ -79,14 +89,25 @@ pub(super) fn request(host: &Host, phone: &str, msg: &Value) -> Option<Value> {
     Some(response)
 }
 
-fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
+fn handle(
+    host: &Host,
+    phone: &str,
+    msg: &Value,
+    tv_session: Option<&str>,
+) -> Result<Option<Value>> {
     let kind = msg["type"].as_str().unwrap_or_default();
+    if tv_session.is_some_and(|s| !host.tv.allowed(phone, s, msg)) {
+        return Ok(Some(error(
+            "not-allowed",
+            "This action isn't allowed for this TV.",
+        )));
+    }
     if kind == "stream-stop" {
         host.media.stop(phone);
         return Ok(None);
     }
     if kind == "progress" {
-        progress(host, phone, msg)?;
+        progress(host, phone, msg, tv_session)?;
         return Ok(None);
     }
     if kind == "play" {
@@ -150,7 +171,7 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
         return Ok(Some(missing()));
     }
     let result = match kind {
-        "play" | "watch" => ctx.stream(phone, index, msg)?,
+        "play" | "watch" => ctx.stream(phone, index, msg, tv_session)?,
         "hide-continue" => {
             let Some(hidden) = msg.get("hidden").map_or(Some(true), Value::as_bool) else {
                 return Ok(Some(invalid()));
@@ -189,7 +210,7 @@ fn handle(host: &Host, phone: &str, msg: &Value) -> Result<Option<Value>> {
     Ok(Some(result))
 }
 
-fn progress(host: &Host, phone: &str, msg: &Value) -> Result<()> {
+fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> Result<()> {
     let (Some(id), Some(position)) = (msg["id"].as_str(), msg["positionMs"].as_i64()) else {
         return Ok(());
     };
@@ -215,7 +236,20 @@ fn progress(host: &Host, phone: &str, msg: &Value) -> Result<()> {
         return Ok(());
     }
     let watched = store::setting(&tx, &format!("watched:{id}"))?.as_deref() == Some("true");
-    let rewatch = host.media.progress(phone, id, ended);
+    let expected_stream = if let Some(session) = tv_session {
+        let Some(stream) = msg["streamId"]
+            .as_str()
+            .filter(|_| host.tv.current(phone, session))
+        else {
+            return Ok(());
+        };
+        Some(stream)
+    } else {
+        None
+    };
+    let Some(rewatch) = host.media.progress(phone, id, ended, expected_stream) else {
+        return Ok(());
+    };
     let resume = if ended || watched { 0 } else { position };
     store::put(&tx, &format!("position:{id}"), &resume.to_string())?;
     if position >= 10000 || ended {
@@ -615,8 +649,17 @@ impl Listing<'_> {
             .or_else(|| names.first());
         Ok(json!({"type":"versions","versions":names,"chosen":chosen}))
     }
-    fn stream(&self, phone: &str, index: usize, msg: &Value) -> Result<Value> {
+    fn stream(
+        &self,
+        phone: &str,
+        index: usize,
+        msg: &Value,
+        tv_session: Option<&str>,
+    ) -> Result<Value> {
         let m = &self.db.items[index];
+        if tv_session.is_some() && m.is_music() {
+            return Ok(error("unsupported", "TV playback requires a video."));
+        }
         if !ready(m) {
             return Ok(missing());
         }
@@ -739,7 +782,7 @@ impl Listing<'_> {
             .map(|s| format!(".{}", s.to_lowercase()));
         let mut position = m.position_ms;
         let mut desktop_rewatch = None;
-        if msg["takeOver"] == true {
+        if tv_session.is_none() && msg["takeOver"] == true {
             let state = self.host.state.borrow();
             if state["mediaId"] == m.id
                 && state["room"].is_null()
@@ -770,7 +813,21 @@ impl Listing<'_> {
             "length":metadata.len(),"extension":extension,"quality":"original","qualities":["original"],"note":note,
             "convertible":false,"previous":previous,"next":next,"first":first,"tracks":tracks,"queue":queue,
             "width":if sized{m.file_video_width}else{None},"height":if sized{m.file_video_height}else{None}});
-        let conversion = convert::Conversion::plan(m, metadata.len(), msg, &mut reply);
+        let conversion =
+            convert::Conversion::plan(m, metadata.len(), msg, &mut reply, tv_session.is_some());
+        if let Some(session) = tv_session {
+            // TV clients understand HLS pieces only. Never fall back to
+            // sending a raw file, even on the home network.
+            if conversion.is_none() {
+                return Ok(error(
+                    "conversion",
+                    "The PC could not convert this video for TV playback. Check FFmpeg and free disk space.",
+                ));
+            }
+            if !self.host.tv.current(phone, session) {
+                return Ok(missing());
+            }
+        }
         self.host
             .media
             .start(phone, m, file, conversion, desktop_rewatch);

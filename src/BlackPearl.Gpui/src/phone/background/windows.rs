@@ -289,8 +289,8 @@ impl Tray {
         data.icon = self.icon;
         let text = match self.count.get() {
             0 => "BlackPearl: your phone can reach this PC's library".to_string(),
-            1 => "BlackPearl: 1 phone connected".to_string(),
-            n => format!("BlackPearl: {n} phones connected"),
+            1 => "BlackPearl: 1 device connected".to_string(),
+            n => format!("BlackPearl: {n} devices connected"),
         };
         copy(&mut data.tip, &text);
         data

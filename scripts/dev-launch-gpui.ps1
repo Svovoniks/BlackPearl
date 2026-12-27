@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [string]$Exe, [string]$Data, [switch]$Scratch, [string[]]$Arguments,
-    [switch]$Stop, [int]$WaitSeconds
+    [switch]$PhoneLan, [switch]$Stop, [int]$WaitSeconds
 )
 $ErrorActionPreference = 'Stop'
 $project = Join-Path $Root 'src/BlackPearl.Gpui'
@@ -71,7 +71,7 @@ $start.Environment['BLACKPEARL_DEV_LAUNCH'] = '1'
 $start.Environment['BLACKPEARL_GPUI_DATA'] = $Data
 $start.Environment['BLACKPEARL_DISABLE_UPDATES'] = '1'
 $start.Environment['BLACKPEARL_FOLLOW_SYSTEM'] = 'off'
-$start.Environment['BLACKPEARL_PHONE_LAN'] = 'loopback'
+$start.Environment['BLACKPEARL_PHONE_LAN'] = if ($PhoneLan) { 'on' } else { 'loopback' }
 foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
 $process = [Diagnostics.Process]::Start($start)
 $ready = Join-Path $folder ".blackpearl-$($process.Id).ready"

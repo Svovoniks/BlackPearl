@@ -66,6 +66,14 @@ The room service supplies the connection options. If it advertises TURN over TLS
 
 For diagnostics, `BLACKPEARL_TURN_TLS=off` disables the bridge. With `BLACKPEARL_TURN_TLS=only`, a configured stream relay replaces the UDP relay options. To exercise it even when peers can connect directly, the local test server also forces relaying.
 
+### Samsung TV
+
+On Windows and Linux, enable **Settings → Profile → Phone remote**. Use the address in **Samsung TV** on the television, then enter its pairing code on the PC. To let a paired phone manage TVs at home, enable that permission beside the phone. The permission beside a TV covers manual edits to watched status and Continue watching. Playback progress is saved automatically.
+
+TV playback needs FFmpeg with H.264 and AAC encoding. The PC converts video even on a fast home network. If conversion fails, check the FFmpeg installation and free disk space. Remote TV access requires a direct home-network connection. For development testing, `dev-launch.ps1 -Gpui` defaults to loopback and `-PhoneLan` explicitly enables the network listener.
+
+Only an enrolled Windows installation can install private TV updates through the Tizen SDK. The release key and SDK paths stay on that PC. Linux and development builds can pair and play without installing TV updates. See [the remote protocol](../../PHONE-REMOTE.md#samsung-tv-on-the-home-network).
+
 ## Build from the repository root
 
 Use stable Rust with Cargo, a C/C++ toolchain, CMake and PowerShell 7. The manifest pins GPUI and gpui_platform to 0.3.0. On Windows, install the Windows SDK, resource compiler and Visual Studio C++ build tools. On Linux, install pkg-config, ALSA, Opus, X11/XCB, Wayland and xkbcommon development packages, Vulkan drivers and Noto Sans and Noto Serif. The app builds its own SQLite.

@@ -39,7 +39,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if ($Gpui) {
-    & (Join-Path $PSScriptRoot 'dev-launch-gpui.ps1') -Root $root -Exe $Exe -Scratch:$Scratch -Data $Data -Arguments $Arguments -Stop:$Stop -WaitSeconds $WaitSeconds
+    & (Join-Path $PSScriptRoot 'dev-launch-gpui.ps1') -Root $root -Exe $Exe -Scratch:$Scratch -Data $Data -Arguments $Arguments -PhoneLan:$PhoneLan -Stop:$Stop -WaitSeconds $WaitSeconds
     return
 }
 $programs = Join-Path $env:LOCALAPPDATA 'Programs'

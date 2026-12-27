@@ -8,8 +8,10 @@ mod media;
 mod peer;
 mod protocol;
 mod sound;
+mod television;
 mod titles;
 mod transport;
+mod tv_updates;
 
 use crate::library::{Library, MediaItem, SavedQueue, store};
 use anyhow::{Result, ensure};
@@ -40,6 +42,9 @@ pub enum PhoneEvent {
     TitleKey(ui::SyncSender<String>),
     Rescan,
     Changed,
+    Paired {
+        television: bool,
+    },
     Reload,
     Progress(PhoneProgress),
     Command {
@@ -148,6 +153,8 @@ struct Host {
     media: media::Resources,
     sound: sound::Sound,
     titles: titles::State,
+    tv: television::Televisions,
+    updates: tv_updates::Updates,
 }
 
 impl Phone {
@@ -217,6 +224,7 @@ impl Phone {
                 remote.ready.store(false, Ordering::Release);
                 remote.stopped.store(true, Ordering::Release);
                 remote.pairing.lock().unwrap().take();
+                remote.tv.stop();
                 runtime.shutdown_timeout(Duration::from_secs(1));
             })?;
         Ok(Worker { host, stop, events })
@@ -234,8 +242,8 @@ impl Phone {
                 let status = w.host.status.lock().unwrap().clone();
                 match w.host.connected.load(Ordering::Acquire) {
                     0 => status,
-                    1 => format!("{status} One phone connected."),
-                    n => format!("{status} {n} phones connected."),
+                    1 => format!("{status} One device connected."),
+                    n => format!("{status} {n} devices connected."),
                 }
             },
         )
@@ -281,7 +289,13 @@ impl Phone {
     }
     pub fn publish(&self, state: Value) {
         if let Some(worker) = &self.running {
-            worker.host.state.send_replace(phone_state(state));
+            // Progress checks need the current desktop position even if only
+            // TVs are watching. Only phone sessions consume player updates.
+            let notify = self.has_player_state_recipients();
+            worker.host.state.send_if_modified(|current| {
+                *current = phone_state(state);
+                notify
+            });
         }
     }
     pub fn poll(&self) -> Option<PhoneEvent> {
@@ -290,6 +304,7 @@ impl Phone {
     pub fn stop(&mut self) {
         if let Some(worker) = self.running.take() {
             worker.host.stopped.store(true, Ordering::Release);
+            worker.host.tv.stop();
             let _ = worker.stop.send(());
         }
         self.status = "Off. Phones can't connect.".into();
@@ -337,6 +352,8 @@ impl Host {
             media: Default::default(),
             sound: Default::default(),
             titles: Default::default(),
+            tv: Default::default(),
+            updates: Default::default(),
         })
     }
     async fn run(self: Arc<Self>) {

@@ -53,11 +53,11 @@ impl Stop {
 
 pub(super) fn client(subtitles: bool) -> Result<Client> {
     let agent = if subtitles {
-        concat!("BlackPearl v", env!("CARGO_PKG_VERSION"))
+        concat!("BlackPearl v", env!("BLACKPEARL_VERSION"))
     } else {
         concat!(
             "BlackPearl/",
-            env!("CARGO_PKG_VERSION"),
+            env!("BLACKPEARL_VERSION"),
             " (+https://github.com/Svovoniks/BlackPearl; metadata)"
         )
     };

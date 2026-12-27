@@ -265,7 +265,7 @@ impl Catalog {
                     reqwest::blocking::Client::builder()
                         .https_only(true)
                         .timeout(Duration::from_secs(60))
-                        .user_agent(concat!("BlackPearl/", env!("CARGO_PKG_VERSION")))
+                        .user_agent(concat!("BlackPearl/", env!("BLACKPEARL_VERSION")))
                         .build()?
                         .get(source)
                         .send()?

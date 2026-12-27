@@ -430,6 +430,29 @@ impl Shell {
                 Err(e) => self.status = e.to_string(),
             },
             SettingsEvent::CancelPairing => self.phone.cancel_pair(),
+            SettingsEvent::EnrollTv(code) => {
+                let result = if self.phone.enroll_tv(code) {
+                    "Waiting for the TV for up to two minutes."
+                } else {
+                    "Enter all 32 characters shown on the TV."
+                };
+                self.settings.update(cx, |s, cx| s.tv_message(result, cx));
+            }
+            SettingsEvent::CheckTvUpdate(id) => {
+                self.phone.check_tv_update(id);
+                self.phone_status(cx);
+            }
+            SettingsEvent::AllowTvControl(id, _) | SettingsEvent::ForgetDevice(id) => {
+                let result = if let SettingsEvent::AllowTvControl(_, allowed) = event {
+                    self.phone.allow_tv_control(id, *allowed)
+                } else {
+                    self.phone.forget(id)
+                };
+                if let Err(error) = result {
+                    self.status = error.to_string();
+                }
+                self.phone_status(cx);
+            }
             SettingsEvent::Changed(key) => {
                 if key.starts_with("voice") {
                     self.rooms

@@ -157,7 +157,7 @@ fn choose(tracks: &[Track], msg: &Value, key: &str, prefs: &Value) -> Option<usi
 }
 
 pub(super) struct Conversion {
-    id: String,
+    pub(super) id: String,
     path: PathBuf,
     height: u32,
     kbps: u32,
@@ -170,7 +170,13 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
-    pub fn plan(m: &MediaItem, len: u64, msg: &Value, reply: &mut Value) -> Option<Self> {
+    pub fn plan(
+        m: &MediaItem,
+        len: u64,
+        msg: &Value,
+        reply: &mut Value,
+        television: bool,
+    ) -> Option<Self> {
         if len < 512 || m.is_music() || !*ENCODER {
             return None;
         }
@@ -194,7 +200,11 @@ impl Conversion {
         }
         let duration = (duration * 1000.).round() as u64;
         let class = height.max((width * 9 + 8) / 16);
-        let mut qualities = vec!["original"];
+        let mut qualities = if television {
+            Vec::new()
+        } else {
+            vec!["original"]
+        };
         qualities.extend(
             QUALITIES
                 .iter()
@@ -206,6 +216,7 @@ impl Conversion {
         reply["height"] = json!(height);
         reply["durationMs"] = json!(duration);
         let wanted = match msg["quality"].as_str().unwrap_or("auto") {
+            "auto" | "original" if television => "1080p",
             "auto" if msg["network"] != "home" => "720p",
             s => s,
         };
@@ -213,7 +224,9 @@ impl Conversion {
         let &(quality, h, kbps) = QUALITIES
             .iter()
             .find(|(q, h, _)| *h <= requested && qualities.contains(q))?;
-        if len.saturating_mul(8) / duration <= u64::from(kbps + 160) && msg["convertAnyway"] != true
+        if !television
+            && len.saturating_mul(8) / duration <= u64::from(kbps + 160)
+            && msg["convertAnyway"] != true
         {
             reply["convertible"] = json!(true);
             reply["note"] = json!("The original file is already smaller than this conversion.");

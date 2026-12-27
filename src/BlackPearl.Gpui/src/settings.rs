@@ -25,6 +25,7 @@ mod folders;
 mod playback;
 mod plugins;
 mod preferences;
+mod remote;
 mod system;
 pub(crate) mod thread;
 mod voice;
@@ -44,6 +45,10 @@ pub enum SettingsEvent {
     CloseForUpdate,
     PairPhone,
     CancelPairing,
+    EnrollTv(String),
+    AllowTvControl(String, bool),
+    CheckTvUpdate(String),
+    ForgetDevice(String),
     ThemeChanged,
     Rescan,
     CancelScan,
@@ -104,7 +109,6 @@ const KEYS: &[(&str, &str)] = &[
     ("phoneRemoteCanStart", "on"),
     ("phoneRemoteWhileClosed", "on"),
     ("phoneRemoteAtSignIn", "off"),
-    ("phoneRemotePhones", "[]"),
     ("artwork", "true"),
     ("tmdb-relay", "true"),
     ("metadata-options", "{}"),
@@ -152,7 +156,7 @@ pub struct Settings {
     follow: FollowSettings,
     plugins: plugins::Plugins,
     updates: system::Updates,
-    phone_status: String,
+    remote: remote::Panel,
     pairing: Option<std::sync::Arc<Image>>,
     acquisition: Option<Entity<crate::acquisition::Acquisition>>,
 }
@@ -203,6 +207,7 @@ impl Settings {
         for (key, value) in [
             ("name", values["name"].clone()),
             ("server", values["server"].clone()),
+            ("tvCode", String::new()),
             ("days", metadata.refresh_days.max(1).to_string()),
             ("tmdb", String::new()),
             ("user", String::new()),
@@ -210,7 +215,12 @@ impl Settings {
             ("key", String::new()),
         ] {
             let input = cx.new(|cx| {
-                let mut input = TextInput::new("", theme, cx);
+                let hint = if key == "tvCode" {
+                    "TV pairing code"
+                } else {
+                    ""
+                };
+                let mut input = TextInput::new(hint, theme, cx);
                 if matches!(key, "tmdb" | "key" | "password") {
                     input.set_masked(true, cx);
                 }
@@ -221,6 +231,8 @@ impl Settings {
                 input
             });
             cx.subscribe(&input, move |s, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Changed(value) if key == "tvCode" => s.edit_tv_code(value, cx),
+                InputEvent::Submit if key == "tvCode" => s.submit_tv_code(cx),
                 InputEvent::Changed(_) if matches!(key, "name" | "server" | "days" | "tmdb") => {
                     s.pending = Some(cx.spawn(async move |view, cx| {
                         cx.background_executor()
@@ -268,22 +280,12 @@ impl Settings {
             follow,
             plugins: Default::default(),
             updates: Default::default(),
-            phone_status: String::new(),
+            remote: Default::default(),
             pairing: None,
             acquisition: None,
         }
     }
 
-    pub fn set_phone_status(&mut self, status: String, pairing: bool, cx: &mut Context<Self>) {
-        self.phone_status = status;
-        if !pairing {
-            self.pairing = None;
-        }
-        if let Ok(Some(phones)) = self.library.setting("phoneRemotePhones") {
-            self.values.insert("phoneRemotePhones", phones);
-        }
-        cx.notify();
-    }
     pub fn show_pairing(&mut self, link: String, cx: &mut Context<Self>) {
         match crate::phone::qr_png(&link) {
             Ok(bytes) => {
@@ -382,6 +384,7 @@ impl Settings {
         self.folders.manual = None;
         self.voice.stop();
         self.close_pairing(cx);
+        self.clear_tv_code(cx);
         cx.notify();
     }
     fn navigate(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
