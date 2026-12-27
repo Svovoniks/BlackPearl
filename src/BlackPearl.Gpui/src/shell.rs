@@ -284,7 +284,8 @@ impl Shell {
     fn shutdown(&mut self, cx: &mut Context<Self>) {
         // The background phone host reads the last saved level as it starts.
         self.player.update(cx, |player, _| player.flush_volume());
-        self.phone.close_window();
+        self.phone
+            .close_window(self.settings.read(cx).starting_installer());
         self.cancel_scan();
         self.save_playback(false, cx);
         self.playback = Default::default();

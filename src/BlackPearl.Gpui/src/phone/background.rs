@@ -130,11 +130,25 @@ impl Phone {
             }
         });
     }
-    pub fn close_window(&mut self) {
+    pub fn close_window(&mut self, installing_update: bool) {
+        #[cfg(windows)]
+        let suppress_host = installing_update || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+            // SAFETY: this system metric takes no pointers and reports the current session.
+            unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+        };
+        #[cfg(not(windows))]
+        let suppress_host = installing_update;
+        self.close_with(suppress_host, launch);
+    }
+    fn close_with(&mut self, suppress_host: bool, start: impl FnOnce(&[String]) -> Result<()>) {
         self.stop();
+        // Always relinquish this window's lock, even when setup needs
+        // every copy of the old executable to exit.
         if self.window.take().is_some_and(Window::last)
+            && !suppress_host
             && Policy::read(&self.library).is_ok_and(|p| p.needed(false))
-            && let Err(e) = launch(&["--phone-host".into()])
+            && let Err(e) = start(&["--phone-host".into()])
         {
             eprintln!("Cannot start phone host. {e}");
         }
@@ -364,6 +378,38 @@ mod tests {
         assert!(!Policy::read(&db)?.sign_in);
         Ok(())
     }
+    #[test]
+    fn closing_for_an_update_releases_the_last_window_without_starting_the_old_host() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = Library::open(dir.path())?;
+        let mut phone = Phone::new(db.clone(), dir.path().to_owned());
+        db.set_setting("phoneRemote", "on")?;
+        db.set_setting("phoneRemoteAtSignIn", "on")?;
+        let (tx, _) = ui::sync_channel(4);
+        let host = Host::load(db.clone(), dir.path().to_owned(), tx)?;
+        host.pair();
+        host.greet("pair", &host.code().unwrap(), "Fixture")?;
+        let lock = file(dir.path(), WINDOWS)?;
+        for updating in [true, false] {
+            let mut launches = 0;
+            phone.window = Some(Window::open(dir.path())?);
+            assert!(busy(&lock));
+            let mut record = |args: &[String]| {
+                assert_eq!(args, &["--phone-host"]);
+                launches += 1;
+                Ok(())
+            };
+            phone.close_with(updating, &mut record);
+            assert!(!busy(&lock));
+            // A late native close callback cannot hand off a second time.
+            phone.close_with(false, &mut record);
+            assert_eq!(launches, usize::from(!updating));
+            assert!(Policy::read(&db)?.needed(true));
+        }
+        Ok(())
+    }
+
     #[test]
     fn one_host_and_only_the_last_window_can_handoff() -> Result<()> {
         let dir = tempfile::tempdir()?;

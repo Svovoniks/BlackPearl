@@ -10,6 +10,7 @@ pub(super) struct Updates {
     busy: bool,
     available: Option<Update>,
     progress: Option<u8>,
+    starting_installer: bool,
     error: Option<String>,
     result: Option<String>,
     timer: Option<Task<()>>,
@@ -85,6 +86,10 @@ impl Settings {
         Some((&update.version, message, self.updates.progress))
     }
 
+    pub fn starting_installer(&self) -> bool {
+        self.updates.starting_installer
+    }
+
     pub fn answer_update(&mut self, install: bool, cx: &mut Context<Self>) {
         if self.updates.progress.is_some() || self.updates.busy {
             return;
@@ -122,7 +127,12 @@ impl Settings {
                 }
             }
             let result = download.await;
-            if view.upgrade().is_none() {
+            // Closing by any route during installer startup must leave the
+            // executable free. A cancelled download is still a normal close.
+            if view
+                .update(cx, |s, _| s.updates.starting_installer = result.is_ok())
+                .is_err()
+            {
                 return;
             }
             let install = cx
@@ -132,6 +142,7 @@ impl Settings {
             let _ = view.update(cx, |s, cx| match install {
                 Ok(()) => cx.emit(SettingsEvent::CloseForUpdate),
                 Err(e) => {
+                    s.updates.starting_installer = false;
                     s.updates.progress = None;
                     s.updates.error = Some(e.to_string());
                     cx.emit(SettingsEvent::UpdateChanged);
