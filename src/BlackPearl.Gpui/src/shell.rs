@@ -160,6 +160,10 @@ impl Shell {
             p.set_theme(theme, cx);
         });
         cx.observe_window_activation(window, |s, w, cx| {
+            #[cfg(windows)]
+            if w.is_window_active() {
+                crate::theme::initialize_motion(cx);
+            }
             if !w.is_window_active() {
                 s.rooms.update(cx, |r, cx| r.voice_key(false, false, cx));
             }

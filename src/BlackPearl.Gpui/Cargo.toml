@@ -64,6 +64,7 @@ rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 debug = 0
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
 x11rb = "0.13"
 zbus = "5.19"
 rustix = { version = "1", features = ["fs"] }

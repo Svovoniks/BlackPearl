@@ -3,6 +3,54 @@ use gpui::{
     AnyView, App, Div, FontWeight, Hsla, Pixels, TextStyle, Window, div, prelude::*, px, rgb, svg,
 };
 
+// GPUI 0.3 leaves this preference unset on both desktop backends.
+#[cfg(windows)]
+pub fn initialize_motion(cx: &mut App) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animate = windows::core::BOOL::default();
+    // SAFETY: this action writes a BOOL to the supplied live output pointer.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut animate).cast()),
+            Default::default(),
+        )
+    };
+    if result.is_ok() {
+        cx.set_reduce_motion(!animate.as_bool());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn initialize_motion(cx: &mut App) {
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
+    use futures_util::StreamExt;
+    cx.spawn(async move |cx| {
+        let Ok(settings) = Settings::new().await else {
+            return;
+        };
+        let changes = settings.receive_reduced_motion_changed().await;
+        let reduced = match settings.reduced_motion().await {
+            Ok(value) => value == ReducedMotion::ReducedMotion,
+            // Older portals may only expose the desktop's animation setting.
+            Err(_) => settings
+                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .await
+                .is_ok_and(|enabled| !enabled),
+        };
+        cx.update(|cx| cx.set_reduce_motion(reduced));
+        if let Ok(mut changes) = changes {
+            while let Some(value) = changes.next().await {
+                cx.update(|cx| cx.set_reduce_motion(value == ReducedMotion::ReducedMotion));
+            }
+        }
+    })
+    .detach();
+}
+
 // Follow App.xaml in every environment with the reference families installed.
 // We do not redistribute Windows fonts. Noto and the SVGs below cover systems
 // where those families are absent.

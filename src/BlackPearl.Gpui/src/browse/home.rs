@@ -252,6 +252,12 @@ impl Home {
         });
         self.rows[row].truncate(7);
     }
+    // The folding face is only artwork. Actions always resolve the latest draw,
+    // including when another click arrives before GPUI has repainted.
+    fn current_pick<'a>(&self, db: &'a Catalog) -> Option<&'a Card> {
+        db.title(self.pick.as_deref()?)
+    }
+
     pub fn turn_card(&mut self, db: &Catalog, redraw: bool, reduced: bool) {
         let before = self.pick.clone();
         self.draw(db, redraw);
@@ -1045,12 +1051,15 @@ impl Browse {
             window.request_animation_frame();
         }
         let flip = Flip::at(elapsed);
-        let id = if flip.old_face {
-            self.home.flip.as_ref().and_then(|(_, id)| id.as_deref())
+        let pick = self.home.current_pick(&self.db);
+        let face = if flip.old_face {
+            self.home
+                .flip
+                .as_ref()
+                .and_then(|(_, id)| self.db.title(id.as_deref()?))
         } else {
-            self.home.pick.as_deref()
+            pick
         };
-        let pick = id.and_then(|id| self.db.title(id));
         let populated = !self.home.seen.is_empty() || !self.home.unseen.is_empty();
         let mut prompt = col().flex_1().min_w_0().child(
             serif("Can't decide?", 30., t.ink)
@@ -1114,8 +1123,15 @@ impl Browse {
                     .gap(px(9.))
                     .child(icon(0xf5b0, 12., t.accent))
                     .child("Play")
-                    .when_some(pick, |s, pick| {
-                        s.on_click(self.emit(self.play_pick(pick), cx))
+                    .when(pick.is_some(), |s| {
+                        s.on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(card) = this.home.current_pick(&this.db) {
+                                this.menu = None;
+                                cx.stop_propagation();
+                                cx.emit(this.play_pick(card));
+                                cx.notify();
+                            }
+                        }))
                     })
                     .when(pick.is_none(), |s| {
                         s.opacity(0.4).cursor(gpui::CursorStyle::Arrow)
@@ -1181,20 +1197,23 @@ impl Browse {
         }
         let mut title = String::new();
         let mut caption = String::new();
-        if let Some(c) = pick {
-            let main = c.main;
-            let m = &self.db.items[main];
+        if let Some(c) = face {
+            let m = &self.db.items[c.main];
             cards = cards.child(
                 div()
                     .id("picked")
-                    .cursor_pointer()
-                    .tab_stop(true)
+                    .when(pick.is_some(), |s| {
+                        s.cursor_pointer()
+                            .tab_stop(true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(card) = this.home.current_pick(&this.db) {
+                                    this.activate(card.main, Level::Title, cx);
+                                }
+                            }))
+                    })
                     .child(
                         self.frame(c.art.as_deref(), &c.title, 128., 190., false)
                             .w(px((128. * flip.face_width).max(1.))),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.activate(main, Level::Title, cx)),
                     ),
             );
             title = c.title.clone();
@@ -1494,5 +1513,47 @@ fn mystery_face_changes_only_on_edge_and_deck_returns_to_rest() {
     assert_eq!(
         (resting.face_width, resting.gather, resting.opacity),
         (1., 0., 1.)
+    );
+}
+
+#[test]
+fn mystery_play_follows_the_latest_draw_even_during_the_fold() {
+    let db = Catalog::new(
+        ["Red", "Blue"]
+            .map(|name| MediaItem {
+                id: name.into(),
+                path: format!("{name}.mp4"),
+                title: name.into(),
+                kind: "Movie".into(),
+                available: true,
+                ..Default::default()
+            })
+            .into(),
+    );
+    let mut home = Home {
+        fixed: true,
+        pick: Some("Red".into()),
+        ..Home::default()
+    };
+    home.collect_titles(&db);
+    let play_id = |home: &Home| {
+        home.current_pick(&db)
+            .map(|card| db.items[db.home_pick(card)].id.as_str())
+    };
+    assert_eq!(play_id(&home), Some("Red"));
+    home.turn_card(&db, true, false);
+    assert_eq!(home.flip.as_ref().unwrap().1.as_deref(), Some("Red"));
+    assert_eq!(play_id(&home), Some("Blue"));
+    home.choice[0] = 2; // No shows in this library.
+    home.turn_card(&db, false, false);
+    assert!(home.flip.is_some());
+    assert_eq!(play_id(&home), None);
+
+    home.choice[0] = 1;
+    home.turn_card(&db, false, true);
+    assert!(play_id(&home).is_some());
+    assert!(
+        home.flip.is_none(),
+        "Reduced motion must skip the card turn"
     );
 }

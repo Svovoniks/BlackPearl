@@ -329,6 +329,8 @@ fn run(mut options: Options) -> Result<()> {
     let outcome = startup.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         theme::initialize_fonts(cx);
+        #[cfg(any(windows, target_os = "linux"))]
+        theme::initialize_motion(cx);
         input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(850.)), cx);
         cx.on_window_closed(|cx, _| {
