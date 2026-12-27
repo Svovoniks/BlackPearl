@@ -363,7 +363,7 @@ public partial class MainWindow
         var addresses = remote?.Lan is { State: "listening", LoopbackOnly: false }
             ? PhoneRemoteProtocol.CachedLanAddresses() : Array.Empty<string>();
         var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, claimed = OpenFileHandoff.Claimed, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
-            addresses, tvUpdates = phones.Where(p => p.Television).Select(p => new { status = remote?.TvUpdateStatus(p.Id), version = remote?.ReportedTvVersion(p.Id) }), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
+            addresses, tvUpdates = phones.Where(p => p.Television).Select(p => new { status = remote?.TvUpdateStatus(p.Id), info = remote?.TvInfo(p.Id) }), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
         if (!force && key == phoneRemoteKey) return;
         phoneRemoteKey = key;
         PhoneRemoteContent.Content = PhoneRemotePanel(remote, phones, connected, addresses);
@@ -468,11 +468,11 @@ public partial class MainWindow
             var row = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
             var remove = new Button { Content = "Remove", VerticalAlignment = VerticalAlignment.Center };
             AutomationProperties.SetName(remove, "Remove " + phone.Name);
-            remove.Click += (_, _) =>
+            remove.Click += async (_, _) =>
             {
                 if (phoneRemote is { } live)
                 {
-                    try { live.Forget(phone.Id); }
+                    try { await Task.Run(() => live.Forget(phone.Id)); }
                     catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
                     { SetStatus("Could not remove the pairing. Check access to the local settings folder."); return; }
                 }
@@ -507,17 +507,19 @@ public partial class MainWindow
                         install.Click += (_, _) => remote.RequestTvInstall(phone.Id, available);
                         actions.Children.Add(install);
                     }
-                    if (info?.Local == true)
+                }
+                if (remote != null && info?.Local == true)
+                {
+                    var automatic = new CheckBox { Content = "Install TV updates automatically", IsChecked = info.Automatic, Margin = new(0, 8, 0, 4) };
+                    automatic.Click += async (_, _) =>
                     {
-                        var automatic = new CheckBox { Content = "Install TV updates automatically", IsChecked = info.Automatic, Margin = new(0, 8, 0, 4) };
-                        automatic.Click += (_, _) =>
-                        {
-                            try { remote.EnableTvUpdates(phone.Id, automatic.IsChecked == true); }
-                            catch { automatic.IsChecked = info.Automatic; SetStatus("Could not save the TV update setting."); }
-                        };
-                        texts.Children.Add(automatic);
-                        texts.Children.Add(Line("Updates wait for the TV library to be open and idle for 90 seconds.", size: 12.5));
-                    }
+                        automatic.IsEnabled = false;
+                        try { await remote.EnableTvUpdatesAsync(phone.Id, automatic.IsChecked == true); }
+                        catch { automatic.IsChecked = info.Automatic; SetStatus("Could not save the TV update setting."); }
+                        finally { automatic.IsEnabled = true; }
+                    };
+                    texts.Children.Add(automatic);
+                    texts.Children.Add(Line("Updates wait for the TV library to be open and idle for 90 seconds.", size: 12.5));
                 }
                 foreach (Button button in actions.Children) button.Margin = new Thickness(0, 6, 8, 0);
                 texts.Children.Add(actions);

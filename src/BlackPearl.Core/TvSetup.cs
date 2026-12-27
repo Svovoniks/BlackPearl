@@ -108,6 +108,36 @@ public sealed partial class PhoneRemoteHost
 {
     private readonly Dictionary<string, string> tvVersions = [], tvAvailable = [], installRequests = [];
     private readonly HashSet<string> checkRequests = [];
+    // Protect disk transactions separately. Never hold the session lock for DPAPI or TV file I/O.
+    private readonly object tvFiles = new();
+    private readonly Dictionary<string, bool> localAutomatic = [];
+    internal Task TvSettingsLoaded { get; }
+    private Task LoadTvSettings(string[] ids)
+    {
+        if (ids.Length == 0 || options.TvProtection == null || options.TvUpdateDirectory == null)
+            return Task.CompletedTask;
+        return Task.Run(() =>
+        {
+            foreach (var id in ids)
+            {
+                if (lifetime.IsCancellationRequested) return;
+                try
+                {
+                    lock (tvFiles)
+                    {
+                        var settings = LocalSettings(id);
+                        if (settings != null)
+                            lock (gate) localAutomatic[id] = settings.Automatic;
+                    }
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or JsonException)
+                {
+                    lock (gate) tvStatus[id] = "Could not read the local TV enrollment. Check the Windows account and profile.";
+                }
+            }
+            if (!lifetime.IsCancellationRequested) Changed?.Invoke();
+        });
+    }
     private ITvKeyProtection Protection => options.TvProtection ?? throw new TvSetupException("TV signing needs the Windows app.");
     private string TvFolder => options.TvUpdateDirectory ?? throw new TvSetupException("TV updates are unavailable.");
     private static byte[] Binding(string id) => SHA256.HashData(Encoding.UTF8.GetBytes("BlackPearl TV profile v1 " + id));
@@ -148,29 +178,30 @@ public sealed partial class PhoneRemoteHost
         SaveFile(LocalPath(id), Protection.Protect(JsonSerializer.SerializeToUtf8Bytes(settings), Binding("paired-" + id)));
         lock (gate)
         {
+            localAutomatic[id] = settings.Automatic;
             nextCheck.Remove(id); checkRequests.Remove(id); installRequests.Remove(id); tvAvailable.Remove(id);
         }
         StatusForTv(id, settings.Automatic ? "Automatic TV updates on. Waiting for the TV library to be idle." : "Automatic TV updates off.");
     }
 
-    public string? ReportedTvVersion(string id) { lock (gate) return tvVersions.GetValueOrDefault(id); }
-
     public TvUpdateView TvInfo(string id)
-    {
-        TvLocalSettings? local = null;
-        try { local = LocalSettings(id); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or JsonException) { }
-        lock (gate) return new(tvVersions.GetValueOrDefault(id), tvAvailable.GetValueOrDefault(id), local?.Automatic == true, local != null);
-    }
-
-    public void EnableTvUpdates(string id, bool enabled)
     {
         lock (gate)
         {
+            bool local = localAutomatic.TryGetValue(id, out var automatic);
+            return new(tvVersions.GetValueOrDefault(id), tvAvailable.GetValueOrDefault(id), automatic, local);
+        }
+    }
+
+    public Task EnableTvUpdatesAsync(string id, bool enabled) => Task.Run(() =>
+    {
+        lock (tvFiles)
+        {
+            lifetime.Token.ThrowIfCancellationRequested();
             var settings = LocalSettings(id) ?? throw new TvSetupException("Set up local signing for this TV first.");
             SaveSettings(id, settings with { Automatic = enabled });
         }
-    }
+    }, lifetime.Token);
 
     public void RequestTvInstall(string id, string version)
     {
@@ -212,7 +243,7 @@ public sealed partial class PhoneRemoteHost
             var protectedProfile = profile.Protect(Protection, Binding(target.DeviceId));
             if (pairedId != null)
             {
-                lock (gate)
+                lock (tvFiles)
                 {
                     if (ConnectedTvAddress(pairedId) != target.Address) throw new TvSetupException("Reconnect the paired TV first.");
                     var previous = LocalSettings(pairedId);

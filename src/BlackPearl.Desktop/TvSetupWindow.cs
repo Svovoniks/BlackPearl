@@ -32,6 +32,7 @@ internal sealed class TvSetupWindow : Window
 
     internal TvSetupWindow(PhoneRemoteHost host, string pc, int port, string? paired = null)
     {
+        SetResourceReference(StyleProperty, typeof(Window));
         this.host = host;
         this.pc = pc;
         this.port = port;
@@ -53,7 +54,7 @@ internal sealed class TvSetupWindow : Window
         root.Children.Add(close);
         scroll.Content = root;
         Content = scroll;
-        Closed += (_, _) => { lifetime.Cancel(); host.Paired -= Paired; };
+        Closed += (_, _) => { lifetime.Cancel(); host.Paired -= Paired; installed = null; signing = null; page.Children.Clear(); };
         Start();
     }
 
@@ -158,6 +159,7 @@ internal sealed class TvSetupWindow : Window
         try { saved = await Task.Run(() => host.SavedProfile(target), ct); }
         catch (Exception e) when (e is TvSetupException or CryptographicException or InvalidDataException or IOException)
         { note = "The saved signing profile needs renewal. "; }
+        if (ct.IsCancellationRequested) return;
         if (saved != null) Confirm(target, saved);
         else Import(target, note);
     });
@@ -205,6 +207,7 @@ internal sealed class TvSetupWindow : Window
                     }
                     return TvSigningProfile.Import(device.DeviceId, Read(a), first, Read(d), second);
                 }, ct);
+                if (ct.IsCancellationRequested) return;
                 Confirm(device, profile);
             });
         }), ("Back", Start));
@@ -219,6 +222,7 @@ internal sealed class TvSetupWindow : Window
         Actions((paired == null ? "Install on TV" : "Save profile", () => Run(paired == null ? "Verifying, signing and installing…" : "Saving the profile…", async ct =>
         {
             await Task.Run(() => host.ConfigureLocalTv(target, profile, paired, ct), ct);
+            if (ct.IsCancellationRequested) return;
             if (paired == null) Pair(target, profile);
             else Close();
         })), ("Import another profile", () => Import(target)), ("Back up keys", () => Backup(target, profile)), ("Back", Start));
@@ -239,6 +243,7 @@ internal sealed class TvSetupWindow : Window
             Run("Saving encrypted backup…", async ct =>
             {
                 await Task.Run(() => profile.BackUp(folder.FolderName, value), ct);
+                if (ct.IsCancellationRequested) return;
                 Confirm(device, profile);
                 status.Text = "Backup saved in a new BlackPearl-TV folder.";
             });
@@ -249,6 +254,7 @@ internal sealed class TvSetupWindow : Window
     private TvSigningProfile? signing;
     private void Pair(TvDeviceInfo device, TvSigningProfile profile)
     {
+        if (lifetime.IsCancellationRequested) return;
         installed = device; signing = profile;
         host.Paired += Paired;
         Heading("4   Pair your TV", "The installer reported success. Open BlackPearl on the TV. Enter the address below and choose Show pairing code.");
@@ -270,7 +276,9 @@ internal sealed class TvSetupWindow : Window
             Heading("TV paired", "Save the signing profile to check for TV updates from this PC. You can turn on automatic updates later under Paired phones and TVs.");
             Actions(("Save for updates", () => Run("Saving…", async ct =>
             {
-                await Task.Run(() => host.ConfigureLocalTv(installed, signing, device.Id, ct), ct);
+                var target = installed; var profile = signing;
+                await Task.Run(() => host.ConfigureLocalTv(target, profile, device.Id, ct), ct);
+                if (ct.IsCancellationRequested) return;
                 Close();
             })));
         });

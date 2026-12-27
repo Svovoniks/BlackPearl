@@ -157,12 +157,7 @@ public sealed partial class PhoneRemoteHost
         }
         if (changed) Changed?.Invoke();
         if (!report.TryGetProperty("idle", out var idle) || idle.ValueKind != JsonValueKind.True) return;
-        lock (gate)
-        {
-            if (Environment.TickCount64 < nextCheck.GetValueOrDefault(id) || !updateSlot.Wait(0)) return;
-            nextCheck[id] = Environment.TickCount64 + 10 * 60_000;
-        }
-        _ = Task.Run(async () =>
+        _ = ScheduleTvCheck(id, async () =>
         {
             try { await UpdateTelevision(s, current, lifetime.Token); }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -181,12 +176,36 @@ public sealed partial class PhoneRemoteHost
                 StatusForTv(id, message);
                 SendMessage(s, new { type = "tv-update-error", message });
             }
+        });
+    }
+
+    internal Task? ScheduleTvCheck(string id, Func<Task> update)
+    {
+        lock (gate)
+        {
+            if (Environment.TickCount64 < nextCheck.GetValueOrDefault(id) || !updateSlot.Wait(0)) return null;
+            nextCheck[id] = Environment.TickCount64 + 10 * 60_000;
+        }
+        return Task.Run(async () =>
+        {
+            try { await update(); }
             finally
             {
                 lock (gate) preparing = null;
                 updateSlot.Release();
             }
         });
+    }
+
+    internal async Task<bool> WaitForTvReady(string id, Task ready, Func<bool> stillPaired, CancellationToken ct)
+    {
+        var response = await Task.WhenAny(ready, Task.Delay(5000, ct));
+        ct.ThrowIfCancellationRequested();
+        if (response == ready && stillPaired()) return true;
+        // Idle heartbeats alone must not trigger repeated downloads and signing.
+        // Keep the scheduled cooldown until an explicit check or install.
+        StatusForTv(id, "Update deferred until the TV is idle.");
+        return false;
     }
 
     private void StatusForTv(string id, string message)
@@ -285,14 +304,7 @@ public sealed partial class PhoneRemoteHost
             var prepare = new TvPreparation(s, PhoneRemoteProtocol.NewHex(16), new(TaskCreationOptions.RunContinuationsAsynchronously));
             lock (gate) preparing = prepare;
             SendMessage(s, new { type = "tv-prepare", nonce = prepare.Nonce });
-            var response = await Task.WhenAny(prepare.Ready.Task, Task.Delay(5000, ct));
-            ct.ThrowIfCancellationRequested();
-            if (response != prepare.Ready.Task || !StillPaired())
-            {
-                lock (gate) nextCheck.Remove(id);
-                StatusForTv(id, "Update deferred until the TV is idle.");
-                return false;
-            }
+            if (!await WaitForTvReady(id, prepare.Ready.Task, StillPaired, ct)) return false;
             StatusForTv(id, $"Installing {offer.Version} on the TV.");
             return StillPaired();
         }

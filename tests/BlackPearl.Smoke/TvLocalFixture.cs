@@ -9,6 +9,7 @@ internal static class TvLocalFixture
 {
     private sealed class FixtureProtection : ITvKeyProtection
     {
+        public int Reads;
         private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
         public byte[] Protect(byte[] data, byte[] binding)
         {
@@ -20,6 +21,7 @@ internal static class TvLocalFixture
         }
         public byte[] Unprotect(byte[] data, byte[] binding)
         {
+            Interlocked.Increment(ref Reads);
             var buffer = new byte[data.Length - 28];
             using var aes = new AesGcm(key, 16);
             aes.Decrypt(data.AsSpan(0, 12), data.AsSpan(28), data.AsSpan(12, 16), buffer, binding);
@@ -27,8 +29,57 @@ internal static class TvLocalFixture
         }
     }
 
+    private sealed class Store(PairedPhone tv) : IPairedPhoneStore
+    {
+        public IReadOnlyList<PairedPhone> Load() => [tv];
+        public void Save(IReadOnlyList<PairedPhone> phones) { }
+    }
+
+    private static async Task CheckSettings(Action<bool, string> check)
+    {
+        var temp = Directory.CreateTempSubdirectory("tv-settings-");
+        try
+        {
+            var tv = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Display", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, true);
+            var id = tv.Id;
+            var vault = new FixtureProtection();
+            var enrollment = new TvLocalSettings("192.168.1.25", "SAMPLEDISPLAY", "fixture", false);
+            var binding = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("BlackPearl TV profile v1 paired-" + id));
+            File.WriteAllBytes(Path.Combine(temp.FullName, id + ".local"), vault.Protect(JsonSerializer.SerializeToUtf8Bytes(enrollment), binding));
+            using var remote = new PhoneRemoteHost(new()
+            {
+                Store = new Store(tv), HostKey = PersistentRooms.NewKey(), Server = "http://127.0.0.1:1", PcName = "Test", AppVersion = "1.0.0",
+                TvUpdateDirectory = temp.FullName, TvProtection = vault
+            });
+            await remote.TvSettingsLoaded;
+            check(Enumerable.Range(0, 5).All(_ => remote.TvInfo(id) is { Local: true, Automatic: false }) && vault.Reads == 1,
+                "repeated Profile renders use the enrollment snapshot without disk reads or unprotect calls");
+            await remote.EnableTvUpdatesAsync(id, true);
+            check(remote.TvInfo(id).Automatic && vault.Reads == 2, "automatic update preference refreshes the snapshot after saving");
+            await remote.EnableTvUpdatesAsync(id, false);
+            check(!remote.TvInfo(id).Automatic, "automatic updates can be turned off while offline");
+
+            int attempts = 0;
+            var missingAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await remote.ScheduleTvCheck(id, async () =>
+            {
+                attempts++;
+                check(!await remote.WaitForTvReady(id, missingAck.Task, () => true, default), "missing tv-ready defers installation");
+            })!;
+            Task Count() { attempts++; return Task.CompletedTask; }
+            for (int i = 0; i < 5; i++)
+                if (remote.ScheduleTvCheck(id, Count) is { } repeat) await repeat;
+            check(attempts == 1, "repeated idle reports after a readiness timeout retain the download cooldown");
+            remote.CheckTvUpdate(id);
+            await remote.ScheduleTvCheck(id, Count)!;
+            check(attempts == 2, "an explicit check can bypass a deferred update cooldown");
+        }
+        finally { temp.Delete(true); }
+    }
+
     internal static async Task Run(Action<bool, string> check)
     {
+        await CheckSettings(check);
         const string samsungId = "2.0#SAMPLE1234567";
         check(TvSetup.ParseDeviceId("duid: 2.0#sample1234567\r\ncmd_ret:0\r\n") == samsungId, "Samsung device ID is distinct from the pairing code");
         using var ca = RSA.Create(2048);

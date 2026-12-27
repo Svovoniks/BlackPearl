@@ -400,6 +400,7 @@ public sealed partial class PhoneRemoteHost : IDisposable
     {
         this.options = options;
         phones = options.Store.Load().ToList();
+        TvSettingsLoaded = LoadTvSettings(phones.Where(p => p.Television).Select(p => p.Id).ToArray());
         PcId = PhoneRemoteProtocol.PcId(options.HostKey);
         if (options.Lan is { } lanOptions) { lan = new PhoneLanListener(this, lanOptions); lan.Changed += () => Changed?.Invoke(); }
     }
@@ -483,18 +484,22 @@ public sealed partial class PhoneRemoteHost : IDisposable
     public void Forget(string phoneId)
     {
         PhoneRemoteSession? open;
-        lock (gate)
+        lock (tvFiles)
         {
-            if (options.TvUpdateDirectory != null && PhoneRemoteProtocol.IsHex(phoneId, 32) && phones.Any(p => p.Id == phoneId && p.Television))
+            bool television;
+            lock (gate) television = phones.Any(p => p.Id == phoneId && p.Television);
+            if (television && options.TvUpdateDirectory != null && PhoneRemoteProtocol.IsHex(phoneId, 32) &&
+                File.Exists(LocalPath(phoneId))) File.Delete(LocalPath(phoneId));
+            lock (gate)
             {
-                if (File.Exists(LocalPath(phoneId))) File.Delete(LocalPath(phoneId));
+                localAutomatic.Remove(phoneId);
                 checkRequests.Remove(phoneId); installRequests.Remove(phoneId); tvVersions.Remove(phoneId);
                 tvAvailable.Remove(phoneId); tvStatus.Remove(phoneId); nextCheck.Remove(phoneId);
+                if (phones.RemoveAll(p => p.Id == phoneId) == 0) return;
+                options.Store.Save(phones);
+                if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;
+                sessions.Remove(phoneId, out open);
             }
-            if (phones.RemoveAll(p => p.Id == phoneId) == 0) return;
-            options.Store.Save(phones);
-            if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;
-            sessions.Remove(phoneId, out open);
         }
         if (open is not null) { Close(open, "removed"); Disconnected?.Invoke(open); }
         Changed?.Invoke();

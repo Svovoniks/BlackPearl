@@ -655,6 +655,7 @@ static class Program
         await CheckCategoryBar(window, check);
         await CheckThreadSelectors(window, check);
         CheckResourceLookups(window, check);
+        CheckTvSetupTheme(store, check);
         CheckButtonFocusRings(check);
         await CheckThreadBarReleased(window, check);
         await CheckShortRail(window, check);
@@ -742,6 +743,29 @@ static class Program
         for (var i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); await Dispatcher.Yield(DispatcherPriority.Background); }
         check(!shown.IsAlive && !never.IsAlive, $"a closed or never-shown thread selector is collected (closed one {(shown.IsAlive ? "kept" : "collected")}, never-shown one {(never.IsAlive ? "kept" : "collected")})");
     }
+    private static void CheckTvSetupTheme(LibraryStore store, Action<bool, string> check)
+    {
+        using var host = new PhoneRemoteHost(new()
+        {
+            Server = "http://127.0.0.1:1", PcName = "Test", HostKey = PersistentRooms.NewKey(), AppVersion = "1.0.0",
+            Store = new LibraryPhoneStore(store), TvUpdateDirectory = null
+        });
+        var dialog = new TvSetupWindow(host, "192.168.1.24", 47830);
+        try
+        {
+            var resources = Application.Current.Resources;
+            var content = (System.Windows.Controls.ScrollViewer)dialog.Content;
+            var root = (System.Windows.Controls.StackPanel)content.Content;
+            var card = (Stone)root.Children[0];
+            var panel = (System.Windows.Controls.StackPanel)card.Child;
+            var title = (System.Windows.Controls.TextBlock)panel.Children[0];
+            check(dialog.Style == resources[typeof(Window)] && dialog.Background == resources["Canvas"] &&
+                dialog.Foreground == resources["Ink"] && title.Foreground == resources["Ink"] &&
+                card.Background == resources["Surface"], "Samsung TV setup inherits the application window, text and card colors");
+        }
+        finally { dialog.Close(); }
+    }
+
     // Every style or brush the code looks up by name exists. Such a lookup fails silently, so a style removed or renamed in XAML
     // would leave a control the code builds unstyled, as the Downloads choice once was.
     private static void CheckResourceLookups(MainWindow window, Action<bool, string> check)
