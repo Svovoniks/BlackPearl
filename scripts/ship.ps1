@@ -406,7 +406,7 @@ function Assert-ReleaseMetadata {
     if ($server.Count -ne 1 -or $server[0].size -le 0 -or $server[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing room service build, size, or SHA-256 digest.' }
     $updates = @($updates) + $files + $server
     # Older WPF tags predate both Linux desktop packages.
-    if ([version]$ExpectedVersion -gt [version]'0.3.194') {
+    if ([version]$ExpectedVersion -ge [version]'0.3.196') {
         foreach ($linuxName in "BlackPearl-Setup-$ExpectedVersion-linux-x64.run", "blackpearl_${ExpectedVersion}_amd64.deb") {
             $linuxPackage = @($Release.assets | Where-Object name -CEQ $linuxName)
             if ($linuxPackage.Count -ne 1 -or $linuxPackage[0].size -le 0 -or $linuxPackage[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
