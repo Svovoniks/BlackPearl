@@ -65,6 +65,7 @@ public partial class MainWindow
         {
             Server = server, HostKey = hostKey, PcName = PcName, Store = new LibraryPhoneStore(library), CanStart = PhonesCanStart, Features = PhoneFeatures,
             AppVersion = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
+            TvProtection = new WindowsTvProtection(),
             // The phone host hands the port over as it ends, once this window has taken the phones over.
             Lan = PhoneRemoteSettings.Lan(library, () => PhoneHost.Running),
         });
@@ -362,7 +363,7 @@ public partial class MainWindow
         var addresses = remote?.Lan is { State: "listening", LoopbackOnly: false }
             ? PhoneRemoteProtocol.CachedLanAddresses() : Array.Empty<string>();
         var key = Wire.Serialize(new { enabled = PhoneRemoteEnabled, claimed = OpenFileHandoff.Claimed, canStart = PhonesCanStart, status = remote?.Status, ready = remote?.ServerReady, phones, connected, server = SavedServerAddress,
-            addresses, tvUpdates = phones.Where(p => p.Television).Select(p => remote?.TvUpdateStatus(p.Id)), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
+            addresses, tvUpdates = phones.Where(p => p.Television).Select(p => new { status = remote?.TvUpdateStatus(p.Id), version = remote?.ReportedTvVersion(p.Id) }), lan = remote?.Lan, firewall = phoneFirewall is { } wall ? $"{wall.Verdict}|{wall.ProfileType}|{wall.Network}|{string.Join(",", wall.OtherFirewalls)}" : null });
         if (!force && key == phoneRemoteKey) return;
         phoneRemoteKey = key;
         PhoneRemoteContent.Content = PhoneRemotePanel(remote, phones, connected, addresses);
@@ -429,6 +430,11 @@ public partial class MainWindow
         if (remote?.Lan is { State: "listening", LoopbackOnly: false, Port: { } port } && address != null)
         {
             var tv = Card("Samsung TV");
+            var add = new Button { Content = "Add Samsung TV", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 4, 0, 12) };
+            add.SetResourceReference(StyleProperty, "Primary");
+            add.Click += (_, _) => new TvSetupWindow(remote, address, port) { Owner = this }.ShowDialog();
+            tv.Children.Add(Line("Install BlackPearl on a TV at home using your Samsung signing profile."));
+            tv.Children.Add(add);
             tv.Children.Add(Line($"Open BlackPearl on the TV and enter {address}:{port}. Scan the TV code in Mobile → Play on → Pair a TV, or enter the code below."));
             var code = new TextBox { MaxLength = 48, Margin = new Thickness(0, 8, 0, 8) };
             AutomationProperties.SetName(code, "TV pairing code");
@@ -451,8 +457,12 @@ public partial class MainWindow
                 ? "This build listens only on this PC. Enable home-network access to pair a TV."
                 : "Connect the PC to a private home network and wait for the phone remote to start listening to pair a TV."));
         }
+        else
+        {
+            Card("Samsung TV").Children.Add(Line("Enable Phone remote above to install or pair a Samsung TV on this network."));
+        }
         var list = Card("Paired phones and TVs");
-        if (phones.Count == 0) list.Children.Add(Line("No phones yet. Choose Pair a phone and scan the code with BlackPearl Mobile."));
+        if (phones.Count == 0) list.Children.Add(Line("No devices paired yet. Choose Pair a phone or Add Samsung TV to get started."));
         foreach (var phone in phones.OrderByDescending(p => p.LastSeen))
         {
             var row = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
@@ -460,7 +470,12 @@ public partial class MainWindow
             AutomationProperties.SetName(remove, "Remove " + phone.Name);
             remove.Click += (_, _) =>
             {
-                if (phoneRemote is { } live) live.Forget(phone.Id);
+                if (phoneRemote is { } live)
+                {
+                    try { live.Forget(phone.Id); }
+                    catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
+                    { SetStatus("Could not remove the pairing. Check access to the local settings folder."); return; }
+                }
                 else { var store = new LibraryPhoneStore(library); store.Save(store.Load().Where(p => p.Id != phone.Id).ToArray()); }
                 RenderPhoneRemote(force: true);
             };
@@ -471,6 +486,8 @@ public partial class MainWindow
             texts.Children.Add(Line(link.PhoneId is not null ? (link.Relayed ? "Connected through the relay" : "Connected") : "Last used " + When(phone.LastSeen), size: 12.5));
             if (phone.Television)
             {
+                var info = remote?.TvInfo(phone.Id);
+                if (info?.Version != null) texts.Children.Add(Line("TV app " + info.Version, size: 12.5));
                 var copyId = new Button { Content = "Copy TV update ID", HorizontalAlignment = HorizontalAlignment.Left };
                 copyId.Click += (_, _) => { try { Clipboard.SetText(phone.Id); } catch (System.Runtime.InteropServices.COMException) { SetStatus("Clipboard busy. Try again."); } };
                 var actions = new WrapPanel();
@@ -478,6 +495,31 @@ public partial class MainWindow
                 var check = new Button { Content = "Check for TV update", IsEnabled = remote != null };
                 check.Click += (_, _) => { remote?.CheckTvUpdate(phone.Id); RenderPhoneRemote(force: true); };
                 actions.Children.Add(check);
+                if (remote != null && address != null && remote.Lan is { Port: { } tvPort })
+                {
+                    var manage = new Button { Content = "Manage TV", HorizontalAlignment = HorizontalAlignment.Left };
+                    manage.Click += (_, _) => new TvSetupWindow(remote, address, tvPort, phone.Id) { Owner = this }.ShowDialog();
+                    actions.Children.Add(manage);
+                    if (info?.Available is string available && !info.Automatic)
+                    {
+                        var install = new Button { Content = "Install " + available };
+                        install.SetResourceReference(StyleProperty, "Primary");
+                        install.Click += (_, _) => remote.RequestTvInstall(phone.Id, available);
+                        actions.Children.Add(install);
+                    }
+                    if (info?.Local == true)
+                    {
+                        var automatic = new CheckBox { Content = "Install TV updates automatically", IsChecked = info.Automatic, Margin = new(0, 8, 0, 4) };
+                        automatic.Click += (_, _) =>
+                        {
+                            try { remote.EnableTvUpdates(phone.Id, automatic.IsChecked == true); }
+                            catch { automatic.IsChecked = info.Automatic; SetStatus("Could not save the TV update setting."); }
+                        };
+                        texts.Children.Add(automatic);
+                        texts.Children.Add(Line("Updates wait for the TV library to be open and idle for 90 seconds.", size: 12.5));
+                    }
+                }
+                foreach (Button button in actions.Children) button.Margin = new Thickness(0, 6, 8, 0);
                 texts.Children.Add(actions);
                 if (remote?.TvUpdateStatus(phone.Id) is string updateText) texts.Children.Add(Line(updateText, size: 12.5));
             }

@@ -11,14 +11,15 @@ internal sealed class TvUpdateFeed(HttpClient http, Uri feed)
     internal const string Latest = Releases + "latest/download/manifest.json";
     internal const string Previous = "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json";
     private const string Tagged = Releases + "download/v";
-    private const string Manifest = "/manifest.json";
+    internal const string Portable = Releases + "latest/download/portable.json";
+    private string Manifest => feed.AbsoluteUri == Portable ? "/portable.json" : "/manifest.json";
     // Numeric repository ID in GitHub's release asset URLs.
     private const string AssetPrefix = "/github-production-release-asset/1512847295/";
-    private bool GitHub => feed.AbsoluteUri is Latest or Previous;
+    private bool GitHub => feed.AbsoluteUri is Latest or Previous or Portable;
 
     public async Task<TvRelease> Offer(string publicKey, string channel, string host, CancellationToken ct)
     {
-        var (metadata, tag) = await Read(GitHub ? new Uri(Latest) : feed, 65536, ct);
+        var (metadata, tag) = await Read(feed.AbsoluteUri == Previous ? new Uri(Latest) : feed, 65536, ct);
         var offer = TvRelease.Verify(metadata, publicKey, channel, host);
         if (tag != null && tag != offer.Version) throw new InvalidDataException("Release tag and TV version differ.");
         return offer;
@@ -54,7 +55,7 @@ internal sealed class TvUpdateFeed(HttpClient http, Uri feed)
                 var next = response.Headers.Location;
                 if (next is not { IsAbsoluteUri: true, Scheme: "https", IsDefaultPort: true, UserInfo: "", Fragment: "" })
                     throw new InvalidDataException("Invalid release redirect.");
-                if (path.AbsoluteUri == Latest && next.AbsoluteUri.StartsWith(Tagged, StringComparison.Ordinal) &&
+                if (path.AbsoluteUri is Latest or Portable && next.AbsoluteUri.StartsWith(Tagged, StringComparison.Ordinal) &&
                     next.AbsoluteUri.EndsWith(Manifest, StringComparison.Ordinal))
                 {
                     tag = TvRelease.ParseVersion(next.AbsoluteUri[Tagged.Length..^Manifest.Length]).ToString(3);

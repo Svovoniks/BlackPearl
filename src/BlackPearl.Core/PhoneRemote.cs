@@ -166,6 +166,7 @@ public sealed class PhoneRemoteOptions
     public required string PcName { get; init; }
     public required string AppVersion { get; init; }
     public required IPairedPhoneStore Store { get; init; }
+    public ITvKeyProtection? TvProtection { get; init; }
     public string? TvUpdateDirectory { get; init; } = OperatingSystem.IsWindows()
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlackPearlTV") : null;
     // Whether paired phones may start videos and change queues on their own; sent in welcome.
@@ -484,6 +485,12 @@ public sealed partial class PhoneRemoteHost : IDisposable
         PhoneRemoteSession? open;
         lock (gate)
         {
+            if (options.TvUpdateDirectory != null && PhoneRemoteProtocol.IsHex(phoneId, 32) && phones.Any(p => p.Id == phoneId && p.Television))
+            {
+                if (File.Exists(LocalPath(phoneId))) File.Delete(LocalPath(phoneId));
+                checkRequests.Remove(phoneId); installRequests.Remove(phoneId); tvVersions.Remove(phoneId);
+                tvAvailable.Remove(phoneId); tvStatus.Remove(phoneId); nextCheck.Remove(phoneId);
+            }
             if (phones.RemoveAll(p => p.Id == phoneId) == 0) return;
             options.Store.Save(phones);
             if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;

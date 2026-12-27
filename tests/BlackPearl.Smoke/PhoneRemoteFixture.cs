@@ -51,6 +51,7 @@ static class PhoneRemoteFixture
         await HostlessRoomFixture.WithServer(sdk, serverDll, directory, "phone-remote", async url => { await Exercise(url, check); await PhoneHostFixture.Run(url, directory, check); await PhoneLanFixture.Replays(url, check); });
         await OtherServers(check);
         await TvReleaseFixture.Run(check);
+        await TvLocalFixture.Run(check);
         await PhoneLanFixture.Television(check);
         await PhoneLanFixture.Run(check);
         await PhoneLanFixture.Concurrent(check);
