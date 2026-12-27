@@ -22,16 +22,25 @@ fn signed(text: &str) -> Vec<u8> {
 #[test]
 fn tv_release_verifies_the_signed_bytes_key_and_host() {
     let manifest = signed(PAYLOAD);
-    let mut offer = Release::verify(&manifest, KEY, "private", "0.3.195").unwrap();
+    let mut offer = Release::verify(&manifest, None, KEY, "private", "0.3.195").unwrap();
     assert_eq!(offer.version, "1.2.3");
-    assert!(Release::verify(&manifest, KEY, "other", "0.3.195").is_err());
-    assert!(Release::verify(&manifest, KEY, "private", "0.3.194").is_err());
-    assert!(Release::verify(&signed(&format!("{PAYLOAD} ")), KEY, "private", "0.3.195").is_err());
+    assert!(Release::verify(&manifest, None, KEY, "other", "0.3.195").is_err());
+    assert!(Release::verify(&manifest, None, KEY, "private", "0.3.194").is_err());
+    assert!(
+        Release::verify(
+            &signed(&format!("{PAYLOAD} ")),
+            None,
+            KEY,
+            "private",
+            "0.3.195"
+        )
+        .is_err()
+    );
     let mut key = pem::parse(KEY).unwrap();
     let mut bytes = key.contents().to_owned();
     bytes[100] ^= 1;
     key = pem::Pem::new(key.tag(), bytes);
-    assert!(Release::verify(&manifest, &pem::encode(&key), "private", "0.3.195").is_err());
+    assert!(Release::verify(&manifest, None, &pem::encode(&key), "private", "0.3.195").is_err());
     offer.expires = Utc::now();
     assert!(offer.validate("private", "0.3.195").is_err());
     offer.expires = Utc::now() + chrono::Duration::days(1);
@@ -154,7 +163,7 @@ SwIDAQAB
         "signature":"F+0AAFrqtE+Pja2rTMzqymf6K6FJCYIuxHLxhRShhNmL+0Dzgo49caicEihMmCfZV6+1B/1i1i31jsScqDovxlepClOG5mUmK3Hl520o8DI4ZlXZvAGTEUZRglEpPIBeMxvEnb3jPyh7/d/Qp3qpDexNn8KH/EVdyTERn9O4eg/WgpWlSyKjbMz0kajKaWDOGQurdqdR9uG7ujP4VxZcpqp9o6wxMz1TDYcBRPH/qkt0sgQIEYS8TSKkwiZ3MzzkchBz94eIVvAxFTxJ1YoIvmXJdxY6dE3ZyLFlbLYDG5Be0jBumCTN1vg9NQwIDDuNuRPXdWfaKiqpzr3+vnN7rQ=="
     })).unwrap();
     let blob = STANDARD.decode("rWEFrkWkwpyZSknvPYpYrO655dGRjN75RvqCO1tS5ajJiKGMJ74SvQbz0WAUdwYugvcrC8Ta+BUY/OVIMmSL1YqqXqwNpmBX8A3bzfJas5NYnCfW5/TD6OUiqJgERieK7Q7uDuTiAFYNwvNYwRJ+a6c/UTAqn6WABdlLMGvmcxcNE0oWhocUWq89y1xKfuaesrnIHO7QyQLDseuq83v0PDyVO7AqVUg9gvTzRUtPACeg9MXqwemqPxE8zrPMWr5Tc1lL63KqB6WN35JmQB7JhxYwo7BLWfJdMy9/bJ0NlOdOEK1fH3Focfl4WZCiu6zgDWQEGc7IH2++iZyOLp1NaaHzy/XP0TrKZOfEqgSiwkS7t/jvuHCoJDbCy+7Qm9Hw4TtpXwWQaXgT88f71wpbAArLGOy/LWsyvrrIcPFFP3wrzWmQAeyGLlNGePDfCcWdXora++D3gNPdfxcP6WIPRJS0iOZJ1wLXl+EaueuGZxspziF8dnpW5Ltd8jq8fhr6CZcANIFYA8BPxn+fafBmsTkPCWFbtEJOL3nTQGISpVEk/Uakd+X1OH9+TR6/78Ahf19WNIJCZ3tYYar7B/W32hLZn/Dnt2moCkqGM2upYMkaMhXqC4abt0Aq2wJUMDv20h6SELwqZlCnQjL48PGAahSzUfuhkD501tdhGUIi91+YbMg=").unwrap();
-    let mut offer = Release::verify(&manifest, FIXTURE_PEM, "private", "0.3.196").unwrap();
+    let mut offer = Release::verify(&manifest, None, FIXTURE_PEM, "private", "0.3.196").unwrap();
     let builtin = Transport::Builtin(Zeroizing::new([42; 32]));
     let sdk = Transport::Sdk {
         tizen: "tizen".into(),
@@ -210,8 +219,9 @@ async fn tv_feed_requires_local_file_or_https_and_limits_bytes() {
     let path = dir.path().join("feed");
     let feed = feed_url(Url::from_file_path(&path).unwrap().as_str()).unwrap();
     fs::write(path, [0, 1, 2, 3]).await.unwrap();
-    assert!(read_feed(feed.clone(), 3).await.is_err());
-    assert_eq!(read_feed(feed, 4).await.unwrap(), [0, 1, 2, 3]);
+    let feed = Feed::new(feed).unwrap();
+    assert!(feed.read(feed.0.clone(), 3).await.is_err());
+    assert_eq!(feed.read(feed.0.clone(), 4).await.unwrap().0, [0, 1, 2, 3]);
 }
 
 fn target(folder: &Path) -> Result<Update> {
@@ -357,4 +367,46 @@ fn tv_checks_serialize_throttle_and_require_explicit_sdk_success() {
     assert!(sdk_result(true, "Failed after connecting successfully", true).is_err());
     assert!(sdk_result(true, "Unsuccessfully installed", true).is_err());
     assert!(sdk_result(true, "Not successfully installed", true).is_err());
+}
+
+#[test]
+fn tv_github_feed_follows_only_the_pinned_release_path() {
+    let manifest = signed(PAYLOAD);
+    let verify = |tag| Release::verify(&manifest, Some(tag), KEY, "private", "0.3.197");
+    let offer = verify("1.2.3").unwrap();
+    assert!(verify("1.2.4").is_err());
+    let tagged = format!("{TAGGED}1.2.3/manifest.json");
+    let asset = format!("https://release-assets.githubusercontent.com{ASSETS}fixture?token=test");
+    for url in [LATEST, PREVIOUS] {
+        let feed = Feed::new(feed_url(url).unwrap()).unwrap();
+        assert_eq!(feed.0.as_str(), LATEST);
+        let (manifest, tag) = feed.redirect(&feed.0, &tagged).unwrap();
+        assert_eq!(tag.as_deref(), Some(offer.version.as_str()));
+        let (cdn, _) = feed.redirect(&manifest, &asset).unwrap();
+        assert!(feed.redirect(&cdn, &asset).is_err());
+        let widget = feed.package(&offer).unwrap();
+        assert_eq!(widget.as_str(), format!("{TAGGED}1.2.3/{}", offer.package));
+        assert_eq!(feed.redirect(&widget, &asset).unwrap().0, cdn);
+        assert!(feed.redirect(&widget, &tagged).is_err());
+        for bad in [
+            tagged.replace("1.2.3", "1.2"),
+            tagged.replace("manifest.json", "other.json"),
+            tagged.replace("BlackPearlTizen", "Other"),
+            asset.replace("1512847295", "123"),
+            asset.replace(".com/", ".com.example.org/"),
+            asset.replace(".com/", ".com:123/"),
+            asset.replace("https:", "http:"),
+            asset.replace("https://", "https://user@"),
+            format!("{asset}#fragment"),
+            "/elsewhere".to_owned(),
+        ] {
+            assert!(feed.redirect(&feed.0, &bad).is_err(), "{bad}");
+        }
+    }
+    let custom = Feed::new(feed_url("https://example.org/private/manifest.json").unwrap()).unwrap();
+    assert!(custom.redirect(&custom.0, &asset).is_err());
+    assert_eq!(
+        custom.package(&offer).unwrap().as_str(),
+        format!("https://example.org/private/{}", offer.package)
+    );
 }

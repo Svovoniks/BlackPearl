@@ -140,7 +140,13 @@ fn version(text: &str) -> Check<[i32; 3]> {
 }
 
 impl Release {
-    fn verify(bytes: &[u8], key: &str, channel: &str, host: &str) -> Check<Self> {
+    fn verify(
+        bytes: &[u8],
+        tag: Option<&str>,
+        key: &str,
+        channel: &str,
+        host: &str,
+    ) -> Check<Self> {
         let signed: Envelope = serde_json::from_slice(bytes).map_err(|_| REJECTED)?;
         let payload = STANDARD.decode(signed.payload).map_err(|_| REJECTED)?;
         let signature = STANDARD.decode(signed.signature).map_err(|_| REJECTED)?;
@@ -162,6 +168,9 @@ impl Release {
             .map_err(|_| REJECTED)?;
         let offer: Release = serde_json::from_slice(&payload).map_err(|_| REJECTED)?;
         offer.validate(channel, host)?;
+        if tag.is_some_and(|tag| tag != offer.version) {
+            return Err(REJECTED);
+        }
         Ok(offer)
     }
 
@@ -286,42 +295,112 @@ fn feed_url(text: &str) -> Check<Url> {
     Ok(url)
 }
 
-async fn read_feed(url: Url, limit: usize) -> Check<Vec<u8>> {
-    timeout(TIMEOUT, async {
-        let mut bytes = Vec::new();
-        if url.scheme() == "file" {
-            let path = url.to_file_path().map_err(|_| REJECTED)?;
-            fs::File::open(path)
-                .await
-                .map_err(|_| OFFLINE)?
-                .take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|_| OFFLINE)?;
-            if bytes.len() > limit {
-                return Err(REJECTED);
-            }
+// Enrollments used the raw URL before the TV switched to release assets.
+// Only these two exact feed URLs opt in to GitHub's release redirects.
+const LATEST: &str =
+    "https://github.com/Svovoniks/BlackPearlTizen/releases/latest/download/manifest.json";
+const PREVIOUS: &str =
+    "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json";
+const TAGGED: &str = "https://github.com/Svovoniks/BlackPearlTizen/releases/download/v";
+const ASSETS: &str = "/github-production-release-asset/1512847295/";
+
+struct Feed(Url);
+
+impl Feed {
+    fn new(url: Url) -> Check<Self> {
+        if url.as_str() == PREVIOUS {
+            Ok(Self(feed_url(LATEST)?))
         } else {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .https_only(true)
-                .build()
-                .map_err(|_| OFFLINE)?;
-            let mut response = client.get(url).send().await.map_err(|_| OFFLINE)?;
-            if !response.status().is_success() {
-                return Err(OFFLINE);
-            }
-            while let Some(chunk) = response.chunk().await.map_err(|_| OFFLINE)? {
-                if chunk.len() > limit - bytes.len() {
+            Ok(Self(url))
+        }
+    }
+
+    fn package(&self, offer: &Release) -> Check<Url> {
+        // A newer release can appear while the signed manifest is in flight.
+        if self.0.as_str() == LATEST {
+            feed_url(&format!("{TAGGED}{}/{}", offer.version, offer.package))
+        } else {
+            self.0.join(&offer.package).map_err(|_| REJECTED)
+        }
+    }
+
+    fn redirect(&self, from: &Url, location: &str) -> Check<(Url, Option<String>)> {
+        if self.0.as_str() != LATEST || from.host_str() != Some("github.com") {
+            return Err(REJECTED);
+        }
+        let next = feed_url(location)?;
+        if next.scheme() != "https" || next.port().is_some() {
+            return Err(REJECTED);
+        }
+        if from.as_str() == LATEST
+            && let Some(tag) = next
+                .as_str()
+                .strip_prefix(TAGGED)
+                .and_then(|path| path.strip_suffix("/manifest.json"))
+        {
+            version(tag)?;
+            let tag = tag.to_owned();
+            return Ok((next, Some(tag)));
+        }
+        if next.host_str() != Some("release-assets.githubusercontent.com")
+            || !next.path().starts_with(ASSETS)
+        {
+            return Err(REJECTED);
+        }
+        Ok((next, None))
+    }
+
+    async fn read(&self, mut url: Url, limit: usize) -> Check<(Vec<u8>, Option<String>)> {
+        timeout(TIMEOUT, async {
+            let mut bytes = Vec::new();
+            let mut tag = None;
+            if url.scheme() == "file" {
+                let path = url.to_file_path().map_err(|_| REJECTED)?;
+                fs::File::open(path)
+                    .await
+                    .map_err(|_| OFFLINE)?
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|_| OFFLINE)?;
+                if bytes.len() > limit {
                     return Err(REJECTED);
                 }
-                bytes.extend_from_slice(&chunk);
+            } else {
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .https_only(true)
+                    .build()
+                    .map_err(|_| OFFLINE)?;
+                let mut response = loop {
+                    let response = client.get(url.clone()).send().await.map_err(|_| OFFLINE)?;
+                    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                        break response;
+                    }
+                    let location = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|h| h.to_str().ok())
+                        .ok_or(REJECTED)?;
+                    let (next, release) = self.redirect(&url, location)?;
+                    tag = tag.or(release);
+                    url = next;
+                };
+                if !response.status().is_success() {
+                    return Err(OFFLINE);
+                }
+                while let Some(chunk) = response.chunk().await.map_err(|_| OFFLINE)? {
+                    if chunk.len() > limit - bytes.len() {
+                        return Err(REJECTED);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
             }
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| OFFLINE)?
+            Ok((bytes, tag))
+        })
+        .await
+        .map_err(|_| OFFLINE)?
+    }
 }
 
 #[derive(Default)]
@@ -553,9 +632,11 @@ impl Update {
             _ => (),
         }
         self.status(format!("TV confirmed {current}. Checking for updates…"));
-        let metadata = read_feed(feed.clone(), MANIFEST_LIMIT).await?;
+        let feed = Feed::new(feed)?;
+        let (metadata, tag) = feed.read(feed.0.clone(), MANIFEST_LIMIT).await?;
         let offer = Release::verify(
             &metadata,
+            tag.as_deref(),
             &enrollment.public_key,
             &enrollment.channel,
             crate::VERSION,
@@ -567,7 +648,7 @@ impl Update {
         }
         let limit = offer.download_limit(&transport)?;
         self.status(format!("Downloading TV version {}.", offer.version));
-        let download = read_feed(feed.join(&offer.package).map_err(|_| REJECTED)?, limit).await?;
+        let (download, _) = feed.read(feed.package(&offer)?, limit).await?;
         let (widget, installed, transport) = tokio::task::spawn_blocking(move || {
             let widget = offer.open_package(download, &transport)?;
             Ok::<_, &'static str>((widget, offer.version, transport))
