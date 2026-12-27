@@ -7,6 +7,9 @@ namespace BlackPearl.Core;
 // still authenticates the version, package name and decrypted widget.
 internal sealed class TvUpdateFeed(HttpClient http, Uri feed)
 {
+    internal static readonly HttpClient Downloads = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(60), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
+
     private const string Releases = "https://github.com/Svovoniks/BlackPearlTizen/releases/";
     internal const string Latest = Releases + "latest/download/manifest.json";
     internal const string Previous = "https://raw.githubusercontent.com/Svovoniks/BlackPearlTizen/tv-feed/manifest.json";

@@ -97,7 +97,7 @@ static class LanguageDetectionChecks
 
         Core.Initialize();
         using var engine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-        using var player = new MediaPlayer(engine);
+        using var player = new MediaPlayer(engine) { EnableHardwareDecoding = false };
         using var media = new Media(engine, path, FromType.FromPath);
         var window = new MainWindow();
         void Field(string name, object? value) => typeof(MainWindow).GetField(name, flags)!.SetValue(window, value);
@@ -163,7 +163,7 @@ static class LanguageDetectionChecks
         var speech = spoken.Count > 0 ? System.Globalization.CultureInfo.GetCultureInfo(spoken[0].Language).EnglishName : null;
 
         using var engine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-        using var player = new MediaPlayer(engine);
+        using var player = new MediaPlayer(engine) { EnableHardwareDecoding = false };
         var window = new MainWindow();
         void Field(string name, object? value) => typeof(MainWindow).GetField(name, flags)!.SetValue(window, value);
         T Get<T>(string name) => (T)typeof(MainWindow).GetField(name, flags)!.GetValue(window)!;
@@ -253,7 +253,7 @@ static class LanguageDetectionChecks
         var unnamed = Path.Combine(folder, "extra.srt"); File.WriteAllText(unnamed, Srt(Russian));
 
         using var engine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-        using var player = new MediaPlayer(engine);
+        using var player = new MediaPlayer(engine) { EnableHardwareDecoding = false };
         using var media = new Media(engine, path, FromType.FromPath);
         var window = new MainWindow();
         void Field(string name, object? value) => typeof(MainWindow).GetField(name, flags)!.SetValue(window, value);

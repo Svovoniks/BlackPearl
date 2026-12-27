@@ -42,7 +42,18 @@ static class ScratchLibrary
         // of the folder is replaced by the same form of the copy's. Only paths inside the source folder change: media files
         // elsewhere (M:\Shows) keep their real paths.
         static string Json(string path) => Wire.Serialize(path)[1..^1];
-        var forms = new[] { (source + "\\", destination + "\\"), (Json(source + "\\"), Json(destination + "\\")), ((source + "\\").Replace("\\", "\\\\"), (destination + "\\").Replace("\\", "\\\\")) }.Distinct().ToArray();
+        // TMDB field snapshots hold a JSON string inside the row's JSON. Both its
+        // current and original artwork paths must follow the copy, including when
+        // the inner and outer serializers escape non-ASCII characters differently.
+        static string EscapeSlashes(string path) => path.Replace("\\", "\\\\");
+        static string[] Forms(string path) =>
+        [
+            Json(Json(path)), EscapeSlashes(Json(path)), Json(EscapeSlashes(path)), EscapeSlashes(EscapeSlashes(path)),
+            Json(path), EscapeSlashes(path), path
+        ];
+        var forms = new[] { '\\', Path.DirectorySeparatorChar }.Distinct()
+            .SelectMany(separator => Forms(source + separator).Zip(Forms(destination + separator)))
+            .DistinctBy(pair => pair.First).ToArray();
         var rewritten = 0; var left = 0; string[] forgotten;
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = copy, Pooling = false }.ToString()))
         {

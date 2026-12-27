@@ -3,12 +3,13 @@
 # Run from a checkout that already has a Release build of BlackPearl.slnx.
 #   release-checks.ps1 -Lane all       every check on one machine (ship.ps1); the full smoke suite runs beside the rest
 #   release-checks.ps1 -Lane desktop   the update, TMDB and desktop suites (one CI runner)
+#   release-checks.ps1 -Lane linux     the cross-platform update suite, built without the Windows solution
 #   release-checks.ps1 -Lane smoke-1   the shipping script checks and the first half of the full smoke suite
 #   release-checks.ps1 -Lane smoke-2   the second half of the full smoke suite, with the metadata cache, shared library
 #                                      transport and room checks
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('all', 'desktop', 'smoke-1', 'smoke-2')][string]$Lane,
+    [Parameter(Mandatory)][ValidateSet('all', 'desktop', 'linux', 'smoke-1', 'smoke-2')][string]$Lane,
     [string]$Sdk = 'dotnet',
     # Receives the failing check's error, for the record ship.ps1 keeps.
     [string]$FailureFile = ''
@@ -64,6 +65,10 @@ $turn = Enter-ManualReleaseCheckTurn "BlackPearl release-checks.ps1 -Lane $Lane 
 try {
     switch ($Lane) {
         'desktop' { Invoke-MainDesktopSuite; Invoke-DesktopSuites }
+        'linux' {
+            Invoke-Check 'Build Linux update checks' $Sdk @('build', 'tests/BlackPearl.UpdateChecks', '-c', 'Release', '-p:RestoreLockedMode=true')
+            Invoke-Project 'Update safety checks' 'BlackPearl.UpdateChecks'
+        }
         'smoke-1' {
             Invoke-ShipScriptChecks
             Invoke-Project 'Full smoke suite, part 1 of 2' 'BlackPearl.Smoke' @((New-SmokeDirectory), '--part', '1')

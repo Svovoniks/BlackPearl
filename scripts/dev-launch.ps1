@@ -1,6 +1,7 @@
 #Requires -Version 7.0
 # Starts this checkout's latest development build the safe way (see AGENTS.md, "Relaunch after app changes").
 #   dev-launch.ps1                        close this checkout's running dev build and start the newest build on the usual library
+#   dev-launch.ps1 -Gpui                  launch the Rust preview with its own data directory
 #   dev-launch.ps1 -Scratch               copy the usual library first (scratch-library.ps1) and start on the copy
 #   dev-launch.ps1 -Data <folder>         start on another library folder
 #   dev-launch.ps1 -Arguments <file>      open a file, as a double-click would
@@ -14,6 +15,7 @@
 # - a dev build leaving its phone host (PhoneHost.cs) running on the library, or adding it to Windows sign-in.
 [CmdletBinding()]
 param(
+    [switch]$Gpui,
     [string]$Exe = '',
     [string]$Data = '',
     [switch]$Scratch,
@@ -36,6 +38,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if ($Gpui) {
+    & (Join-Path $PSScriptRoot 'dev-launch-gpui.ps1') -Root $root -Exe $Exe -Scratch:$Scratch -Data $Data -Arguments $Arguments -PhoneLan:$PhoneLan -Stop:$Stop -WaitSeconds $WaitSeconds
+    return
+}
 $programs = Join-Path $env:LOCALAPPDATA 'Programs'
 function Test-Under([string]$Path, [string]$Folder) {
     $Path -and $Path.StartsWith($Folder.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)

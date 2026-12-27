@@ -78,6 +78,17 @@ try {
     $serverBuild = [pscustomobject]@{ name='BlackPearl-Server-0.3.18-linux-x64.tar.gz'; size=10; digest="sha256:$('b' * 64)"; browser_download_url='https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.18/BlackPearl-Server-0.3.18-linux-x64.tar.gz' }
     $release = [pscustomobject]@{ tag_name='v0.3.18'; draft=$false; prerelease=$false; assets=@($asset, [pscustomobject]@{name='SHA256SUMS.txt';browser_download_url='https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.18/SHA256SUMS.txt'}, $fileList, $serverBuild) }
     $verified = Assert-ReleaseMetadata $release '0.3.18'
+    $wpf = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.198') | ConvertFrom-Json
+    Check ((Assert-ReleaseMetadata $wpf '0.3.198').Updates.Count -eq 2) 'the last WPF release has no Linux desktop packages'
+    $desktop = ($release | ConvertTo-Json -Depth 8).Replace('0.3.18', '0.3.199') | ConvertFrom-Json
+    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.199' } 'the first Rust release must include Linux'
+    foreach ($name in 'blackpearl_0.3.199_amd64.deb', 'BlackPearl-Setup-0.3.199-linux-x64.run') {
+        $desktop.assets += [pscustomobject]@{ name=$name; size=10; digest="sha256:$('c' * 64)"; browser_download_url="https://github.com/Svovoniks/BlackPearl/releases/download/v0.3.199/$name" }
+    }
+    $linux = (Assert-ReleaseMetadata $desktop '0.3.199').Updates
+    Check ($linux.Count -eq 4) 'checksums and public links include both Linux packages'
+    $desktop.assets[-1].digest = ''
+    Expect-Rejected { Assert-ReleaseMetadata $desktop '0.3.199' } 'Linux installer without a digest is rejected'
     Check ($verified.Updates -contains $serverBuild) 'the room service build is checked against SHA256SUMS.txt with the other assets'
     $release.assets = @($release.assets | Where-Object { $_ -ne $fileList })
     Expect-Rejected { Assert-ReleaseMetadata $release '0.3.18' } 'a release without its file list cannot be reported as shipped'
@@ -146,9 +157,11 @@ try {
     Check ((Get-CheckState $recordPath).State -eq 'running') 'checks whose process is alive are running'
     Write-CheckRecord $recordPath @{ Commit = $headA; State = 'running'; Pid = $PID; ProcessStart = $self.StartTime.ToUniversalTime().Ticks - 1 }
     Check ((Get-CheckState $recordPath).State -eq 'interrupted') 'a reused process id does not count as the running checks'
-    $finished = Start-Process -FilePath $self.Path -ArgumentList @('-NoProfile', '-Command', 'exit 0') -WindowStyle Hidden -PassThru
+    $hidden = if ($IsWindows) { @{ WindowStyle = "Hidden" } } else { @{} }
+    $finished = Start-Process -FilePath $self.Path -ArgumentList @('-NoProfile', '-Command', 'exit 0') @hidden -PassThru
+    $startedTicks = $finished.StartTime.ToUniversalTime().Ticks
     $finished.WaitForExit()
-    Write-CheckRecord $recordPath @{ Commit = $headA; State = 'running'; Pid = $finished.Id; ProcessStart = $finished.StartTime.ToUniversalTime().Ticks }
+    Write-CheckRecord $recordPath @{ Commit = $headA; State = 'running'; Pid = $finished.Id; ProcessStart = $startedTicks }
     Check ((Get-CheckState $recordPath).State -eq 'interrupted') 'checks whose process ended without a result were interrupted'
     Write-CheckRecord $recordPath @{ Commit = $headA; State = 'running'; Pid = 4; ProcessStart = 1 }
     Check ((Get-CheckState $recordPath).State -eq 'interrupted') 'a process id reused by a protected system process does not count as the running checks'

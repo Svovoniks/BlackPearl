@@ -169,7 +169,7 @@ static class SubtitleSearchChecks
         picker.Show();
         var results = (ListBox)picker.FindName("SubtitleResults");
         Until(() => results.HasItems);
-        results.SelectedIndex = 1; Settle();
+        results.SelectedItem = results.Items.Cast<SubtitleSearchDialog.Row>().Single(r => r.Subtitle.FileId == "1002"); Settle();
         ((Button)picker.FindName("SubtitleDownload")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
         Until(() => !picker.IsOpen);
         var saved = Path.Combine(folder, "Dune.Part.One.2021.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-EPSiLON.en.srt");
@@ -190,13 +190,17 @@ static class SubtitleSearchChecks
         object? Call(string name, params object?[] args) => typeof(MainWindow).GetMethods(flags).First(m => m.Name == name && m.GetParameters().Length == args.Length).Invoke(window, args);
         static void Settle() { var frame = new DispatcherFrame(); Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () => frame.Continue = false); Dispatcher.PushFrame(frame); }
         // While a dialog is open its caller waits; this answers it as a person would: a result, then Download.
-        void AnswerNextDialog(int row) => _ = Dispatcher.CurrentDispatcher.InvokeAsync(async () =>
+        // The player's language preferences follow the user's locale. Select the
+        // two distinct English files by identity, independent of their ranking.
+        void AnswerNextDialog(string fileId) => _ = Dispatcher.CurrentDispatcher.InvokeAsync(async () =>
         {
             for (var i = 0; i < 100 && InAppDialog.Open.Count == 0; i++) await Task.Delay(50);
             var dialog = (SubtitleSearchDialog)InAppDialog.Open[0];
             var list = (ListBox)dialog.FindName("SubtitleResults");
             for (var i = 0; i < 100 && !list.HasItems; i++) await Task.Delay(50);
-            list.SelectedIndex = row;
+            var chosen = list.Items.Cast<SubtitleSearchDialog.Row>().SingleOrDefault(r => r.Subtitle.FileId == fileId);
+            if (chosen is null) { dialog.Close(); return; }
+            list.SelectedItem = chosen;
             ((Button)dialog.FindName("SubtitleDownload")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
         });
         var folder = Path.Combine(directory, "Playing"); Directory.CreateDirectory(folder);
@@ -386,7 +390,7 @@ static class SubtitleSearchChecks
         var before = player.SpuDescription.Select(track => track.Id).ToHashSet();
         menu.IsOpen = true;
         for (var i = 0; i < 10; i++) { Settle(); await Task.Delay(25); }
-        AnswerNextDialog(1);
+        AnswerNextDialog("1002");
         button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
         var saved = Path.Combine(folder, "Dune.2021.1080p.WEBRip.x264-RARBG.en.srt");
         for (var i = 0; i < 60 && !player.SpuDescription.Any(track => !before.Contains(track.Id) && player.Spu == track.Id); i++) await Task.Delay(100);
@@ -405,7 +409,7 @@ static class SubtitleSearchChecks
         var listed = (System.Windows.Documents.Run)window.FindName("DetailSubtitles");
         var link = (System.Windows.Documents.Hyperlink)window.FindName("DetailFindSubtitles");
         var firstListing = listed.Text;
-        AnswerNextDialog(2);
+        AnswerNextDialog("1003");
         link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
         for (var i = 0; i < 100 && listed.Text == firstListing; i++) await Task.Delay(50);
         check(firstListing == "English (file)" && listed.Text == "English (file), English (file)" && tracks.Visibility == Visibility.Visible,

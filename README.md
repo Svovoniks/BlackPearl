@@ -1,10 +1,16 @@
 # BlackPearl
 
-A Windows desktop preview for watching local movies together. C# / WPF, LibVLCSharp, SQLite and native libdatachannel. Only whoever plays a video for a room needs its file.
+BlackPearl is a desktop media player for Windows and Linux x64. Its Rust and GPUI app uses SQLite and libmpv. Only the person sharing a video in a room needs the file.
+
+## Install or update
+
+- **Windows** — Use the update offered by BlackPearl or the full `BlackPearl-Setup-VERSION-win-x64.exe` installer from [Releases](https://github.com/Svovoniks/BlackPearl/releases). The upgrade keeps the existing library, settings and artwork. On the first transition from WPF it saves a verified `library-before-rust-v1.db` snapshot beside the original database.
+- **Ubuntu 24.04 or newer, x64** — Download the Debian package, open the download folder in a terminal and run `sudo apt install ./blackpearl_VERSION_amd64.deb` with the downloaded filename. Repeat with the next package to update.
+- **Linux per-user installation** — Run `bash ./BlackPearl-Setup-VERSION-linux-x64.run` with the downloaded filename. This method can update itself. Choose one Linux installation method.
+
+See [desktop setup, migration and development](src/BlackPearl.Gpui/README.md) for build requirements and details on copying a library between computers.
 
 ## Run the app
-
-Open `artifacts/BlackPearl/BlackPearl.exe` after publishing, or build from source below. The self-contained publish includes the .NET runtime, libVLC, and app-local Microsoft Visual C++ x64 runtime dependencies; installing VLC or copying runtime DLLs separately is unnecessary.
 
 1. On first launch, choose **Add my videos** to set up folders and scan your library, or **Join a friend** to enter an invitation. Only whoever plays a video needs its file.
 2. Browse the poster grid, open a series, then a season, then an episode. On Windows, selecting a movie or episode opens its own information page with artwork, metadata, and **Play locally** / **Watch together** actions. **Back to library** restores the same season, or the same search and filters.
@@ -35,7 +41,7 @@ Headset and keyboard media buttons can play or pause the current video, includin
 
 The phone remote lets [BlackPearl Mobile](https://github.com/Svovoniks/BlackPearlMobile) control playback from a phone, at home or away. Turn it on in **Settings › Profile › Phone remote**, choose **Pair a phone**, and scan the code with the app; the code works once, for ten minutes. A paired phone connects straight to this PC over an encrypted WebRTC link, through the TURN relay when no direct path exists; the room server only introduces them and can't read or answer their signaling. Phones play, pause, seek, step to the previous or next video, stop, loop, change the volume, mute and go fullscreen, through the same paths as the player's keys, so a room's control rules apply to them too. With **Sound** on the phone's Remote tab, the phone plays the sound of the video in step with the picture here (for headphones), and this PC goes quiet until the phone gives it back or you press Mute here. **Remove** cuts a phone off at once. The protocol is in [PHONE-REMOTE.md](PHONE-REMOTE.md).
 
-[BlackPearl for Samsung TV](https://github.com/Svovoniks/BlackPearlTizen) can browse and stream video from this PC on the home network. Turn on **Settings → Profile → Phone remote**. Choose **Add Samsung TV** to install the app with your Samsung signing profile. If it is already installed, enter the PC address under **Samsung TV** on the television and pair by code. To pair or control a TV from a phone, enable **Allow pairing and controlling TVs at home** for that phone. TV playback saves progress. Manual watched marks and changes to Continue watching need a separate permission. [TV updates](PHONE-REMOTE.md#local-samsung-tv-signing-experimental) are experimental. Choose **Manage TV** for local signing without the SDK. Automatic updates are off by default.
+[BlackPearl for Samsung TV](https://github.com/Svovoniks/BlackPearlTizen) can browse and stream video from this PC on the home network. Turn on **Settings → Profile → Phone remote**. On Windows, choose **Add Samsung TV** to install the app with your Samsung signing profile. If it is already installed, enter the PC address under **Samsung TV** on the television and pair by code. To pair or control a TV from a phone, enable **Allow pairing and controlling TVs at home** for that phone. TV playback saves progress. Manual watched marks and changes to Continue watching need a separate permission. [TV updates](PHONE-REMOTE.md#local-samsung-tv-signing-experimental) are experimental. Choose **Manage TV** for local signing without the SDK. Automatic updates are off by default.
 
 **Search** in the sidebar (Ctrl+F) searches the whole library by title, original title, episode title or file name, and narrows it by type (movies, shows, anime or music), audio language, subtitle language (or no subtitles), genre, decade, length, rating and watch state. A show matches a file filter when any of its episodes does, and its card says how many do. Audio and subtitle languages come from the Matroska and MP4 track headers, from languages identified earlier for untagged tracks, and from the names of subtitle files beside a video; BlackPearl reads them in the background the first time Search opens, caches them per file, and shows matches as files are read. Other containers, such as AVI, only count their subtitle files. Someone searching another member's library can search by name and type. The library's categories list everything in them, without a search field. Missing files have an **Unavailable** filter and disabled playback actions. Every show and film starts under **Unmatched** and **All**, and moves to Shows, Anime or Movies once a metadata lookup or **Find artwork / fix match** identifies it. A rescan recognizes a file moved or renamed within the library folders and keeps its watch progress, queue entries and metadata. **Correct title** works without a metadata token and survives rescanning. Folder categories can be edited in place; folder changes trigger scanning, and an active scan can be cancelled while keeping videos already indexed.
 
@@ -46,6 +52,10 @@ Acquisition plugins can get missing and upcoming episodes, seasons and films. **
 **Auto-download new episodes** on a show's page follows it: BlackPearl finds each new episode once it airs, using the show's interactive acquisition plugin, and asks before downloading. Following a show opens the Acquire picker once to choose and check where its releases come from, and offers to get the episodes of the latest season that are already out. **Settings > Downloads** turns the hourly check on or off, chooses between **Ask me first** (the default) and **Download after a countdown** of 2, 5 or 15 minutes, and lists the episodes waiting for you, the followed shows and recent downloads. The check also runs while BlackPearl is closed, from a Task Scheduler task for your Windows account, and Windows notifications offer **Download**, **Review** and **Skip**. Only the releases shown in the notification are downloaded. With **Put an icon on the desktop when new episodes are ready** on, an icon such as *2 new episodes - BlackPearl* also appears while episodes wait for you; opening it downloads the episodes it lists, and it goes away once they're downloaded or skipped. Works on Windows 10 (1809 or later) and Windows 11.
 
 ## Build and test
+
+For the Rust desktop, see the [build and test guide](src/BlackPearl.Gpui/README.md). The room service and compatibility checks use .NET 10.
+
+### Original Windows reference and compatibility tests
 
 Requires the .NET 10 SDK on Windows x64. This workspace has a local SDK in `.tools/dotnet`.
 
@@ -64,7 +74,7 @@ The smoke executable validates SQLite scans, byte ranges and authorization, real
 
 Desktop checks exercise media keyboard/app commands and room permissions with generated video. They run on a separate hidden Windows desktop so their windows never appear on yours; set `BLACKPEARL_TEST_VISIBLE=1` to watch them. On an interactive Windows desktop, run `dotnet run --project tests/BlackPearl.DesktopChecks -c Release -- --system-media-controls` to also verify play, pause, and toggle through the Windows media service while the test app is minimized.
 
-## Playback diagnostics
+### Original WPF playback diagnostics
 
 Set `BLACKPEARL_DIAGNOSTICS` to an isolated directory before starting the app to write `diagnostics.jsonl`. Logging is off by default and disk writes run off the UI/native callback threads. Events include playback revisions, raw and briefly interpolated positions, rate-setting results, seeks and settling completion, buffering, range-read latency, clock correction, and dropped-log counts. Separate directories are required for separate app instances.
 
@@ -72,7 +82,7 @@ Both synchronization policies read the player's position the same way. Between V
 
 Room AVI playback selects VLC's `avformat` demuxer because its native AVI demuxer exposes coarse read-ahead time over HTTP.
 
-## Current implementation boundaries
+### Original WPF implementation boundaries
 
 - Original-file streaming and remote seeking work in automated same-machine tests. A Windows host/VM public-room H.264/AAC run met the experimental 500 ms p95 pair-position target. Silent AVI still fails that target; forced-TURN and wider multi-machine/media coverage remain unvalidated.
 - External `.srt`, `.ass`, and `.ssa` sidecars matching the video filename are shared with the room. Embedded subtitles, audio tracks and fonts are delivered as part of the original file. Full HEVC/AV1/ASS/PGS compatibility still needs a representative media corpus.
@@ -87,4 +97,4 @@ Library/settings: `%LOCALAPPDATA%/BlackPearl`, or `BLACKPEARL_DATA` when set. On
 
 Saved rooms keep their invitation until every member forgets them; a room holds up to eight people at once. Relay bandwidth and the streamer's upload increase with each viewer. When video between two members leaves the local network, it travels over four connections at once instead of one, because one connection slows down a lot on a long or lossy route such as a VPN. A member on an older version keeps one connection. A public server and a tested relay are necessary for dependable internet use.
 
-See [third-party notices](THIRD-PARTY-NOTICES.md) and [deployment steps](deploy/README.md).
+See the [Windows](packaging/BlackPearl-Windows-NOTICES.md), [Linux](packaging/BlackPearl-Linux-NOTICES.md) and [original WPF](THIRD-PARTY-NOTICES.md) third-party notices and [deployment steps](deploy/README.md).

@@ -11,7 +11,7 @@ static class ScratchLibraryChecks
         var root = Path.Combine(Path.GetTempPath(), "blackpearl-scratch-check-" + Guid.NewGuid().ToString("N")[..8]);
         try
         {
-            var source = Path.Combine(root, "library"); var copy = Path.Combine(root, "copy");
+            var source = Path.Combine(root, "Библиотека & library"); var copy = Path.Combine(root, "Копия + copy");
             var hostKey = new string('a', 64); var phones = "[{\"id\":\"phone-1\",\"name\":\"Phone\"}]";
             // As the app saves them (Rooms.cs, RoomClient.cs): a room's creator keeps the key in the saved room; a room joined
             // as a guest is saved without one, and its key is a setting of its own.
@@ -24,6 +24,10 @@ static class ScratchLibraryChecks
             // Another per-room setting that is no key, such as the last session, stays.
             original.Setting("room:https://rooms.example:ROOM2:session", "{}");
             original.Setting("folders", Wire.Serialize(new[] { new LibraryFolder(Path.Combine(source, "videos")) }));
+            // A tracked poster is a serialized JSON path inside a second JSON document.
+            static string TrackedPoster(string folder) => Wire.Serialize(new TmdbField(
+                Wire.Serialize(folder + @"\posters\downloaded.jpg"), Wire.Serialize(folder + @"\posters\original.jpg"), 1));
+            original.Setting("tracked-poster", TrackedPoster(source));
 
             check(ScratchLibrary.Run(source, copy) == 0, "a library with phone and room keys copies");
             var copied = new LibraryStore(copy);
@@ -37,6 +41,8 @@ static class ScratchLibraryChecks
             check(copiedRooms.All(room => room.HostKey is null), "the copy enters saved rooms without the user's room keys");
             check(copied.Setting("phoneRemote") == "on" && copied.Setting("name") == "Viewer", "other settings are copied as they were");
             check(copied.Setting("folders")!.Contains(Wire.Serialize(Path.Combine(copy, "videos"))[1..^1]), "stored paths still point at the copy");
+            check(copied.Setting("tracked-poster") == TrackedPoster(copy) && original.Setting("tracked-poster") == TrackedPoster(source),
+                "downloaded and original artwork snapshots point at the copy without changing the source");
             check(original.Setting("phoneRemoteHostKey") == hostKey && original.Setting("phoneRemotePhones") == phones && original.Setting("rooms") == Wire.Serialize(rooms)
                 && guestKeys.All(key => original.Setting(key) == new string('d', 64)), "the original keeps its phone key, phones, room keys and guest keys");
 

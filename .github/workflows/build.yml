@@ -1,5 +1,5 @@
 name: Build and release
-# A pull request that raises the version runs the checks and builds the installers at once, on up to four runners. Its tag
+# A pull request that raises the version runs the checks and builds the installers at once, on Windows and Linux runners. Its tag
 # then publishes those exact installers: ship.ps1 merges only heads that contain master and tags a squash commit with
 # the head's tree, so the tag run finds the passing pull request run with that tree and reuses its checks and
 # installers. A tag without such a run checks and builds itself. Pushes to master only keep the build caches warm for
@@ -50,7 +50,7 @@ jobs:
           SAME_REPOSITORY: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name | ltrimstr("v")' 2>/dev/null) || latest=none
-          artifact="BlackPearl-windows-$VERSION-after-$latest"
+          artifact="BlackPearl-desktop-$VERSION-after-$latest"
           echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
           unreleased=false
           if [ "$latest" = none ] || { [ "$latest" != "$VERSION" ] && [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; }; then unreleased=true; fi
@@ -71,7 +71,8 @@ jobs:
               while read -r id repository; do
                 [ "$repository" = "$GITHUB_REPOSITORY" ] || continue
                 found=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" -f name="$artifact" --jq '[.artifacts[] | select(.expired | not)] | length') || found=0
-                if [ "$found" != 0 ]; then prebuilt=$id; break; fi
+                linux=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" -f name="$artifact-linux" --jq '[.artifacts[] | select(.expired | not)] | length') || linux=0
+                if [ "$found" != 0 ] && [ "$linux" != 0 ]; then prebuilt=$id; break; fi
               done <<< "$runs"
             fi
           fi
@@ -126,12 +127,130 @@ jobs:
         shell: pwsh
         run: ./scripts/release-checks.ps1 -Lane ${{ matrix.lane }}
 
+  # Opt-in for maintainers shipping from Linux. Check the exact PR commit on
+  # one Windows runner in addition to the normal parallel compatibility lanes.
+  windows-release-check:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body, '<!-- blackpearl-windows-check -->')
+    runs-on: windows-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache/restore@v4
+        with:
+          path: .nuget/packages
+          key: nuget-${{ hashFiles('**/packages.lock.json') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .tools/models
+          key: models-${{ hashFiles('src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .tools/native/*.dll
+          key: voice-native-${{ hashFiles('src/native/**', 'src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
+      - name: Run the full release checks on a clean copy
+        shell: pwsh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:PR_HEAD) { throw 'Wrong release checkout' }
+          . ./scripts/ship.ps1
+          Save-BuildCache $PWD.Path
+          pwsh -NoProfile -File ./scripts/ship.ps1 -CheckCommit $env:PR_HEAD -Branch $env:PR_BRANCH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = Get-CheckRecordPath $PWD.Path $env:PR_HEAD
+          $result = Get-CheckState $file
+          if ($result.State -cne 'passed' -or $result.Commit -cne $env:PR_HEAD -or $result.Branch -cne $env:PR_BRANCH) {
+            throw 'Missing or mismatched Windows release check result'
+          }
+          Write-Host "Windows check SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+          Write-Host "Windows check record $([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)))"
+
+  linux:
+    needs: plan
+    if: needs.plan.outputs.checked != 'true' || needs.plan.outputs.package == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      APP_VERSION: ${{ needs.plan.outputs.version }}
+      CARGO_BUILD_JOBS: 3
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      BLACKPEARL_MAX_GLIBC: '2.39'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config clang libclang-dev libasound2-dev libopus-dev libx11-dev libfontconfig1-dev libfreetype6-dev libxcb-xfixes0-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 libmpv2 ffmpeg tesseract-ocr fonts-noto-core desktop-file-utils file binutils python3 curl
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .tools/language
+          key: gpui-linux-${{ hashFiles('**/Cargo.lock', 'scripts/prepare-gpui-*') }}
+      - name: Check Linux updates
+        shell: pwsh
+        run: ./scripts/release-checks.ps1 -Lane linux
+      - name: Test Rust and compatibility with the existing desktop and room service
+        run: |
+          cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop
+          cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop player::native::tests::decodes_seeks_and_resizes -- --exact --ignored
+          cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop rooms::session::fixture::two_clients_listen_together_with_album_tags -- --exact --ignored
+          python3 scripts/check-gpui-downloads.py
+          python3 scripts/check-gpui-interop.py
+          cargo clean --profile dev --manifest-path src/BlackPearl.Gpui/Cargo.toml
+      - name: Prepare native media components
+        if: needs.plan.outputs.package == 'true'
+        run: bash scripts/prepare-gpui-linux.sh .tools/linux-media
+      - name: Build Linux desktop
+        if: needs.plan.outputs.package == 'true'
+        shell: pwsh
+        env:
+          BLACKPEARL_TMDB_API_KEY: ${{ secrets.BLACKPEARL_TMDB_API_KEY }}
+          BLACKPEARL_OPENSUBTITLES_API_KEY: ${{ secrets.BLACKPEARL_OPENSUBTITLES_API_KEY }}
+          BLACKPEARL_DESKTOP_SENTRY_DSN: ${{ secrets.BLACKPEARL_DESKTOP_SENTRY_DSN }}
+        run: ./scripts/build-stable-desktop.ps1 -RequireProviders
+      - name: Build and verify Linux installers
+        if: needs.plan.outputs.package == 'true'
+        run: bash scripts/release-gpui-linux.sh src/BlackPearl.Gpui/target/release/blackpearl .tools/linux-media artifacts
+      - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.package == 'true'
+        with:
+          name: ${{ needs.plan.outputs.artifact }}-linux
+          path: |
+            artifacts/BlackPearl-Setup-*-linux-x64.run
+            artifacts/blackpearl_*_amd64.deb
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   package:
     needs: plan
     if: needs.plan.outputs.package == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
+      CARGO_BUILD_JOBS: 3
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
       APP_VERSION: ${{ needs.plan.outputs.version }}
     steps:
       # The pull request head itself, not its merge into master: the tag reuses these installers for the head's tree.
@@ -147,34 +266,38 @@ jobs:
           key: nuget-${{ hashFiles('**/packages.lock.json') }}
       - uses: actions/cache@v4
         with:
-          path: .tools/models
-          key: models-${{ hashFiles('src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
-      - uses: actions/cache@v4
-        with:
-          path: .tools/native/*.dll
-          key: voice-native-${{ hashFiles('src/native/**', 'src/BlackPearl.Desktop/BlackPearl.Desktop.csproj') }}
-      - name: Publish Windows app
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .tools/gpui-downloads
+            .tools/language
+          key: gpui-windows-${{ hashFiles('**/Cargo.lock', 'scripts/prepare-gpui-*') }}
+      - name: Test Rust desktop on Windows
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src/BlackPearl.Gpui/Cargo.toml --features stable-desktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clean --profile dev --manifest-path src/BlackPearl.Gpui/Cargo.toml
+      - name: Check Windows dependency downloads
+        shell: pwsh
+        run: ./scripts/gpui-download-checks.ps1
+      - name: Prepare Windows media components
+        shell: pwsh
+        run: ./scripts/prepare-gpui-windows.ps1 -MediaDirectory .tools/gpui-media
+      - name: Build Windows desktop
         shell: pwsh
         env:
           BLACKPEARL_TMDB_API_KEY: ${{ secrets.BLACKPEARL_TMDB_API_KEY }}
-          # Online subtitles (OnlineSubtitles.cs) use this OpenSubtitles.com consumer key. Without it, users must add their own.
           BLACKPEARL_OPENSUBTITLES_API_KEY: ${{ secrets.BLACKPEARL_OPENSUBTITLES_API_KEY }}
-          # Crash reports (CrashReports.cs) go to this Sentry DSN. Without it the app works but sends none.
           BLACKPEARL_DESKTOP_SENTRY_DSN: ${{ secrets.BLACKPEARL_DESKTOP_SENTRY_DSN }}
-        run: |
-          $keyFile = Join-Path $env:RUNNER_TEMP "blackpearl-tmdb-key.txt"
-          if ([string]::IsNullOrWhiteSpace($env:BLACKPEARL_TMDB_API_KEY)) { throw "BLACKPEARL_TMDB_API_KEY repository secret is required for packaged builds." }
-          [IO.File]::WriteAllText($keyFile, $env:BLACKPEARL_TMDB_API_KEY.Trim())
-          $env:BLACKPEARL_TMDB_KEY_FILE = $keyFile
-          if ([string]::IsNullOrWhiteSpace($env:BLACKPEARL_OPENSUBTITLES_API_KEY)) { Write-Host "::warning::BLACKPEARL_OPENSUBTITLES_API_KEY is not set; online subtitles need each user's own OpenSubtitles key." }
-          else {
-            $subtitlesKeyFile = Join-Path $env:RUNNER_TEMP "blackpearl-opensubtitles-key.txt"
-            [IO.File]::WriteAllText($subtitlesKeyFile, $env:BLACKPEARL_OPENSUBTITLES_API_KEY.Trim())
-            $env:BLACKPEARL_OPENSUBTITLES_KEY_FILE = $subtitlesKeyFile
-          }
-          if ([string]::IsNullOrWhiteSpace($env:BLACKPEARL_DESKTOP_SENTRY_DSN)) { Write-Host "::warning::BLACKPEARL_DESKTOP_SENTRY_DSN is not set; this build sends no crash reports." }
-          dotnet publish src/BlackPearl.Desktop -c Release -r win-x64 --self-contained true -o artifacts/BlackPearl -p:Version=$env:APP_VERSION -p:VlcWindowsX86Enabled=false -p:VlcWindowsArm64Enabled=false -p:PublishReadyToRun=true
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        run: ./scripts/build-stable-desktop.ps1 -RequireProviders
+      - name: Stage the Windows build for full and differential installers
+        shell: pwsh
+        run: ./scripts/package-gpui-windows.ps1 -MediaDirectory .tools/gpui-media -Exe src/BlackPearl.Gpui/target/release/blackpearl.exe -StageDirectory artifacts/BlackPearl
       # The room service build that servers running deploy/blackpearl-update.sh install. It needs the ASP.NET Core
       # runtime on the server, as deploy/README.md describes.
       - name: Publish room service
@@ -191,12 +314,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ./scripts/package.ps1 -SkipPublish -Version $env:APP_VERSION -Step Files
+          ./scripts/package.ps1 -SkipPublish -RustDesktop -Version $env:APP_VERSION -Step Files
           # The full installer compiles beside the update installers; both read the staged app folder.
           $root = $PWD.Path
-          $installer = Start-Job { Set-Location $using:root; ./scripts/package.ps1 -SkipPublish -Version $env:APP_VERSION -Step Installer | Out-String }
+          $installer = Start-Job { Set-Location $using:root; ./scripts/package.ps1 -SkipPublish -RustDesktop -Version $env:APP_VERSION -Step Installer | Out-String }
           ./scripts/update-package-checks.ps1
-          ./scripts/package-updates.ps1 -Version $env:APP_VERSION
+          ./scripts/package-updates.ps1 -RustDesktop -Version $env:APP_VERSION
           Wait-Job $installer | Out-Null
           Receive-Job $installer
           if ($installer.State -ne 'Completed') { throw 'Full installer compilation failed' }
@@ -253,12 +376,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   release:
-    needs: [plan, checks, package]
+    needs: [plan, checks, package, linux]
     # Runs after skipped checks only when the plan found that they already passed on this tree, and after skipped
     # packaging only when that passing run built the installers.
     if: >-
       always() && startsWith(github.ref, 'refs/tags/') && needs.plan.result == 'success' &&
       (needs.package.result == 'success' || (needs.package.result == 'skipped' && needs.plan.outputs.prebuilt != '')) &&
+      (needs.linux.result == 'success' || (needs.linux.result == 'skipped' && needs.plan.outputs.prebuilt != '')) &&
       (needs.checks.result == 'success' || (needs.checks.result == 'skipped' && needs.plan.outputs.checked == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -274,13 +398,21 @@ jobs:
           path: artifacts
           run-id: ${{ needs.plan.outputs.prebuilt || github.run_id }}
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.artifact }}-linux
+          path: artifacts
+          run-id: ${{ needs.plan.outputs.prebuilt || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $files = @("artifacts/BlackPearl-Setup-$env:APP_VERSION-win-x64.exe", "artifacts/BlackPearl-files-$env:APP_VERSION-win-x64.txt", "artifacts/BlackPearl-Server-$env:APP_VERSION-linux-x64.tar.gz") +
+          $files = @("artifacts/BlackPearl-Setup-$env:APP_VERSION-win-x64.exe", "artifacts/BlackPearl-files-$env:APP_VERSION-win-x64.txt",
+            "artifacts/BlackPearl-Setup-$env:APP_VERSION-linux-x64.run", "artifacts/blackpearl_${env:APP_VERSION}_amd64.deb",
+            "artifacts/BlackPearl-Server-$env:APP_VERSION-linux-x64.tar.gz") +
             @(Get-ChildItem "artifacts/BlackPearl-Update-*-to-$env:APP_VERSION-win-x64.exe" | ForEach-Object { $_.FullName })
           $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)" } | Set-Content artifacts/SHA256SUMS.txt
           gh release create $env:GITHUB_REF_NAME @files artifacts/SHA256SUMS.txt --verify-tag --draft --title "BlackPearl $env:APP_VERSION" --generate-notes

@@ -5,7 +5,7 @@
 # recent release is always installed that way: its update installer is applied over it and must reproduce the new
 # build exactly, and the installation must match its published file list.
 # Releases from before the app was renamed from Watchroom name their assets Watchroom-*; later ones BlackPearl-*.
-param([string]$Version = '', [int]$Previous = 20, [int]$InstallLimit = 3, [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Svovoniks/BlackPearl' }))
+param([string]$Version = '', [int]$Previous = 20, [switch]$RustDesktop, [int]$InstallLimit = 3, [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Svovoniks/BlackPearl' }))
 $ErrorActionPreference = 'Stop'
 
 function Get-InstallerCompiler {
@@ -69,7 +69,18 @@ function New-UpdateInstaller {
     foreach ($path in $changed) {
         $target = Join-Path $Stage $path
         New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $NewFiles $path) -Destination $target
+        # The Rust transition replaces most of the WPF payload. Multiple installers
+        # can read the same immutable file without copying hundreds of MB per version.
+        $source = Join-Path $NewFiles $path
+        if ($NoWait) {
+            try {
+                $null = New-Item -ItemType HardLink -Path $target -Value $source -ErrorAction Stop
+                continue
+            } catch [System.IO.IOException] {
+                # A build directory on another volume cannot share hard links.
+            }
+        }
+        Copy-Item -LiteralPath $source -Destination $target
     }
     $removed = @(foreach ($key in $Old.Keys) { if (!$new.Contains($key)) { $Old[$key].Path } })
     $deletions = Join-Path (Split-Path -Parent $Stage) ((Split-Path -Leaf $Stage) + '-removed.iss')
@@ -192,7 +203,11 @@ $limit = [Math]::Max(2, [int]([Environment]::ProcessorCount / 2))
 function Step-UpdateBuilds {
     param([switch]$Finish)
     while ($true) {
-        foreach ($update in @($building | Where-Object { $_.Process.HasExited })) { Wait-UpdateInstaller $update; $null = $building.Remove($update) }
+        foreach ($update in @($building | Where-Object { $_.Process.HasExited })) {
+            Wait-UpdateInstaller $update
+            $null = $building.Remove($update)
+            Remove-Item -LiteralPath (Join-Path $output "BlackPearl-Update-$($update.From)") -Recurse -Force
+        }
         while ($building.Count -lt $limit -and $waiting.Count) {
             $next = $waiting.Dequeue()
             $building.Add((New-UpdateInstaller $compiler $script $next.From $Version $next.Old $app (Join-Path $output "BlackPearl-Update-$($next.From)") $output -NoWait))
@@ -223,6 +238,12 @@ try {
         $toInstall.Add([pscustomobject]@{ From = $from; Old = $old; Installer = $installer })
         Step-UpdateBuilds
     }
+    if ($RustDesktop) {
+        . (Join-Path $PSScriptRoot 'check-stable-install.ps1')
+        if (!$earlier.Count -or !$toInstall.Count -or $toInstall[0].From -cne $earlier[0].tag_name.Substring(1)) {
+            throw 'The latest stable Windows installer must pass the direct upgrade test.'
+        }
+    }
     foreach ($entry in $toInstall) {
         $from = $entry.From
         $installed = Join-Path $scratch "installed-$from"
@@ -237,6 +258,7 @@ try {
             $code = Invoke-Installer $update.Path @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$(Join-Path $scratch "update-$from.log")`"", "/DIR=`"$installed`"")
             if ($code -ne 0) { throw "Update installer from $from exited with $code" }
             Assert-SameFiles $installed $app "The update from $from"
+            if ($RustDesktop) { Assert-StableInstall $installed $Version }
         }
         finally { Uninstall-Silently $installed }
         Step-UpdateBuilds

@@ -752,7 +752,7 @@ A local enrollment takes precedence over private enrollment below. It uses a per
 
 ### Private Samsung TV updates (experimental)
 
-Updates are off by default. Pair the TV first, then follow the [TV enrollment guide](https://github.com/Svovoniks/BlackPearlTizen#updates) on the PC that runs BlackPearl. The built-in option needs no separate SDK. It requires the TV to permit that PC in Developer Mode. Choosing **Check for TV update** alone does not enroll a TV.
+Updates are off by default. Pair the TV first, then follow the [TV enrollment guide](https://github.com/Svovoniks/BlackPearlTizen#updates) on the Windows PC that runs BlackPearl. The stable Windows build includes the installer and needs no separate SDK. It requires the TV to permit that PC in Developer Mode. Choosing **Check for TV update** alone does not enroll a TV. Existing SDK enrollments keep using their configured tools and signed, unencrypted widgets. Linux and development builds support pairing and playback but cannot install TV updates.
 
 The per-TV settings in `%LOCALAPPDATA%\BlackPearlTV\<TV ID>.json` must select `"transport":"builtin"` and include the TV address, HTTPS feed, channel, pinned RSA public key and private feed read key. Protect this file. Remove it to stop future checks. The PC checks when the paired TV app is open and idle, at most every ten minutes unless a check is requested. It installs only a newer version from a signed, unexpired manifest. The encrypted package contains a 12-byte nonce, 16-byte authentication tag and AES-256-GCM ciphertext. The signed SHA-256 digest covers the decrypted widget. The TV enforces Samsung signatures and device eligibility. Reopen the app to confirm the new version. BlackPearl never removes the app to force an upgrade.
 

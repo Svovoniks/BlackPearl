@@ -53,7 +53,8 @@ static class RoomTrackChecks
             Core.Initialize();
             using var hostEngine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
             using var guestEngine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-            using var hostPlayer = new MediaPlayer(hostEngine); using var guestPlayer = new MediaPlayer(guestEngine);
+            using var hostPlayer = new MediaPlayer(hostEngine) { EnableHardwareDecoding = false };
+            using var guestPlayer = new MediaPlayer(guestEngine) { EnableHardwareDecoding = false };
             using var hostMedia = new Media(hostEngine, Path.GetFullPath(video), FromType.FromPath);
             using var guestMedia = new Media(guestEngine, Path.GetFullPath(video), FromType.FromPath);
             hostMedia.AddOption(":sub-autodetect-file=0"); guestMedia.AddOption(":sub-autodetect-file=0");

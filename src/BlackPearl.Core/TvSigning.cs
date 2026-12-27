@@ -22,7 +22,7 @@ public sealed class TvSetupException(string message) : Exception(message);
 // Always handle the display's Samsung ID separately from the random BlackPearl pairing ID.
 public sealed class TvSigningProfile
 {
-    private sealed record Bundle(byte[] Author, byte[] Distributor, string Password);
+    internal sealed record Bundle(byte[] Author, byte[] Distributor, string Password);
     private readonly Bundle keys;
     public string AuthorId { get; }
     public string DeviceId { get; }
@@ -88,7 +88,7 @@ public sealed class TvSigningProfile
 
     internal byte[] Protect(ITvKeyProtection protection, byte[] binding)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(keys);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(keys, TvProfileJson.Default.Bundle);
         try { return protection.Protect(bytes, binding); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
@@ -98,7 +98,7 @@ public sealed class TvSigningProfile
         var clear = protection.Unprotect(blob, binding);
         try
         {
-            var bundle = JsonSerializer.Deserialize<Bundle>(clear) ?? throw new InvalidDataException();
+            var bundle = JsonSerializer.Deserialize(clear, TvProfileJson.Default.Bundle) ?? throw new InvalidDataException();
             return Import(device, bundle.Author, bundle.Password, bundle.Distributor, bundle.Password);
         }
         finally { CryptographicOperations.ZeroMemory(clear); }

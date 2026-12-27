@@ -13,7 +13,7 @@ static class TrackPreferenceChecks
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         Core.Initialize();
         using var engine = new LibVLC("--quiet", "--vout=dummy", "--aout=dummy");
-        using var player = new MediaPlayer(engine);
+        using var player = new MediaPlayer(engine) { EnableHardwareDecoding = false };
         using var media = new Media(engine, Path.GetFullPath(video), FromType.FromPath);
         var window = new MainWindow();
         void Field(string name, object? value) => typeof(MainWindow).GetField(name, flags)!.SetValue(window, value);

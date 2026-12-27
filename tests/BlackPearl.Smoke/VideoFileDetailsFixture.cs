@@ -67,7 +67,7 @@ static class VideoFileDetailsFixture
             check(Value(details, "File", "Format") == "AVI" && Value(details, "File", "Duration") == "0:10" && Value(details, "File", "Writing application") == "Fixture encoder",
                 "AVI details give the duration its frame count and rate make, and its INFO tags");
             check(Value(details, "Video", "Codec") == "MPEG-4 Visual (Xvid)" && Value(details, "Video", "Resolution") == "720 × 400" && Value(details, "Video", "Frame rate") == "25 fps" &&
-                Value(details, "Audio", "Codec") == "MP3" && Value(details, "Audio", "Bitrate") == "192 kb/s" && Value(details, "Audio", "Sample rate") == "44.1 kHz",
+                Value(details, "Audio", "Codec") == "MP3" && Value(details, "Audio", "Bitrate") == "192 kb/s" && Value(details, "Audio", "Sample rate") == $"{44.1:0.0} kHz",
                 "AVI streams list their codec, picture, frame rate and audio format");
 
             var damaged = Path.Combine(directory, "damaged.mkv");

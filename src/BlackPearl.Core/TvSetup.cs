@@ -1,9 +1,7 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using TizenSdb.SdbClient;
 
 namespace BlackPearl.Core;
@@ -77,6 +75,28 @@ public static class TvSetup
         throw new TvSetupException("Use the TV’s private IPv4 address on the same home network as this PC.");
     }
 
+    internal static async Task<TvDeviceInfo> Identify(string address, string folder, CancellationToken ct)
+    {
+        var ip = HomeTv(address);
+        SdbTcpDevice.KeyDirectory = Path.Combine(folder, "device-key");
+        await using var device = new SdbTcpDevice(ip);
+        await device.ConnectAsync(ct);
+        var caps = await device.CapabilityAsync(ct);
+        return new(address, await DeviceId(device, caps, ct));
+    }
+
+    internal static async Task InstallNew(IPAddress ip, string folder, string hostVersion, TvSigningProfile profile,
+        Func<Task<bool>> prepare, CancellationToken ct)
+    {
+        var feed = new TvUpdateFeed(TvUpdateFeed.Downloads, new Uri(TvUpdateFeed.Portable));
+        var release = await feed.Offer(Publisher, "portable", hostVersion, ct);
+        var widget = await profile.Sign(release, await feed.Widget(release, null, ct), ct);
+        SdbTcpDevice.KeyDirectory = Path.Combine(folder, "device-key");
+        await using var device = new SdbTcpDevice(ip);
+        if (!await PhoneRemoteHost.InstallPrivateWidget(device, widget, prepare, ct, profile.DeviceId))
+            throw new TvSetupException("The TV connected during setup. Use Manage TV to update it.");
+    }
+
     // Only accept a TV's reply address. Never follow an advertised URL.
     public static async Task<string[]> Find(string local, CancellationToken ct)
     {
@@ -101,199 +121,5 @@ public static class TvSetup
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         return found.Order().ToArray();
-    }
-}
-
-public sealed partial class PhoneRemoteHost
-{
-    private readonly Dictionary<string, string> tvVersions = [], tvAvailable = [], installRequests = [];
-    private readonly HashSet<string> checkRequests = [];
-    // Protect disk transactions separately. Never hold the session lock for DPAPI or TV file I/O.
-    // A replacement host can start while the old one finishes a protected write.
-    // Share the disk lock across instances. The UI only reads localAutomatic.
-    private static readonly object TvFiles = new();
-    private readonly Dictionary<string, bool> localAutomatic = [];
-    internal Task TvSettingsLoaded { get; }
-    private Task LoadTvSettings(string[] ids)
-    {
-        if (ids.Length == 0 || options.TvProtection == null || options.TvUpdateDirectory == null)
-            return Task.CompletedTask;
-        return Task.Run(() =>
-        {
-            foreach (var id in ids)
-            {
-                if (lifetime.IsCancellationRequested) return;
-                try
-                {
-                    lock (TvFiles)
-                    {
-                        var settings = LocalSettings(id);
-                        if (settings != null)
-                            lock (gate)
-                                if (phones.Any(p => p.Television && p.Id == id)) localAutomatic[id] = settings.Automatic;
-                    }
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or JsonException)
-                {
-                    lock (gate) tvStatus[id] = "Could not read the local TV enrollment. Check the Windows account and profile.";
-                }
-            }
-            if (!lifetime.IsCancellationRequested) Changed?.Invoke();
-        });
-    }
-    private ITvKeyProtection Protection => options.TvProtection ?? throw new TvSetupException("TV signing needs the Windows app.");
-    private string TvFolder => options.TvUpdateDirectory ?? throw new TvSetupException("TV updates are unavailable.");
-    private static byte[] Binding(string id) => SHA256.HashData(Encoding.UTF8.GetBytes("BlackPearl TV profile v1 " + id));
-    private string ProfilePath(string device) => Path.Combine(TvFolder, "profiles", Convert.ToHexString(Binding(device)) + ".bin");
-    private string LocalPath(string id) => PhoneRemoteProtocol.IsHex(id, 32) ? Path.Combine(TvFolder, id + ".local") : throw new InvalidDataException();
-
-    private void RemoveLocalEnrollment(string id)
-    {
-        if (options.TvUpdateDirectory == null || !PhoneRemoteProtocol.IsHex(id, 32)) return;
-        // Each pairing gets a new random ID. This file cannot authorize another
-        // session, even if cleanup is delayed or Windows denies its deletion.
-        string path = LocalPath(id);
-        _ = Task.Run(() =>
-        {
-            try { lock (TvFiles) File.Delete(path); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        });
-    }
-
-    private static void SaveFile(string path, byte[] bytes, CancellationToken ct = default)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string tmp = path + "." + Guid.NewGuid().ToString("N");
-        try
-        {
-            File.WriteAllBytes(tmp, bytes);
-            ct.ThrowIfCancellationRequested();
-            File.Move(tmp, path, true);
-        }
-        finally { File.Delete(tmp); }
-    }
-
-    public TvSigningProfile? SavedProfile(TvDeviceInfo tv)
-    {
-        var path = ProfilePath(tv.DeviceId);
-        if (!File.Exists(path)) return null;
-        return TvSigningProfile.Restore(tv.DeviceId, File.ReadAllBytes(path), Protection, Binding(tv.DeviceId));
-    }
-
-    public string? ConnectedTvAddress(string id)
-    {
-        lock (gate) return sessions.GetValueOrDefault(id) is { Television: true, Open: true } s &&
-            IsCurrentHome(s) ? s.LocalPeer : null;
-    }
-
-    private TvLocalSettings? LocalSettings(string id)
-    {
-        if (options.TvUpdateDirectory == null || options.TvProtection == null || !PhoneRemoteProtocol.IsHex(id, 32)) return null;
-        var file = LocalPath(id);
-        return !File.Exists(file) ? null : JsonSerializer.Deserialize<TvLocalSettings>(
-            Protection.Unprotect(File.ReadAllBytes(file), Binding("paired-" + id))) ?? throw new InvalidDataException();
-    }
-
-    private void SaveSettings(string id, TvLocalSettings settings)
-    {
-        var bytes = Protection.Protect(JsonSerializer.SerializeToUtf8Bytes(settings), Binding("paired-" + id));
-        lifetime.Token.ThrowIfCancellationRequested();
-        lock (gate)
-            if (!phones.Any(p => p.Television && p.Id == id)) throw new TvSetupException("This TV is no longer paired.");
-        SaveFile(LocalPath(id), bytes, lifetime.Token);
-        lock (gate)
-        {
-            if (!phones.Any(p => p.Television && p.Id == id)) return;
-            localAutomatic[id] = settings.Automatic;
-            nextCheck.Remove(id); checkRequests.Remove(id); installRequests.Remove(id); tvAvailable.Remove(id);
-        }
-        StatusForTv(id, settings.Automatic ? "Automatic TV updates on. Waiting for the TV library to be idle." : "Automatic TV updates off.");
-    }
-
-    public TvUpdateView TvInfo(string id)
-    {
-        lock (gate)
-        {
-            bool local = localAutomatic.TryGetValue(id, out var automatic);
-            return new(tvVersions.GetValueOrDefault(id), tvAvailable.GetValueOrDefault(id), automatic, local);
-        }
-    }
-
-    public Task EnableTvUpdatesAsync(string id, bool enabled) => Task.Run(() =>
-    {
-        lock (TvFiles)
-        {
-            lifetime.Token.ThrowIfCancellationRequested();
-            var settings = LocalSettings(id) ?? throw new TvSetupException("Set up local signing for this TV first.");
-            SaveSettings(id, settings with { Automatic = enabled });
-        }
-    }, lifetime.Token);
-
-    public void RequestTvInstall(string id, string version)
-    {
-        lock (gate)
-        {
-            if (tvAvailable.GetValueOrDefault(id) != version) return;
-            installRequests[id] = version;
-            nextCheck.Remove(id);
-        }
-        StatusForTv(id, "Waiting for the TV library to be idle before installing.");
-    }
-
-    public async Task<TvDeviceInfo> IdentifyTv(string address, CancellationToken ct)
-    {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
-        limit.CancelAfter(TimeSpan.FromSeconds(18));
-        await updateSlot.WaitAsync(limit.Token);
-        try
-        {
-            var ip = TvSetup.HomeTv(address);
-            SdbTcpDevice.KeyDirectory = Path.Combine(TvFolder, "device-key");
-            await using var device = new SdbTcpDevice(ip);
-            await device.ConnectAsync(limit.Token);
-            var caps = await device.CapabilityAsync(limit.Token);
-            return new(address, await TvSetup.DeviceId(device, caps, limit.Token));
-        }
-        finally { updateSlot.Release(); }
-    }
-
-    public async Task ConfigureLocalTv(TvDeviceInfo target, TvSigningProfile profile, string? pairedId, CancellationToken ct)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
-        ct = linked.Token;
-        await updateSlot.WaitAsync(ct);
-        try
-        {
-            var ip = TvSetup.HomeTv(target.Address);
-            if (target.DeviceId != profile.DeviceId) throw new TvSetupException("This profile is for a different TV.");
-            var protectedProfile = profile.Protect(Protection, Binding(target.DeviceId));
-            if (pairedId != null)
-            {
-                lock (TvFiles)
-                {
-                    if (ConnectedTvAddress(pairedId) != target.Address) throw new TvSetupException("Reconnect the paired TV first.");
-                    var previous = LocalSettings(pairedId);
-                    if (previous != null && (previous.Author != profile.AuthorId || previous.DeviceId != target.DeviceId))
-                        throw new TvSetupException("Use this TV's original author certificate and device ID.");
-                    SaveFile(ProfilePath(target.DeviceId), protectedProfile, ct);
-                    SaveSettings(pairedId, new(target.Address, target.DeviceId, profile.AuthorId, previous?.Automatic == true));
-                }
-                return;
-            }
-            bool NewInstall()
-            {
-                lock (gate) return !sessions.Values.Any(s => s.Television && s.PhoneId != "pair" && s.LocalPeer == target.Address && s.Open);
-            }
-            if (!NewInstall()) throw new TvSetupException("This TV is connected. Use Manage TV under Paired phones and TVs.");
-            var feed = new TvUpdateFeed(downloads, new Uri(TvUpdateFeed.Portable));
-            var release = await feed.Offer(TvSetup.Publisher, "portable", options.AppVersion, ct);
-            var widget = await profile.Sign(release, await feed.Widget(release, null, ct), ct);
-            SdbTcpDevice.KeyDirectory = Path.Combine(TvFolder, "device-key");
-            await using var device = new SdbTcpDevice(ip);
-            if (!await InstallPrivateWidget(device, widget, () => Task.FromResult(NewInstall()), ct, target.DeviceId))
-                throw new TvSetupException("The TV connected during setup. Use Manage TV to update it.");
-            lock (TvFiles) SaveFile(ProfilePath(target.DeviceId), protectedProfile, ct);
-        }
-        finally { updateSlot.Release(); }
     }
 }

@@ -405,6 +405,16 @@ function Assert-ReleaseMetadata {
     $server = @($Release.assets | Where-Object name -CEQ "BlackPearl-Server-$ExpectedVersion-linux-x64.tar.gz")
     if ($server.Count -ne 1 -or $server[0].size -le 0 -or $server[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing room service build, size, or SHA-256 digest.' }
     $updates = @($updates) + $files + $server
+    # Older WPF tags predate both Linux desktop packages.
+    if ([version]$ExpectedVersion -ge [version]'0.3.199') {
+        foreach ($linuxName in "BlackPearl-Setup-$ExpectedVersion-linux-x64.run", "blackpearl_${ExpectedVersion}_amd64.deb") {
+            $linuxPackage = @($Release.assets | Where-Object name -CEQ $linuxName)
+            if ($linuxPackage.Count -ne 1 -or $linuxPackage[0].size -le 0 -or $linuxPackage[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+                throw "Missing Linux package, size or SHA-256 digest for $linuxName."
+            }
+            $updates += $linuxPackage
+        }
+    }
     foreach ($asset in @($installer[0], $checksums[0]) + $updates) {
         $expected = "https://github.com/$repository/releases/download/v$ExpectedVersion/$($asset.name)"
         if ($asset.browser_download_url -cne $expected) { throw 'Unexpected release asset URL.' }
@@ -706,6 +716,9 @@ try {
         Stop-SupersededChecks $root $branch $head
         $local = Get-CheckState (Get-CheckRecordPath $root $head)
         if ($local.State -in 'passed', 'running') { $checksNote = "release checks $($local.State) already" }
+        elseif (!$IsWindows -and $body.Contains('<!-- blackpearl-windows-check -->')) {
+            $checksNote = 'Windows checks requested on Actions. Verify and copy the passed record for this head before -Merge (see UPDATES.md).'
+        }
         else { $checksNote = "release checks running in the background, log $(Start-BackgroundChecks $root $head $Sdk $branch)" }
         Write-Host "Pull request: $($pull.html_url)"
         Write-Host "Head: $head ($(if ($NoRelease) { 'not released' } else { "BlackPearl $Version" }); $checksNote)"
