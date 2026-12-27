@@ -10,9 +10,11 @@ internal static class TvLocalFixture
     private sealed class FixtureProtection : ITvKeyProtection
     {
         public int Reads;
+        public Action? Reading, Writing;
         private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
         public byte[] Protect(byte[] data, byte[] binding)
         {
+            Writing?.Invoke();
             var buffer = new byte[data.Length + 28];
             RandomNumberGenerator.Fill(buffer.AsSpan(0, 12));
             using var aes = new AesGcm(key, 16);
@@ -21,6 +23,7 @@ internal static class TvLocalFixture
         }
         public byte[] Unprotect(byte[] data, byte[] binding)
         {
+            Reading?.Invoke();
             Interlocked.Increment(ref Reads);
             var buffer = new byte[data.Length - 28];
             using var aes = new AesGcm(key, 16);
@@ -29,10 +32,63 @@ internal static class TvLocalFixture
         }
     }
 
-    private sealed class Store(PairedPhone tv) : IPairedPhoneStore
+    private sealed class Store(params PairedPhone[] initial) : IPairedPhoneStore
     {
-        public IReadOnlyList<PairedPhone> Load() => [tv];
-        public void Save(IReadOnlyList<PairedPhone> phones) { }
+        private PairedPhone[] saved = initial;
+        public IReadOnlyList<PairedPhone> Load() => saved;
+        public void Save(IReadOnlyList<PairedPhone> phones) => saved = phones.ToArray();
+    }
+
+    private static async Task CheckHostRestart(Action<bool, string> check, string folder, PairedPhone tv, FixtureProtection vault)
+    {
+        var removed = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Removed", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now);
+        var other = removed with { Id = PhoneRemoteProtocol.NewHex(16), Name = "Other", Secret = PhoneRemoteProtocol.NewHex(32) };
+        var store = new Store(tv, removed, other);
+        var options = new PhoneRemoteOptions
+        {
+            Store = store, HostKey = PersistentRooms.NewKey(), Server = "http://127.0.0.1:1", PcName = "Test", AppVersion = "1.0.0",
+            TvUpdateDirectory = folder, TvProtection = vault
+        };
+        var timeout = TimeSpan.FromSeconds(10);
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRead = new ManualResetEventSlim();
+        vault.Reading = () => { reading.TrySetResult(); releaseRead.Wait(timeout + timeout); };
+        using var first = new PhoneRemoteHost(options);
+        await reading.Task.WaitAsync(timeout);
+        PhoneRemoteHost next;
+        try
+        {
+            // Removing a phone must persist even while the TV worker is busy with Windows key protection.
+            await Task.Run(() => first.Forget(removed.Id)).WaitAsync(timeout);
+            first.Dispose();
+            next = new PhoneRemoteHost(options);
+        }
+        finally { releaseRead.Set(); }
+        using var second = next;
+        await Task.WhenAll(first.TvSettingsLoaded, second.TvSettingsLoaded).WaitAsync(timeout);
+        vault.Reading = null;
+        second.AllowTvControl(other.Id, true);
+        check(!second.Phones.Any(p => p.Id == removed.Id) && !store.Load().Any(p => p.Id == removed.Id) &&
+            store.Load().Any(p => p.Id == other.Id && p.ControlTv), "a host restart during profile loading preserves phone revocation");
+
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseWrite = new ManualResetEventSlim();
+        vault.Writing = () => { writing.TrySetResult(); releaseWrite.Wait(timeout + timeout); };
+        var toggle = second.EnableTvUpdatesAsync(tv.Id, true);
+        await writing.Task.WaitAsync(timeout);
+        second.Dispose();
+        using var replacement = new PhoneRemoteHost(options);
+        releaseWrite.Set();
+        bool cancelled = false;
+        try { await toggle.WaitAsync(timeout); }
+        catch (OperationCanceledException) { cancelled = true; }
+        await replacement.TvSettingsLoaded.WaitAsync(timeout);
+        vault.Writing = null;
+        using var reopened = new PhoneRemoteHost(options);
+        await reopened.TvSettingsLoaded.WaitAsync(timeout);
+        check(cancelled && replacement.TvInfo(tv.Id) is { Local: true, Automatic: false } &&
+            reopened.TvInfo(tv.Id) is { Local: true, Automatic: false },
+            "a replaced host cannot commit a pending toggle behind the new host's displayed preference");
     }
 
     private static async Task CheckSettings(Action<bool, string> check)
@@ -73,6 +129,8 @@ internal static class TvLocalFixture
             remote.CheckTvUpdate(id);
             await remote.ScheduleTvCheck(id, Count)!;
             check(attempts == 2, "an explicit check can bypass a deferred update cooldown");
+            remote.Dispose();
+            await CheckHostRestart(check, temp.FullName, tv, vault);
         }
         finally { temp.Delete(true); }
     }

@@ -109,7 +109,9 @@ public sealed partial class PhoneRemoteHost
     private readonly Dictionary<string, string> tvVersions = [], tvAvailable = [], installRequests = [];
     private readonly HashSet<string> checkRequests = [];
     // Protect disk transactions separately. Never hold the session lock for DPAPI or TV file I/O.
-    private readonly object tvFiles = new();
+    // A replacement host can start while the old one finishes a protected write.
+    // Share the disk lock across instances. The UI only reads localAutomatic.
+    private static readonly object TvFiles = new();
     private readonly Dictionary<string, bool> localAutomatic = [];
     internal Task TvSettingsLoaded { get; }
     private Task LoadTvSettings(string[] ids)
@@ -123,11 +125,12 @@ public sealed partial class PhoneRemoteHost
                 if (lifetime.IsCancellationRequested) return;
                 try
                 {
-                    lock (tvFiles)
+                    lock (TvFiles)
                     {
                         var settings = LocalSettings(id);
                         if (settings != null)
-                            lock (gate) localAutomatic[id] = settings.Automatic;
+                            lock (gate)
+                                if (phones.Any(p => p.Television && p.Id == id)) localAutomatic[id] = settings.Automatic;
                     }
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or JsonException)
@@ -144,11 +147,29 @@ public sealed partial class PhoneRemoteHost
     private string ProfilePath(string device) => Path.Combine(TvFolder, "profiles", Convert.ToHexString(Binding(device)) + ".bin");
     private string LocalPath(string id) => PhoneRemoteProtocol.IsHex(id, 32) ? Path.Combine(TvFolder, id + ".local") : throw new InvalidDataException();
 
-    private static void SaveFile(string path, byte[] bytes)
+    private void RemoveLocalEnrollment(string id)
+    {
+        if (options.TvUpdateDirectory == null || !PhoneRemoteProtocol.IsHex(id, 32)) return;
+        // Each pairing gets a new random ID. This file cannot authorize another
+        // session, even if cleanup is delayed or Windows denies its deletion.
+        string path = LocalPath(id);
+        _ = Task.Run(() =>
+        {
+            try { lock (TvFiles) File.Delete(path); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        });
+    }
+
+    private static void SaveFile(string path, byte[] bytes, CancellationToken ct = default)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string tmp = path + "." + Guid.NewGuid().ToString("N");
-        try { File.WriteAllBytes(tmp, bytes); File.Move(tmp, path, true); }
+        try
+        {
+            File.WriteAllBytes(tmp, bytes);
+            ct.ThrowIfCancellationRequested();
+            File.Move(tmp, path, true);
+        }
         finally { File.Delete(tmp); }
     }
 
@@ -175,9 +196,14 @@ public sealed partial class PhoneRemoteHost
 
     private void SaveSettings(string id, TvLocalSettings settings)
     {
-        SaveFile(LocalPath(id), Protection.Protect(JsonSerializer.SerializeToUtf8Bytes(settings), Binding("paired-" + id)));
+        var bytes = Protection.Protect(JsonSerializer.SerializeToUtf8Bytes(settings), Binding("paired-" + id));
+        lifetime.Token.ThrowIfCancellationRequested();
+        lock (gate)
+            if (!phones.Any(p => p.Television && p.Id == id)) throw new TvSetupException("This TV is no longer paired.");
+        SaveFile(LocalPath(id), bytes, lifetime.Token);
         lock (gate)
         {
+            if (!phones.Any(p => p.Television && p.Id == id)) return;
             localAutomatic[id] = settings.Automatic;
             nextCheck.Remove(id); checkRequests.Remove(id); installRequests.Remove(id); tvAvailable.Remove(id);
         }
@@ -195,7 +221,7 @@ public sealed partial class PhoneRemoteHost
 
     public Task EnableTvUpdatesAsync(string id, bool enabled) => Task.Run(() =>
     {
-        lock (tvFiles)
+        lock (TvFiles)
         {
             lifetime.Token.ThrowIfCancellationRequested();
             var settings = LocalSettings(id) ?? throw new TvSetupException("Set up local signing for this TV first.");
@@ -243,13 +269,13 @@ public sealed partial class PhoneRemoteHost
             var protectedProfile = profile.Protect(Protection, Binding(target.DeviceId));
             if (pairedId != null)
             {
-                lock (tvFiles)
+                lock (TvFiles)
                 {
                     if (ConnectedTvAddress(pairedId) != target.Address) throw new TvSetupException("Reconnect the paired TV first.");
                     var previous = LocalSettings(pairedId);
                     if (previous != null && (previous.Author != profile.AuthorId || previous.DeviceId != target.DeviceId))
                         throw new TvSetupException("Use this TV's original author certificate and device ID.");
-                    SaveFile(ProfilePath(target.DeviceId), protectedProfile);
+                    SaveFile(ProfilePath(target.DeviceId), protectedProfile, ct);
                     SaveSettings(pairedId, new(target.Address, target.DeviceId, profile.AuthorId, previous?.Automatic == true));
                 }
                 return;
@@ -266,7 +292,7 @@ public sealed partial class PhoneRemoteHost
             await using var device = new SdbTcpDevice(ip);
             if (!await InstallPrivateWidget(device, widget, () => Task.FromResult(NewInstall()), ct, target.DeviceId))
                 throw new TvSetupException("The TV connected during setup. Use Manage TV to update it.");
-            SaveFile(ProfilePath(target.DeviceId), protectedProfile);
+            lock (TvFiles) SaveFile(ProfilePath(target.DeviceId), protectedProfile, ct);
         }
         finally { updateSlot.Release(); }
     }

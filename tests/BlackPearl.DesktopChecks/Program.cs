@@ -754,14 +754,25 @@ static class Program
         try
         {
             var resources = Application.Current.Resources;
-            var content = (System.Windows.Controls.ScrollViewer)dialog.Content;
-            var root = (System.Windows.Controls.StackPanel)content.Content;
-            var card = (Stone)root.Children[0];
+            var root = (System.Windows.Controls.DockPanel)dialog.Content;
+            var footer = (System.Windows.Controls.DockPanel)root.Children[0];
+            var content = (System.Windows.Controls.ScrollViewer)root.Children[1];
+            var card = (Stone)content.Content;
             var panel = (System.Windows.Controls.StackPanel)card.Child;
             var title = (System.Windows.Controls.TextBlock)panel.Children[0];
             check(dialog.Style == resources[typeof(Window)] && dialog.Background == resources["Canvas"] &&
                 dialog.Foreground == resources["Ink"] && title.Foreground == resources["Ink"] &&
                 card.Background == resources["Surface"], "Samsung TV setup inherits the application window, text and card colors");
+            var message = (System.Windows.Controls.TextBlock)footer.Children[1];
+            message.Text = "Choose both certificate files.";
+            panel.MinHeight = 810;
+            root.Measure(new Size(460, 380));
+            root.Arrange(new Rect(0, 0, 460, 380));
+            root.UpdateLayout();
+            check(dialog.SizeToContent == SizeToContent.Manual && dialog.Height <= dialog.MaxHeight &&
+                content.ScrollableHeight > 0 && message.ActualHeight > 0 &&
+                message.TranslatePoint(new Point(0, message.ActualHeight), root).Y <= root.ActualHeight + root.Margin.Top &&
+                footer.ActualHeight >= message.ActualHeight, "short TV setup windows keep validation and Close outside the scrollable form");
         }
         finally { dialog.Close(); }
     }

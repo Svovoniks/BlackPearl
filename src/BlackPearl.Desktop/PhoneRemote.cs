@@ -468,11 +468,11 @@ public partial class MainWindow
             var row = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
             var remove = new Button { Content = "Remove", VerticalAlignment = VerticalAlignment.Center };
             AutomationProperties.SetName(remove, "Remove " + phone.Name);
-            remove.Click += async (_, _) =>
+            remove.Click += (_, _) =>
             {
                 if (phoneRemote is { } live)
                 {
-                    try { await Task.Run(() => live.Forget(phone.Id)); }
+                    try { live.Forget(phone.Id); }
                     catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
                     { SetStatus("Could not remove the pairing. Check access to the local settings folder."); return; }
                 }

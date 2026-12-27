@@ -484,23 +484,23 @@ public sealed partial class PhoneRemoteHost : IDisposable
     public void Forget(string phoneId)
     {
         PhoneRemoteSession? open;
-        lock (tvFiles)
+        bool television;
+        lock (gate)
         {
-            bool television;
-            lock (gate) television = phones.Any(p => p.Id == phoneId && p.Television);
-            if (television && options.TvUpdateDirectory != null && PhoneRemoteProtocol.IsHex(phoneId, 32) &&
-                File.Exists(LocalPath(phoneId))) File.Delete(LocalPath(phoneId));
-            lock (gate)
-            {
-                localAutomatic.Remove(phoneId);
-                checkRequests.Remove(phoneId); installRequests.Remove(phoneId); tvVersions.Remove(phoneId);
-                tvAvailable.Remove(phoneId); tvStatus.Remove(phoneId); nextCheck.Remove(phoneId);
-                if (phones.RemoveAll(p => p.Id == phoneId) == 0) return;
-                options.Store.Save(phones);
-                if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;
-                sessions.Remove(phoneId, out open);
-            }
+            int index = phones.FindIndex(p => p.Id == phoneId);
+            if (index < 0) return;
+            television = phones[index].Television;
+            // Persist revocation synchronously before a replacement host can
+            // load the pairing list. No TV file work belongs on this path.
+            phones.RemoveAt(index);
+            options.Store.Save(phones);
+            localAutomatic.Remove(phoneId);
+            checkRequests.Remove(phoneId); installRequests.Remove(phoneId); tvVersions.Remove(phoneId);
+            tvAvailable.Remove(phoneId); tvStatus.Remove(phoneId); nextCheck.Remove(phoneId);
+            if (tvInvitedBy == phoneId) tvInvitation = tvInvitedBy = null;
+            sessions.Remove(phoneId, out open);
         }
+        if (television) RemoveLocalEnrollment(phoneId);
         if (open is not null) { Close(open, "removed"); Disconnected?.Invoke(open); }
         Changed?.Invoke();
     }

@@ -26,7 +26,7 @@ internal sealed class TvSetupWindow : Window
     private readonly int port;
     private readonly CancellationTokenSource lifetime = new();
     private readonly StackPanel page = new();
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 10, 0, 0) };
+    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly ScrollViewer scroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
     private bool busy;
 
@@ -41,19 +41,26 @@ internal sealed class TvSetupWindow : Window
         Width = 540;
         MinWidth = 360;
         MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 64);
-        SizeToContent = SizeToContent.Height;
+        // A content-sized window grows downwards from its original position.
+        // Keep a stable viewport when moving from Manage TV to the longer form.
+        Height = Math.Min(600, MaxHeight);
+        MinHeight = 300;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        var root = new StackPanel { Margin = new(20) };
-        var card = new Stone { Child = page };
-        card.SetResourceReference(StyleProperty, "Card");
-        root.Children.Add(card);
-        root.Children.Add(status);
+        var root = new DockPanel { Margin = new(18) };
+        var footer = new DockPanel { Margin = new(2, 12, 2, 0) };
+        DockPanel.SetDock(footer, Dock.Bottom);
+        root.Children.Add(footer);
+        var close = new Button { Content = "Close", IsCancel = true, Margin = new(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(close, Dock.Right);
+        footer.Children.Add(close);
         AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
-        var close = new Button { Content = "Close", IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new(0, 8, 0, 0) };
-        root.Children.Add(close);
-        scroll.Content = root;
-        Content = scroll;
+        footer.Children.Add(status);
+        var card = new Stone { Child = page, Margin = new(2, 2, 10, 6) };
+        card.SetResourceReference(StyleProperty, "Card");
+        scroll.Content = card;
+        root.Children.Add(scroll);
+        Content = root;
         Closed += (_, _) => { lifetime.Cancel(); host.Paired -= Paired; installed = null; signing = null; page.Children.Clear(); };
         Start();
     }
