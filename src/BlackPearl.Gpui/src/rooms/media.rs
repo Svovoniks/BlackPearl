@@ -87,13 +87,15 @@ impl Local {
                 let Some(name) = sub.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                // Match RoomClient.PrepareHostedFile. A .sub may contain
+                // VobSub packets whose .idx cannot travel as one room asset.
                 if !matches!(
                     sub.extension()
                         .and_then(|s| s.to_str())
                         .unwrap_or_default()
                         .to_ascii_lowercase()
                         .as_str(),
-                    "srt" | "ass" | "ssa" | "sub"
+                    "srt" | "ass" | "ssa"
                 ) || !name
                     .to_lowercase()
                     .strip_prefix(&stem)
@@ -873,6 +875,34 @@ mod tests {
             assert_eq!(range(header, 10), expected);
         }
     }
+    #[test]
+    fn room_auto_shares_text_sidecars_but_sub_requires_an_explicit_choice() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("Film.mkv");
+        std::fs::write(&video, b"video")?;
+        std::fs::write(video.with_extension("idx"), b"# VobSub index file")?;
+        std::fs::write(video.with_extension("sub"), [0, 0, 1, 0xba])?;
+        let text_sub = video.with_extension("en.SUB");
+        std::fs::write(&text_sub, b"{1}{32}Hello")?;
+        let open = || Local::open(video.to_string_lossy().into_owned(), "Film".into());
+        let local = open()?;
+        assert!(local.subtitles.is_empty());
+        assert!(local.media.subtitles.unwrap().is_empty());
+        assert_eq!(local.files.len(), 1);
+        for ext in ["srt", "fr.ASS", "de.ssa"] {
+            std::fs::write(video.with_extension(ext), b"text")?;
+        }
+        let mut local = open()?;
+        assert_eq!(local.subtitles.len(), 3);
+        assert_eq!(local.media.subtitles.as_ref().unwrap().len(), 3);
+        let id = local.attach(&text_sub)?;
+        assert_eq!(local.attach(&text_sub)?, id);
+        assert_eq!(local.subtitles.len(), 4);
+        assert_eq!(local.media.subtitles.as_ref().unwrap().len(), 4);
+        assert!(local.files.contains_key(&id));
+        Ok(())
+    }
+
     #[test]
     fn only_selected_video_and_matching_sidecars() {
         let dir = tempfile::tempdir().unwrap();
