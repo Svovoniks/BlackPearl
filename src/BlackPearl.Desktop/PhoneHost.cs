@@ -203,6 +203,7 @@ internal sealed class PhoneHostProcess(LibraryStore library)
             Server = PhoneRemoteSettings.Server(library), HostKey = PhoneRemoteSettings.HostKey(library)!, PcName = PhoneRemoteSettings.PcName,
             Store = new LibraryPhoneStore(library), CanStart = PhoneRemoteSettings.PhonesCanStart(library), Features = [.. PhoneLibrary.Features, .. PhoneTitles.Features],
             AppVersion = PhoneRemoteSettings.AppVersion,
+            TvProtection = new WindowsTvProtection(),
             // The app hands the port over as it closes, before it starts this host.
             Lan = PhoneRemoteSettings.Lan(library, () => PhoneHost.AppOpen),
         });
