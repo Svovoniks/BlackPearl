@@ -492,10 +492,20 @@ uninstalling.
 The Rust desktop uses the full installer for subsequent updates. It verifies
 the download size and SHA-256 digest before launching it. On Windows, the
 app must match the registered installation. On Linux, the per-user installer
-updates the program under `~/.local/opt/BlackPearl`. APT manages Debian
-package installations. Windows and per-user Linux installations check
-GitHub 15 seconds after launch and every six hours when automatic checks are
-enabled. Development and custom-profile launches disable self-updates.
+updates the program under `~/.local/opt/BlackPearl`. All three installation
+methods check GitHub 15 seconds after launch and every six hours when automatic
+checks are enabled. Development and custom-profile launches disable self-updates.
+
+The stable Linux executable at `/usr/lib/blackpearl/blackpearl` requests only
+`blackpearl_VERSION_amd64.deb`. After the user clicks **Update**, BlackPearl
+verifies the download in the profile's `updates` directory and opens it with
+the desktop's file handler. The system installer handles confirmation and
+authentication. BlackPearl stays open because the installer can be cancelled.
+Scheduled checks skip the open download notice so its instructions stay
+visible until the user chooses **Done** or requests a new check manually.
+After installation the user restarts BlackPearl. **Show package** locates the
+verified file for manual installation if needed. This requires no APT repository.
+Debian installs through 0.3.200 need a one-time manual upgrade.
 
 ### Updating from the original Windows app
 

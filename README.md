@@ -5,7 +5,7 @@ BlackPearl is a desktop media player for Windows and Linux x64. Its Rust and GPU
 ## Install or update
 
 - **Windows** — Use the update offered by BlackPearl or the full `BlackPearl-Setup-VERSION-win-x64.exe` installer from [Releases](https://github.com/Svovoniks/BlackPearl/releases). The upgrade keeps the existing library, settings and artwork. On the first transition from WPF it saves a verified `library-before-rust-v1.db` snapshot beside the original database.
-- **Ubuntu 24.04 or newer, x64** — Download the Debian package, open the download folder in a terminal and run `sudo apt install ./blackpearl_VERSION_amd64.deb` with the downloaded filename. Repeat with the next package to update.
+- **Ubuntu 24.04 or newer, x64** — Download the Debian package, open the download folder in a terminal and run `sudo apt install ./blackpearl_VERSION_amd64.deb` with the downloaded filename. For updates, choose **Settings → Updates & about → Check for updates**. Click **Update**, confirm in your system installer, then restart BlackPearl. Versions through 0.3.200 need one more manual package upgrade to enable this.
 - **Linux per-user installation** — Run `bash ./BlackPearl-Setup-VERSION-linux-x64.run` with the downloaded filename. This method can update itself. Choose one Linux installation method.
 
 See [desktop setup, migration and development](src/BlackPearl.Gpui/README.md) for build requirements and details on copying a library between computers.

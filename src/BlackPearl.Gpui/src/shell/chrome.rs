@@ -722,9 +722,14 @@ fn resize_handles(el: Div) -> Div {
 
 impl Shell {
     fn update_card(&self, cx: &Context<Self>) -> Option<Div> {
-        let (version, message, progress) = self.settings.read(cx).update_offer()?;
+        let card = self.settings.read(cx).update_offer()?;
         let t = self.theme;
-        let busy = progress.is_some();
+        let busy = card.progress.is_some();
+        let (dismiss, accept) = if card.downloaded {
+            ("Done", "Show package")
+        } else {
+            ("Later", "Update")
+        };
         let button = |id: &'static str, label: &'static str, install| {
             div()
                 .id(id)
@@ -782,11 +787,11 @@ impl Shell {
                                 .text_size(px(18.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("BlackPearl {version} is available")),
+                                .child(card.title),
                         ),
                 )
-                .child(div().mb(px(16.)).text_color(t.muted).child(message))
-                .when_some(progress, |s, percent| {
+                .child(div().mb(px(16.)).text_color(t.muted).child(card.message))
+                .when_some(card.progress, |s, percent| {
                     s.child(
                         div().h(px(6.)).mb(px(14.)).rounded_full().bg(t.well).child(
                             div()
@@ -802,8 +807,8 @@ impl Shell {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(button("update-later", "Later", false))
-                        .child(button("install-update", "Update", true)),
+                        .child(button("update-later", dismiss, false))
+                        .child(button("install-update", accept, true)),
                 ),
         )
     }
