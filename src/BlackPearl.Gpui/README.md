@@ -12,7 +12,11 @@ Keep a separate backup of artwork and personal media. To recover, close the app 
 
 ## Linux
 
-The stable profile is `$XDG_DATA_HOME/BlackPearl` or `~/.local/share/BlackPearl`. The Debian package installs the `blackpearl` command and desktop entry. Use APT to install each downloaded package. The per-user installer places BlackPearl in `~/.local/opt/BlackPearl` and provides in-app updates. Both use the same profile. The release workflow builds on Ubuntu 24.04 with a maximum glibc requirement of 2.39.
+The stable profile is `$XDG_DATA_HOME/BlackPearl` or `~/.local/share/BlackPearl`. Both Linux installers use this profile and support in-app update checks. Choose one installation method. The release workflow builds on Ubuntu 24.04 with a maximum glibc requirement of 2.39.
+
+The Debian package installs the `blackpearl` command and desktop entry. Versions through 0.3.200 need a manual upgrade to a build with Debian update support. After that, **Update** downloads and verifies a new `.deb` and opens it with the system handler. Confirm the upgrade there and restart BlackPearl. If your desktop opens an archive viewer or has no package installer, click **Show package**, open a terminal in that folder and run `sudo apt install ./blackpearl_VERSION_amd64.deb` with the downloaded filename.
+
+The per-user installer places BlackPearl in `~/.local/opt/BlackPearl`. Its updater uses the `.run` installer and restarts BlackPearl automatically.
 
 ## Building stable packages
 

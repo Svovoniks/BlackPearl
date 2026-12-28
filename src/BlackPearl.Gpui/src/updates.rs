@@ -16,23 +16,33 @@ const REPO: &str = "Svovoniks/BlackPearl";
 const MAX_PACKAGE: u64 = 2 * 1024 * 1024 * 1024;
 const VERSION: &str = crate::VERSION;
 
-pub fn installed() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installation {
+    Direct,
+    Debian,
+}
+
+pub fn installation() -> Option<Installation> {
     if cfg!(debug_assertions)
         || !cfg!(target_arch = "x86_64")
         || crate::profile::setting("DISABLE_UPDATES").as_deref() == Some("1".as_ref())
         || !crate::default_profile().is_some_and(|p| crate::background_profile(&p))
     {
-        return false;
+        return None;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    installed_path().is_some_and(|path| {
-        let Ok(expected) = path.canonicalize() else {
-            return false;
-        };
-        exe.canonicalize().is_ok_and(|actual| actual == expected)
-    })
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    installation_at(&exe, installed_path().as_deref())
+}
+
+fn installation_at(exe: &Path, direct: Option<&Path>) -> Option<Installation> {
+    // The .deb and .run ship the same binary. Check the system path first,
+    // even when the per-user launcher is a symlink to /usr/bin/blackpearl.
+    if cfg!(all(target_os = "linux", feature = "stable-desktop"))
+        && exe == Path::new("/usr/lib/blackpearl/blackpearl")
+    {
+        return Some(Installation::Debian);
+    }
+    (direct?.canonicalize().ok()? == exe).then_some(Installation::Direct)
 }
 
 #[cfg(windows)]
@@ -77,7 +87,6 @@ fn installed_path() -> Option<PathBuf> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    // System-wide .deb installations are managed by APT.
     let dir = if cfg!(feature = "stable-desktop") {
         "BlackPearl"
     } else {
@@ -136,6 +145,7 @@ struct Asset {
 }
 #[derive(Debug, Clone)]
 pub struct Update {
+    pub installation: Installation,
     pub version: String,
     pub size: u64,
     name: String,
@@ -155,7 +165,10 @@ fn parse_version(text: &str) -> Option<[u32; 3]> {
     }
     numbers.next().is_none().then_some(result)
 }
-fn package(version: &str) -> String {
+fn package(version: &str, installation: Installation) -> String {
+    if installation == Installation::Debian {
+        return format!("blackpearl_{version}_amd64.deb");
+    }
     let target = if cfg!(windows) {
         "win-x64.exe"
     } else {
@@ -168,7 +181,7 @@ fn package(version: &str) -> String {
     };
     format!("{name}-Setup-{version}-{target}")
 }
-fn offer(release: Release, installed: &str) -> Result<Option<Update>> {
+fn offer(release: Release, installed: &str, installation: Installation) -> Result<Option<Update>> {
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag);
     if release.draft || release.prerelease {
@@ -178,13 +191,17 @@ fn offer(release: Release, installed: &str) -> Result<Option<Update>> {
     if latest <= parse_version(installed).context("Unexpected installed version.")? {
         return Ok(None);
     }
-    let name = package(version);
+    let name = package(version, installation);
     let Some(asset) = release
         .assets
         .into_iter()
         .find(|a| a.name == name && a.state == "uploaded")
     else {
-        // No full installer for this platform and channel.
+        // The release can be visible before all of its assets are ready.
+        ensure!(
+            installation != Installation::Debian,
+            "The Debian package for version {version} is not available yet."
+        );
         return Ok(None);
     };
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
@@ -204,6 +221,7 @@ fn offer(release: Release, installed: &str) -> Result<Option<Update>> {
         .context("The release has no valid installer checksum.")?
         .to_ascii_lowercase();
     Ok(Some(Update {
+        installation,
         version: version.to_owned(),
         name,
         url,
@@ -236,7 +254,7 @@ fn client(timeout: Duration) -> Result<Client> {
         }))
         .build()?)
 }
-pub fn check() -> Result<Option<Update>> {
+pub fn check(installation: Installation) -> Result<Option<Update>> {
     let response = client(Duration::from_secs(30))?
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases/latest"
@@ -247,12 +265,15 @@ pub fn check() -> Result<Option<Update>> {
         return Ok(None);
     }
     let release = serde_json::from_reader(response.error_for_status()?.take(4 * 1024 * 1024))?;
-    offer(release, VERSION)
+    offer(release, VERSION, installation)
 }
 
 impl Update {
     pub fn download(&self, root: &Path, progress: impl FnMut(u8) -> bool) -> Result<Installer> {
-        ensure!(installed(), "This copy runs outside the installed app.");
+        ensure!(
+            installation() == Some(self.installation),
+            "The installation changed. Restart BlackPearl and check again."
+        );
         let response = client(Duration::from_secs(1200))?
             .get(&self.url)
             .send()?
@@ -301,24 +322,43 @@ impl Update {
         let path = dir.join(&self.name);
         tmp.persist(&path)?;
         Ok(Installer {
+            installation: self.installation,
             path,
             digest: self.digest.clone(),
         })
     }
 }
+pub enum InstallerAction {
+    CloseForUpdate,
+    OpenDeb(PathBuf),
+}
+
 pub struct Installer {
+    installation: Installation,
     path: PathBuf,
     digest: String,
 }
 impl Installer {
-    pub fn start(self) -> Result<()> {
-        ensure!(installed(), "This copy runs outside the installed app.");
+    pub fn start(self) -> Result<InstallerAction> {
+        self.start_for(installation())
+    }
+
+    fn start_for(self, current: Option<Installation>) -> Result<InstallerAction> {
+        ensure!(
+            current == Some(self.installation),
+            "The installation changed. Restart BlackPearl and check again."
+        );
         let mut hash = Sha256::new();
         std::io::copy(&mut File::open(&self.path)?, &mut hash)?;
         ensure!(
             format!("{:x}", hash.finalize()) == self.digest,
             "Installer changed after download."
         );
+        // A .deb is data for the desktop package manager. Never chmod,
+        // execute or elevate it, and don't assume the user approves the install.
+        if self.installation == Installation::Debian {
+            return Ok(InstallerAction::OpenDeb(self.path));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -339,15 +379,21 @@ impl Installer {
         child
             .spawn()
             .context("Could not start the verified update.")?;
-        Ok(())
+        Ok(InstallerAction::CloseForUpdate)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Installation::{Debian, Direct};
+
     fn release() -> Release {
-        let name = package("0.10.0");
+        release_for(Direct)
+    }
+
+    fn release_for(installation: Installation) -> Release {
+        let name = package("0.10.0", installation);
         Release {
             tag_name: "v0.10.0".into(),
             draft: false,
@@ -371,30 +417,104 @@ mod tests {
         } else {
             "BlackPearl-Setup-0.10.0-linux-x64.run"
         };
-        assert_eq!(package("0.10.0"), expected);
+        assert_eq!(package("0.10.0", Direct), expected);
     }
     #[test]
+    fn only_the_stable_linux_system_path_uses_debian_updates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let user = root.path().join("blackpearl");
+        fs::write(&user, b"test")?;
+        let exe = user.canonicalize()?;
+        assert_eq!(installation_at(&exe, Some(&user)), Some(Direct));
+        assert_eq!(installation_at(&exe, None), None);
+        assert_eq!(
+            installation_at(Path::new("/usr/lib/blackpearl/blackpearl"), Some(&user)),
+            cfg!(all(target_os = "linux", feature = "stable-desktop")).then_some(Debian)
+        );
+        for path in [
+            "/tmp/usr/lib/blackpearl/blackpearl",
+            "/usr/lib/blackpearl-gpui/blackpearl",
+        ] {
+            assert_eq!(installation_at(Path::new(path), Some(&user)), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn debian_updates_require_the_matching_published_package() -> Result<()> {
+        let mut both = release();
+        both.assets.extend(release_for(Debian).assets);
+        let update = offer(both, "0.9.9", Debian)?.unwrap();
+        assert_eq!(update.name, "blackpearl_0.10.0_amd64.deb");
+        assert_eq!(update.installation, Debian);
+        assert!(offer(release_for(Debian), "0.9.9", Direct)?.is_none());
+        assert!(offer(release(), "0.9.9", Debian).is_err());
+        assert!(offer(release_for(Debian), "0.10.0", Debian)?.is_none());
+        let mut wrong = release_for(Debian);
+        wrong.assets[0].name = "blackpearl_0.10.0_arm64.deb".into();
+        assert!(offer(wrong, "0.9.9", Debian).is_err());
+        let mut missing = release_for(Debian);
+        missing.assets[0].state = "starter".into();
+        assert!(offer(missing, "0.9.9", Debian).is_err());
+        let mut unverifiable = release_for(Debian);
+        unverifiable.assets[0].digest = None;
+        assert!(offer(unverifiable, "0.9.9", Debian).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_deb_goes_to_the_desktop_without_executing_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let update = offer(release_for(Debian), "0.9.9", Debian)?.unwrap();
+        let stage = || update.stage(root.path(), &b"fixture"[..], |_| true);
+        assert!(
+            update
+                .stage(root.path(), &b"changed"[..], |_| true)
+                .is_err()
+        );
+        assert!(stage()?.start_for(Some(Direct)).is_err());
+        assert!(stage()?.start_for(None).is_err());
+        let installer = stage()?;
+        fs::write(&installer.path, b"changed")?;
+        assert!(installer.start_for(Some(Debian)).is_err());
+        let InstallerAction::OpenDeb(path) = stage()?.start_for(Some(Debian))? else {
+            panic!("Debian upgrades must not close the app");
+        };
+        assert_eq!(
+            path,
+            root.path().join("updates/blackpearl_0.10.0_amd64.deb")
+        );
+        assert_eq!(fs::read(&path)?, b"fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o111, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_other_products_and_unverifiable_installers() -> Result<()> {
-        assert!(offer(release(), "0.9.9")?.is_some());
+        assert!(offer(release(), "0.9.9", Direct)?.is_some());
         for installed in ["0.10.0", "1.0.0"] {
-            assert!(offer(release(), installed)?.is_none());
+            assert!(offer(release(), installed, Direct)?.is_none());
         }
         let mut v = release();
         v.prerelease = true;
-        assert!(offer(v, "0.9.9")?.is_none());
+        assert!(offer(v, "0.9.9", Direct)?.is_none());
         let mut v = release();
         v.assets[0].name = if cfg!(feature = "stable-desktop") {
-            package("0.10.0").replacen("BlackPearl-", "BlackPearl-GPUI-", 1)
+            package("0.10.0", Direct).replacen("BlackPearl-", "BlackPearl-GPUI-", 1)
         } else {
-            package("0.10.0").replacen("BlackPearl-GPUI-", "BlackPearl-", 1)
+            package("0.10.0", Direct).replacen("BlackPearl-GPUI-", "BlackPearl-", 1)
         };
-        assert!(offer(v, "0.9.9")?.is_none());
+        assert!(offer(v, "0.9.9", Direct)?.is_none());
         let mut v = release();
         v.assets[0].digest = None;
-        assert!(offer(v, "0.9.9").is_err());
+        assert!(offer(v, "0.9.9", Direct).is_err());
         let mut v = release();
         v.assets[0].browser_download_url.push_str(".wrong");
-        assert!(offer(v, "0.9.9").is_err());
+        assert!(offer(v, "0.9.9", Direct).is_err());
         for tag in ["v1.2.3/extra", "1.2.3-beta", "1.2", "1.0.+2"] {
             assert!(parse_version(tag).is_none());
         }
@@ -403,7 +523,7 @@ mod tests {
     #[test]
     fn only_verified_complete_bytes_replace_a_staged_update() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let update = offer(release(), "0.9.9")?.unwrap();
+        let update = offer(release(), "0.9.9", Direct)?.unwrap();
         let mut pct = 0;
         let valid = update.stage(root.path(), &b"fixture"[..], |n| {
             pct = n;
@@ -419,7 +539,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&valid.path)?, b"fixture");
-        assert!(!installed());
+        assert!(installation().is_none());
         assert!(valid.start().is_err());
         Ok(())
     }
