@@ -1,4 +1,5 @@
 use super::*;
+use crate::library::store;
 use std::{cell::Cell, rc::Rc};
 
 pub(super) struct Menu {
@@ -22,6 +23,14 @@ fn values(field: usize) -> Vec<String> {
 }
 
 impl Preferences {
+    fn save(&self, library: &Library, closing: bool) -> anyhow::Result<()> {
+        let db = library.connect()?;
+        if !closing {
+            db.busy_timeout(Duration::ZERO)?;
+        }
+        store::put(&db, "camera-slideshow", &serde_json::to_string(self)?)
+    }
+
     fn index(&self, field: usize) -> usize {
         [
             self.duration,
@@ -46,14 +55,48 @@ impl Shell {
             3 => p.repeat = index == 1,
             _ => p.muted = index == 0,
         }
-        if let Err(err) = self
-            .library
-            .set_setting("camera-slideshow", &serde_json::to_string(p).unwrap())
-        {
-            self.status = err.to_string();
+        // A scan can own the SQLite writer for seconds. Keep one retry
+        // loop per shell. Each attempt reads the latest choice on the UI
+        // thread without waiting for the writer or replaying stale values.
+        if !self.camera.options_pending {
+            self.camera.options_pending = true;
+            cx.spawn(async move |this, cx| {
+                let mut delay = Duration::from_millis(100);
+                loop {
+                    cx.background_executor().timer(delay).await;
+                    let retry = this.update(cx, |s, cx| {
+                        if !s.camera.options_pending {
+                            return false;
+                        }
+                        if let Err(err) = s.camera.prefs.save(&s.library, false) {
+                            if store::busy(&err) {
+                                return true;
+                            }
+                            s.status = err.to_string();
+                            cx.notify();
+                        }
+                        s.camera.options_pending = false;
+                        false
+                    });
+                    if !matches!(retry, Ok(true)) {
+                        break;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
+
+    pub(in crate::shell) fn flush_camera_options(&mut self) {
+        if std::mem::take(&mut self.camera.options_pending)
+            && let Err(err) = self.camera.prefs.save(&self.library, true)
+        {
+            eprintln!("Could not save slideshow settings: {err}");
+        }
+    }
+
     pub(super) fn camera_menu_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         let Some(menu) = &mut self.camera.menu else {
             return false;
@@ -161,5 +204,30 @@ impl Shell {
                 .child(list),
         )
         .with_priority(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Camera, Library, Preferences, store};
+
+    #[test]
+    fn camera_options_retry_a_busy_writer_using_the_latest_choice() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(dir.path())?;
+        let mut db = library.connect()?;
+        let writer = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut prefs = Preferences::default();
+        for duration in [1, 3, 5] {
+            prefs.duration = duration;
+            assert!(store::busy(&prefs.save(&library, false).unwrap_err()));
+        }
+        writer.commit()?;
+        prefs.save(&library, false)?;
+        assert_eq!(Camera::new(&library).prefs.duration, 5);
+        prefs.duration = 2;
+        prefs.save(&library, true)?;
+        assert_eq!(Camera::new(&library).prefs.duration, 2);
+        Ok(())
     }
 }

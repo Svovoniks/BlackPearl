@@ -2745,6 +2745,80 @@ fn camera_transport_streams_skip_text_files() -> Result<()> {
 }
 
 #[test]
+fn camera_nested_roots_are_visible_and_play_once() -> Result<()> {
+    let f = Fixture::new()?;
+    f.file("Roll/One.jpg", "")?;
+    f.file("Roll/Trip/Two.jpg", "")?;
+    f.file("Roll/Trip/Day 1/Three.mov", "")?;
+    f.file("Roll/Trip/Movies/Four.mp4", "")?;
+    let db = &f.library;
+    db.set_folders(&[
+        f.root("Roll", "Camera"),
+        f.root(
+            if cfg!(windows) {
+                "Roll/trip"
+            } else {
+                "Roll/Trip"
+            },
+            "Camera",
+        ),
+        f.root("Roll/Trip/Movies", "Movie"),
+    ])?;
+    let roots = db.camera_entries(None)?;
+    assert_eq!(roots.len(), 2);
+    let roll = roots.iter().find(|e| e.name == "Roll").unwrap();
+    let contents = db.camera_entries(Some(roll))?;
+    assert!(contents.iter().any(|e| e.name == "Trip"));
+    for selection in [std::slice::from_ref(roll), roots.as_slice()] {
+        let slides = db.camera_slides(selection)?;
+        assert_eq!(
+            slides.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["One.jpg", "Three.mov", "Two.jpg"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_file_aliases_respect_exclusions_and_skip_links_inside_the_gallery() -> Result<()> {
+    let f = Fixture::new()?;
+    f.file("Films/Harbor.2024.mp4", "film")?;
+    let clip = f.file("Roll/Harbor.2024.mp4", "clip")?;
+    let db = &f.library;
+    db.set_folders(&[f.root("Films", "Movie"), f.root("Roll", "Camera")])?;
+    db.scan()?;
+    let aliases = [
+        f.path("Films/../Roll/Harbor.2024.mp4"),
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.path("Roll"), f.path("Alias"))?;
+            f.path("Alias/Harbor.2024.mp4")
+        },
+    ];
+    for data in ["clip", "longer clip"] {
+        fs::write(&clip, data)?;
+        for path in &aliases {
+            let Opened::Camera(entry) = db.resolve_opened(path)? else {
+                panic!("alias borrowed a film's history");
+            };
+            assert_eq!(entry.path, clip);
+            entry.validate(db)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let link = f.path("Roll/Shortcut.mp4");
+        std::os::unix::fs::symlink(&clip, &link)?;
+        assert!(db.resolve_opened(&link).is_err());
+    }
+    db.set_exclusions(&[clip.to_string_lossy().into_owned()])?;
+    for path in &aliases {
+        assert!(db.resolve_opened(path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn camera_open_file_does_not_match_an_unrelated_film() -> Result<()> {
     let f = Fixture::new()?;
     let movie = f.file("Harbor.2024.mp4", "film")?;

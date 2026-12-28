@@ -1105,10 +1105,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("Trip"))?;
         std::fs::write(dir.join("clip.mov"), "")?;
         std::fs::write(dir.join("picture.jpg"), "")?;
-        host.db.set_folders(&[crate::library::LibraryFolder {
-            path: dir.to_str().unwrap().into(),
-            kind: "Camera".into(),
-        }])?;
+        // The same Trip is both a subfolder and a separate camera root.
+        // A slideshow of Photos must still include it exactly once.
+        host.db
+            .set_folders(&[dir.clone(), dir.join("Trip")].map(|root| {
+                crate::library::LibraryFolder {
+                    path: root.to_str().unwrap().into(),
+                    kind: "Camera".into(),
+                }
+            }))?;
         let request = |msg: Value| catalog::request_for(&host, "tv", &msg, Some("active")).unwrap();
         let msg = json!({"type":"camera"});
         assert_eq!(

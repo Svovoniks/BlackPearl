@@ -296,6 +296,7 @@ impl Shell {
         self.phone
             .close_window(self.settings.read(cx).starting_installer());
         self.cancel_scan();
+        self.flush_camera_options();
         self.save_playback(false, cx);
         self.playback = Default::default();
         self.settings.update(cx, |s, cx| s.on_leave(cx));

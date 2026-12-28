@@ -55,6 +55,39 @@ impl Plan {
             .find(|r| within(path, Path::new(&r.path)))
     }
 
+    // Resolve aliases before the filename/size and title fallbacks can attach
+    // a camera file to a movie. Keep direct gallery paths intact so validation
+    // still rejects links within the gallery.
+    fn camera_path(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let camera = |p: &Path| self.owner(p).is_some_and(LibraryFolder::camera);
+        if camera(path)
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Ok(Some(path.to_owned()));
+        }
+        if !self.folders.iter().any(LibraryFolder::camera) {
+            return Ok(None);
+        }
+        let target = path.canonicalize()?;
+        for folder in self.folders.iter().filter(|f| f.camera()) {
+            let root = Path::new(&folder.path);
+            // Compare like forms (including Windows verbatim paths), then
+            // reapply ownership and exclusions using the configured spelling.
+            let Ok(resolved) = root.canonicalize() else {
+                continue;
+            };
+            if let Ok(relative) = target.strip_prefix(resolved) {
+                let candidate = root.join(relative);
+                if camera(&candidate) {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn excluded(&self, path: &Path) -> bool {
         self.excluded
             .iter()
@@ -473,7 +506,7 @@ impl Library {
         // The file picker and OS file associations both use this route.
         // Camera clips must never borrow a film's ID or write its progress.
         let plan = Plan::read(&self.connect()?)?;
-        if plan.owner(&path).is_some_and(LibraryFolder::camera) {
+        if let Some(path) = plan.camera_path(&path)? {
             return Ok(Opened::Camera(camera::Entry::opened(self, path, &plan)?));
         }
         Ok(Opened::Media(Box::new(self.match_opened(path)?)))

@@ -110,7 +110,9 @@ impl Entry {
                     "Folder unavailable"
                 );
             }
-            if path == root {
+            // The owner may be a separately configured subfolder whose
+            // capitalization differs from its directory entry on Windows.
+            if path == root || (cfg!(windows) && within(root, path)) {
                 return Ok(());
             }
         }
@@ -220,13 +222,12 @@ impl Library {
         let mut entries = Vec::new();
         ensure!(parent.kind == Kind::Folder, "Choose a folder");
         parent.validate_in(self, plan)?;
-        let owner = plan.owner(&parent.path);
         for child in fs::read_dir(&parent.path)?.flatten() {
             let path = child.path();
             if path.to_str().is_none()
                 || plan.excluded(&path)
                 || path == self.root
-                || plan.owner(&path) != owner
+                || !plan.owner(&path).is_some_and(LibraryFolder::camera)
             {
                 continue;
             }
@@ -269,7 +270,7 @@ impl Library {
         let mut opened = false;
         let mut failure = None;
         while let Some(folder) = pending.pop() {
-            if !seen.insert(folder.path.clone()) {
+            if !seen.insert(PathBuf::from(path_key(&folder.path.to_string_lossy()))) {
                 continue;
             }
             let children = match self.camera_children(&folder, &plan) {

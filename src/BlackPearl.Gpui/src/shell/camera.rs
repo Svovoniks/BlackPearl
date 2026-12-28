@@ -94,6 +94,7 @@ pub(super) struct Camera {
     summary: String,
     settings: bool,
     prefs: Preferences,
+    options_pending: bool,
     viewer: Option<Viewer>,
 }
 impl Camera {
@@ -122,6 +123,7 @@ impl Camera {
             summary: String::new(),
             settings: false,
             prefs,
+            options_pending: false,
             viewer: None,
         }
     }
