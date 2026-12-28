@@ -1359,6 +1359,18 @@ impl Rooms {
         }
         cx.notify();
     }
+    pub fn refresh_shared_library(&mut self, cx: &mut Context<Self>) {
+        if self
+            .live_room()
+            .is_some_and(|room| self.details[&room.id].share)
+        {
+            // Cancel an unfinished publication, end the previous guest lease
+            // and rebuild without changing the user's sharing preference.
+            self.share_library(false, cx);
+            self.share_library(true, cx);
+        }
+    }
+
     fn share_library(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.catalog_task = None;
         if !enabled {
@@ -1376,7 +1388,7 @@ impl Rooms {
         self.catalog_task = Some(cx.spawn(async move |view, cx| {
             let offered = cx
                 .background_executor()
-                .spawn(async move { library.all().ok().map(catalog::Offers::new) })
+                .spawn(async move { catalog::Offers::load(&library).ok() })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 if let Some(offers) = offered {

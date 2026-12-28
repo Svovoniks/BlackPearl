@@ -498,6 +498,7 @@ impl Library {
         std::fs::create_dir_all(root).with_context(|| format!("Creating {}", root.display()))?;
         let library = Self {
             root: std::path::absolute(root)?,
+            camera_folders: tokio::sync::watch::Sender::new(camera::Folders::default()),
             retention_checked: Default::default(),
             tmdb_relay: Default::default(),
         };
@@ -505,6 +506,11 @@ impl Library {
         db.execute_batch(SCHEMA)?;
         library.restore_wanted_cards(&mut db)?;
         library.configure_relay(&db)?;
+        if let Ok(folders) = get_json(&db, "folders") {
+            library
+                .camera_folders
+                .send_replace(camera::Folders::new(folders));
+        }
         Ok(library)
     }
 
@@ -542,14 +548,14 @@ impl Library {
     }
     #[cfg(test)]
     pub fn set_folders(&self, folders: &[LibraryFolder]) -> Result<()> {
-        self.replace_folders(&self.folders()?, folders)
+        self.replace_folders(&self.folders()?, folders).map(|_| ())
     }
 
     pub fn replace_folders(
         &self,
         previous: &[LibraryFolder],
         folders: &[LibraryFolder],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
@@ -585,7 +591,14 @@ impl Library {
                 clean_hierarchy(&tx)?;
             }
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        let changed =
+            previous != folders && previous.iter().chain(folders).any(LibraryFolder::camera);
+        if changed {
+            self.camera_folders
+                .send_replace(camera::Folders::new(folders.to_vec()));
+        }
+        Ok(changed)
     }
     #[cfg(test)]
     pub fn set_exclusions(&self, exclusions: &[String]) -> Result<()> {

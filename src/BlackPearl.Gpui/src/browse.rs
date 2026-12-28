@@ -347,6 +347,24 @@ impl Browse {
         }
     }
 
+    pub(crate) fn withdraw_camera_items(
+        &mut self,
+        folders: &crate::library::camera::Folders,
+        cx: &mut Context<Self>,
+    ) {
+        if self.db.items.iter().any(|m| folders.contains(m)) {
+            // set_items uses the old catalog to repair detail and season routes.
+            let items = self
+                .db
+                .items
+                .iter()
+                .filter(|m| !folders.contains(m))
+                .cloned()
+                .collect();
+            self.set_items(items, self.tracking.clone(), cx);
+        }
+    }
+
     pub fn set_items(
         &mut self,
         items: Vec<MediaItem>,

@@ -148,15 +148,18 @@ impl Settings {
         self.folders.saving = true;
         cx.notify();
         let save = cx.background_executor().spawn(async move {
-            db.replace_folders(&previous, &rows)?;
-            Ok::<_, anyhow::Error>(rows)
+            let camera_changed = db.replace_folders(&previous, &rows)?;
+            Ok::<_, anyhow::Error>((rows, camera_changed))
         });
         cx.spawn(async move |view, cx| {
             let result = save.await;
             let _ = view.update(cx, |s, cx| {
                 s.folders.saving = false;
                 match result {
-                    Ok(rows) => {
+                    Ok((rows, camera_changed)) => {
+                        if camera_changed {
+                            cx.emit(SettingsEvent::CameraFoldersChanged);
+                        }
                         s.folders.rows = rows;
                         s.folders.selected = selected;
                         s.folders.counts.clear();

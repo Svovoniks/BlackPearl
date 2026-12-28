@@ -440,6 +440,7 @@ impl Shell {
                 self.lookup.update(cx, |l, cx| l.set_theme(t, cx));
             }
             SettingsEvent::Status(s) => self.status = s.clone(),
+            SettingsEvent::CameraFoldersChanged => self.camera_folders_changed(window, cx),
             SettingsEvent::Rescan => {
                 self.folder_watch.settings_changed();
                 self.rescan(window, cx);

@@ -85,6 +85,12 @@ fn playable(item: &MediaItem) -> bool {
     item.available && !item.is_virtual && !item.path.is_empty()
 }
 
+// Check the path again at dispatch. A queue selection or a phone request
+// may have captured a row before the folder transaction finished.
+fn playable_now(db: &Library, item: &MediaItem) -> bool {
+    playable(item) && !db.camera_folders.borrow().contains(item)
+}
+
 fn on_disk(item: &MediaItem) -> bool {
     Path::new(&item.path).is_file()
 }
@@ -541,7 +547,10 @@ impl Playback {
 
 impl Shell {
     pub(super) fn item(&self, id: &str) -> Option<&MediaItem> {
-        self.items.iter().find(|m| m.id == id)
+        self.items
+            .iter()
+            .find(|m| m.id == id)
+            .filter(|m| !self.library.camera_folders.borrow().contains(m))
     }
 
     pub(super) fn prompt_file(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -585,6 +594,8 @@ impl Shell {
             return;
         }
         let db = self.library.clone();
+        let folders = db.camera_folders.subscribe();
+        let original = path.clone();
         let load = cx
             .background_executor()
             .spawn(async move { db.resolve_opened(&path) });
@@ -592,6 +603,7 @@ impl Shell {
             let item = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 match item {
+                    _ if folders.has_changed().unwrap_or(true) => s.open_path(original, window, cx),
                     Ok(m) => s.request_play(Selection::Opened(m), window, cx),
                     Err(e) => s.status = format!("Could not open the file. {e}"),
                 }
@@ -665,11 +677,15 @@ impl Shell {
             _ => return self.start_selection(selection, destination, window, cx),
         };
         let session = self.rooms.read(cx).session_id().map(str::to_owned);
+        let folders = self.library.camera_folders.subscribe();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(0) = prompt.await {
                 let _ = this.update_in(cx, |s, window, cx| {
                     // Never apply an answer to another room or a later connection.
-                    if session.is_some() && s.rooms.read(cx).session_id() == session.as_deref() {
+                    if session.is_some()
+                        && s.rooms.read(cx).session_id() == session.as_deref()
+                        && !folders.has_changed().unwrap_or(true)
+                    {
                         s.start_selection(selection, destination, window, cx);
                     }
                 });
@@ -801,7 +817,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !playable(&item) {
+        if !playable_now(&self.library, &item) {
             self.status = "This file is unavailable. Reconnect its drive and rescan.".into();
             cx.notify();
             return;
@@ -1475,6 +1491,57 @@ mod tests {
         Autoplay, Destination, MediaItem, Playback, PlaybackAction, QueueSelection, Selection,
         season_queue, siblings,
     };
+
+    #[test]
+    fn camera_change_withdraws_cached_files_before_the_scan_finishes() -> anyhow::Result<()> {
+        use crate::library::{Library, LibraryFolder, ScanMode};
+        let root = tempfile::tempdir()?;
+        let db = Library::open(root.path())?;
+        let media = tempfile::tempdir()?;
+        let movies = media.path().join("Films");
+        std::fs::create_dir(&movies)?;
+        std::fs::write(media.path().join("Clip.mp4"), [1])?;
+        std::fs::write(movies.join("Film.mp4"), [2])?;
+        let mut folders = [
+            LibraryFolder {
+                path: media.path().to_str().unwrap().into(),
+                kind: "Mixed".into(),
+            },
+            LibraryFolder {
+                path: movies.to_str().unwrap().into(),
+                kind: "Movie".into(),
+            },
+        ];
+        db.set_folders(&folders)?;
+        db.scan()?;
+        let mut items = db.all()?;
+        assert_eq!(items.len(), 2);
+        let stale = items
+            .iter()
+            .find(|m| m.path.ends_with("Clip.mp4"))
+            .unwrap()
+            .clone();
+        assert!(super::playable_now(&db, &stale));
+        let pending = db.camera_folders.subscribe();
+        folders[0].kind = "Camera".into();
+        db.set_folders(&folders)?;
+        assert!(pending.has_changed()?);
+        db.camera_folders.borrow().withdraw(&mut items);
+        let mut checked = false;
+        let result = db.scan_with_progress(ScanMode::Manual, |_, _| {
+            // The walk is still in progress, so no scan completion callback
+            // could have replaced these rows with a fresh database snapshot.
+            assert_eq!(items.len(), 1);
+            assert!(items[0].path.ends_with("Film.mp4"));
+            assert!(super::playable_now(&db, &items[0]));
+            assert!(!super::playable_now(&db, &stale));
+            checked = true;
+            false
+        });
+        assert!(checked && result.is_err());
+        assert!(!super::playable_now(&db, &stale));
+        Ok(())
+    }
 
     #[test]
     fn only_explicit_sharing_or_active_room_queues_can_start_streams() {

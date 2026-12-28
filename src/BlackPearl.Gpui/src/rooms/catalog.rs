@@ -9,7 +9,7 @@ use crate::{
         BrowsePage,
         catalog::{self, Level, Location},
     },
-    library::MediaItem,
+    library::{Library, MediaItem, camera},
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -388,12 +388,31 @@ fn home_titles(items: Vec<MediaItem>) -> (Home, Vec<MediaItem>) {
 }
 
 pub(super) struct Offers {
+    folders: Option<tokio::sync::watch::Receiver<camera::Folders>>,
     db: catalog::Catalog,
     home: Home,
     paths: HashMap<String, String>,
 }
 impl Offers {
-    pub fn new(mut items: Vec<MediaItem>) -> Arc<Self> {
+    pub fn load(library: &Library) -> Result<Arc<Self>> {
+        // Subscribe before reading. A change during the read or while this
+        // offer is waiting in the command queue invalidates the whole snapshot.
+        let folders = library.camera_folders.subscribe();
+        Ok(Self::build(library.all()?, Some(folders)))
+    }
+    pub(super) fn current(&self) -> bool {
+        self.folders
+            .as_ref()
+            .is_none_or(|folders| matches!(folders.has_changed(), Ok(false)))
+    }
+    #[cfg(any(test, debug_assertions))]
+    pub fn new(items: Vec<MediaItem>) -> Arc<Self> {
+        Self::build(items, None)
+    }
+    fn build(
+        mut items: Vec<MediaItem>,
+        folders: Option<tokio::sync::watch::Receiver<camera::Folders>>,
+    ) -> Arc<Self> {
         items.retain(|m| {
             !m.is_virtual && !m.is_extra && m.extra_of.is_none() && !m.is_music() && valid_id(&m.id)
         });
@@ -410,6 +429,7 @@ impl Offers {
             m.airs_after_season = None;
         }
         Arc::new(Self {
+            folders,
             db: catalog::Catalog::new(items),
             home,
             paths,
@@ -687,6 +707,9 @@ impl Offers {
         a.chunks(&data, number)
     }
     fn start(&self, id: &str, resume: bool) -> Option<Command> {
+        if !self.current() {
+            return None;
+        }
         let m = &self.db.items[*self.db.by_id.get(id)?];
         Some(Command::Start(
             self.paths.get(id)?.clone(),
@@ -755,6 +778,9 @@ pub(super) struct Catalog {
     pub running: Option<tokio::task::JoinHandle<Completed>>,
 }
 impl Catalog {
+    pub(super) fn shared(&self) -> bool {
+        self.offers.as_ref().is_some_and(|offers| offers.current())
+    }
     pub fn forget(&mut self, id: &str) {
         self.limits.remove(id);
         self.pointer_limits.remove(id);
@@ -877,7 +903,7 @@ impl Catalog {
         })
     }
     pub fn share(&self) -> Wire {
-        let msg = Wire::new("catalog-share").number(i64::from(self.offers.is_some()) | 2 | 4);
+        let msg = Wire::new("catalog-share").number(i64::from(self.shared()) | 2 | 4);
         if let Some(activity) = self.activity() {
             msg.with(&activity)
         } else {
@@ -915,7 +941,8 @@ impl Session {
         let Some((id, _, _)) = &self.catalog.lease else {
             return;
         };
-        if done.generation != self.catalog.generation
+        if !self.catalog.shared()
+            || done.generation != self.catalog.generation
             || !self.catalog.owns(id)
             || !self.roster.permitted(id)
         {
@@ -938,6 +965,12 @@ impl Session {
         let Some(person) = self.roster.people.iter().find(|p| p.approved && p.id == id) else {
             return Ok(());
         };
+        // Folder ownership can change before the UI's replacement Share
+        // arrives. Drop the old lease, queued work and paced artwork as well.
+        if self.catalog.offers.is_some() && !self.catalog.shared() {
+            self.catalog.offers = None;
+            self.catalog.release();
+        }
         match msg.kind.as_str() {
             "artwork-ack" => {
                 if let Some(next) = self.catalog.acknowledge(id, msg.number)

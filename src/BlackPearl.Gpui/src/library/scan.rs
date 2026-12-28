@@ -23,6 +23,11 @@ pub(super) struct Plan {
     legacy_names: bool,
 }
 
+// Both the scanner and live folder changes use the deepest configured root.
+pub(super) fn owner<'a>(folders: &'a [LibraryFolder], path: &Path) -> Option<&'a LibraryFolder> {
+    folders.iter().find(|r| within(path, Path::new(&r.path)))
+}
+
 impl Plan {
     pub(super) fn read(db: &Connection) -> Result<Self> {
         let mut folders: Vec<LibraryFolder> = store::get_json(db, "folders")?;
@@ -50,9 +55,7 @@ impl Plan {
     }
 
     pub(super) fn owner(&self, path: &Path) -> Option<&LibraryFolder> {
-        self.folders
-            .iter()
-            .find(|r| within(path, Path::new(&r.path)))
+        owner(&self.folders, path)
     }
 
     // Resolve aliases before the filename/size and title fallbacks can attach

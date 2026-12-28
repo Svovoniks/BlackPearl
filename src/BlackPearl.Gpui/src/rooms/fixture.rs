@@ -414,6 +414,85 @@ async fn two_clients_listen_together_with_album_tags() {
 }
 
 #[tokio::test]
+async fn camera_change_revokes_room_browsing_and_play_even_if_scan_is_cancelled() -> Result<()> {
+    use super::super::catalog::{Browse, Offers, Page};
+    use crate::library::{Library, LibraryFolder, ScanMode};
+
+    async fn request(guest: &Client, message: Wire) -> Wire {
+        guest.send(Command::Catalog(ALICE.into(), message)).await;
+        loop {
+            if let Update::Catalog(_, reply) = guest.next().await {
+                return reply;
+            }
+        }
+    }
+    let data = tempfile::tempdir()?;
+    let db = Library::open(data.path())?;
+    let media = tempfile::tempdir()?;
+    let movie = media.path().join("Movies");
+    std::fs::create_dir(&movie)?;
+    std::fs::write(media.path().join("Holiday.mp4"), [1; 8192])?;
+    std::fs::write(movie.join("Feature.mp4"), [2; 8192])?;
+    let mut folders = [
+        LibraryFolder {
+            path: media.path().to_str().unwrap().into(),
+            kind: "Mixed".into(),
+        },
+        LibraryFolder {
+            path: movie.to_str().unwrap().into(),
+            kind: "Movie".into(),
+        },
+    ];
+    db.set_folders(&folders)?;
+    db.scan()?;
+    let old = Offers::load(&db)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let fixture = tokio::spawn(service(listener));
+    let alice = Client::new(&address, true).await;
+    let bob = Client::new(&address, false).await;
+    bob.until(|s| s.host() == Some(ALICE)).await;
+    alice.send(Command::Share(Some(old.clone()))).await;
+    bob.until(|s| s.library_browsing).await;
+    let browse = |n| {
+        Wire::new("catalog-browse")
+            .number(n)
+            .with(&Browse::default())
+    };
+    let initial: Page = request(&bob, browse(1)).await.read()?;
+    assert_eq!(initial.total, 2);
+    let clip = &initial
+        .entries
+        .iter()
+        .find(|e| e.title == "Holiday")
+        .unwrap()
+        .id;
+    let play = |n| Wire::new("catalog-watch").number(n).to(clip);
+    folders[0].kind = "Camera".into();
+    db.set_folders(&folders)?;
+    assert!(
+        db.scan_with_progress(ScanMode::Manual, |_, _| false)
+            .is_err()
+    );
+    // The session can still have its old lease when the UI learns about the commit.
+    assert_eq!(request(&bob, play(2)).await.kind, "catalog-error");
+    assert_eq!(request(&bob, browse(3)).await.kind, "catalog-error");
+    alice.send(Command::Share(None)).await;
+    bob.until(|s| !s.library_browsing).await;
+    alice.send(Command::Share(Some(Offers::load(&db)?))).await;
+    bob.until(|s| s.library_browsing).await;
+    // A snapshot built before the change can arrive after the replacement.
+    alice.send(Command::Share(Some(old))).await;
+    db.scan()?;
+    let current: Page = request(&bob, browse(4)).await.read()?;
+    assert_eq!(current.total, 1);
+    assert_eq!(current.entries[0].title, "Feature");
+    assert_eq!(request(&bob, play(5)).await.kind, "catalog-error");
+    fixture.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_clients_stream_seek_and_change_roles() {
     timeout(Duration::from_secs(35), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

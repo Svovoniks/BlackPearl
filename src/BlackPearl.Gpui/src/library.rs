@@ -95,6 +95,9 @@ pub struct ScanReport {
 #[derive(Clone, Debug)]
 pub struct Library {
     pub(crate) root: PathBuf,
+    // A folder commit revokes snapshots in every clone, including the room
+    // worker, without waiting for a scan or the next UI event.
+    pub(crate) camera_folders: tokio::sync::watch::Sender<camera::Folders>,
     retention_checked: std::sync::Arc<std::sync::Mutex<i64>>,
     pub(crate) tmdb_relay: std::sync::Arc<crate::lookup::http::Relay>,
 }

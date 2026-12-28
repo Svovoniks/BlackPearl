@@ -4,6 +4,33 @@ use super::*;
 use scan::Plan;
 use std::fs;
 
+#[derive(Debug, Default)]
+pub(crate) struct Folders(Vec<LibraryFolder>);
+
+impl Folders {
+    pub(super) fn new(mut folders: Vec<LibraryFolder>) -> Self {
+        if !folders.iter().any(LibraryFolder::camera) {
+            return Self::default();
+        }
+        // Keep all nested categories, with the same precedence as the scanner.
+        folders.sort_by_key(|f| std::cmp::Reverse(f.path.len()));
+        Self(folders)
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub fn contains(&self, item: &MediaItem) -> bool {
+        !item.is_virtual
+            && scan::owner(&self.0, Path::new(&item.path)).is_some_and(LibraryFolder::camera)
+    }
+
+    pub fn withdraw(&self, items: &mut Vec<MediaItem>) {
+        items.retain(|item| !self.contains(item));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
