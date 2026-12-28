@@ -1153,6 +1153,45 @@ fn phone_progress_before_a_queued_desktop_write_survives_the_next_pause() -> Res
 }
 
 #[test]
+fn unpaused_exit_cannot_replay_a_superseded_sample() -> Result<()> {
+    for action in ["exit", "continue", "seek", "end"] {
+        let f = Fixture::new()?;
+        f.save("film", None, "")?;
+        let db = &f.host.db;
+        db.save_progress("film", 31_000, 120_000, false)?;
+        let item = db.all()?.remove(0);
+        f.host
+            .state
+            .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+        let mut desktop = store::PlaybackProgress::default();
+        let mut job = None;
+        desktop.playing(db, &item, 31_100, 120_000, |save| job = Some(save))?;
+        f.ask(json!({"type":"progress","id":"film","positionMs":67000,"durationMs":120000}));
+        job.unwrap()();
+        assert_eq!(db.all()?.remove(0).position_ms, 67_000);
+        // Stop, navigation or shutdown can flush the same sample again.
+        if action == "exit" {
+            for _ in 0..2 {
+                desktop.save(db, &item, 31_100, 120_000, false, false)?;
+                assert_eq!(db.all()?.remove(0).position_ms, 67_000);
+            }
+            desktop.playing(db, &item, 31_100, 120_000, |_| panic!("replayed"))?;
+        } else if action == "continue" {
+            desktop.save(db, &item, 31_500, 120_000, false, false)?;
+            assert_eq!(db.all()?.remove(0).position_ms, 31_500);
+        } else if action == "seek" {
+            desktop.seek();
+            desktop.save(db, &item, 31_100, 120_000, true, false)?;
+            assert_eq!(db.all()?.remove(0).position_ms, 31_100);
+        } else {
+            desktop.save(db, &item, 31_100, 120_000, false, true)?;
+            assert!(db.all()?.remove(0).watched);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_progress_racing_the_final_paused_sample_wins() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;

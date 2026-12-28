@@ -153,6 +153,7 @@ enum PlayingSave {
 
 struct PendingSave {
     position_ms: i64,
+    expected: ResumePoint,
     started: Instant,
     result: async_channel::Receiver<Result<Option<PlayingSave>>>,
 }
@@ -176,7 +177,8 @@ impl PlaybackProgress {
         self.seeking
             || (paused && self.pending.is_some())
             || self.last_save.is_none_or(|(at, position)| {
-                position != position_ms && (paused || at.elapsed() >= Duration::from_secs(5))
+                position != position_ms
+                    && (paused || self.observed.is_some() || at.elapsed() >= Duration::from_secs(5))
             })
     }
 
@@ -219,6 +221,7 @@ impl PlaybackProgress {
         let (tx, result) = async_channel::bounded(1);
         self.pending = Some(PendingSave {
             position_ms,
+            expected,
             started: Instant::now(),
             result,
         });
@@ -281,6 +284,10 @@ impl PlaybackProgress {
                 Ok(Some(point))
             }
             Some(PlayingSave::Superseded(point)) => {
+                // Consume the rejected position just like a superseded pause.
+                // Stop or close must not replay it. A different playing sample
+                // can retry immediately using the observed database value.
+                self.last_save = Some((pending.started, pending.position_ms));
                 self.observed = Some(point);
                 Ok(None)
             }
@@ -299,6 +306,13 @@ impl PlaybackProgress {
     ) -> Result<Option<ResumePoint>> {
         // Flush in order on pause, seek, navigation, completion or close. A
         // failed periodic write must not suppress this newer, explicit save.
+        // A busy worker may never have acquired the writer. If the flush
+        // retries that very sample, keep its original comparison too.
+        let retry = self
+            .pending
+            .as_ref()
+            .filter(|save| save.position_ms == position_ms)
+            .map(|save| save.expected);
         let previous = self.finish_pending(true);
         let unchanged = self.last_save.is_some_and(|(_, pos)| pos == position_ms);
         if !ended && !self.seeking && (!self.reported || (!paused && unchanged)) {
@@ -306,8 +320,13 @@ impl PlaybackProgress {
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
-        let expected =
-            (paused && !ended && !self.seeking).then(|| (self.checkpoint(item), unchanged));
+        let expected = if ended || self.seeking {
+            None
+        } else if paused {
+            Some((self.checkpoint(item), unchanged))
+        } else {
+            retry.map(|point| (point, false))
+        };
         let saved = Library::write_progress(
             &mut library.connect()?,
             &item.id,

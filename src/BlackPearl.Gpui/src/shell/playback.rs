@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
     Local,
+    // A phone can request a different decoder start without editing the
+    // catalog checkpoint that the first progress write must compare against.
+    LocalAt(i64),
     Room,
 }
 
@@ -19,7 +22,8 @@ impl Destination {
     fn start_ms(self, item: &MediaItem) -> i64 {
         match self {
             Self::Local if !item.is_music() => item.position_ms.max(0),
-            Self::Local | Self::Room => 0,
+            Self::LocalAt(ms) if !item.is_music() => ms.max(0),
+            Self::Local | Self::LocalAt(_) | Self::Room => 0,
         }
     }
 }
@@ -621,7 +625,7 @@ impl Shell {
             return;
         }
         let prompt = match destination {
-            Destination::Local if room.warn_before_leaving() => window.prompt(
+            Destination::Local | Destination::LocalAt(_) if room.warn_before_leaving() => window.prompt(
                 PromptLevel::Warning,
                 "Leave the room to play this?",
                 Some("Playing on this computer leaves the room and its voice chat. Choose Watch together or Listen together to play for everyone."),
@@ -716,7 +720,7 @@ impl Shell {
                 item.position_ms = 0;
             }
         }
-        if destination == Destination::Local
+        if destination != Destination::Room
             && (self.rooms.read(cx).connected() || self.rooms.read(cx).joining())
         {
             self.rooms.update(cx, |r, cx| r.leave(cx));
@@ -739,12 +743,14 @@ impl Shell {
     pub(super) fn start_phone_item(
         &mut self,
         item: MediaItem,
+        position_ms: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.playback.play_all = false;
+        self.playback.order.reset();
         self.playback.show_order.reset();
-        self.start_item(item, Destination::Local, window, cx);
+        self.start_item(item, Destination::LocalAt(position_ms), window, cx);
     }
 
     fn start_item(
@@ -793,13 +799,27 @@ impl Shell {
         source: String,
         title: String,
         start: i64,
-        item: Option<MediaItem>,
+        mut item: Option<MediaItem>,
         room: bool,
         playing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.save_playback(false, cx);
+        // Reopening the same title can have just flushed a newer checkpoint
+        // from the outgoing decoder. The requested start remains independent.
+        if let Some(next) = &mut item
+            && self
+                .playback
+                .current
+                .as_ref()
+                .is_some_and(|old| old.id == next.id)
+            && let Some(saved) = self.item(&next.id)
+        {
+            next.position_ms = saved.position_ms;
+            next.last_played = saved.last_played;
+            next.watched = saved.watched;
+        }
         self.playback.current = item;
         self.playback.offer = None;
         self.playback.room = room;
@@ -1491,6 +1511,35 @@ mod tests {
             ..items[1].clone()
         };
         assert_eq!(Destination::Local.start_ms(&track), 0);
+        assert_eq!(Destination::LocalAt(45_000).start_ms(&track), 0);
+    }
+
+    #[test]
+    fn a_phone_start_overrides_the_decoder_position_only() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::library::Library::open(root.path())?;
+        db.save(&movie("film"))?;
+        for competing_save in [false, true] {
+            db.save_progress("film", 31_000, 120_000, false)?;
+            let item = db.all()?.remove(0);
+            let start = Destination::LocalAt(67_000).start_ms(&item);
+            assert_eq!((start, item.position_ms), (67_000, 31_000));
+            let mut desktop = super::PlaybackProgress::default();
+            let mut job = None;
+            desktop.playing(&db, &item, start, 120_000, |save| job = Some(save))?;
+            if competing_save {
+                db.save_progress("film", 85_000, 120_000, false)?;
+            }
+            job.unwrap()();
+            // Pause before the next playing sample, then close while paused.
+            assert!(desktop.report(start + 225, true));
+            for _ in 0..2 {
+                desktop.save(&db, &item, start + 225, 120_000, true, false)?;
+                let expected = if competing_save { 85_000 } else { 67_225 };
+                assert_eq!(db.all()?.remove(0).position_ms, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

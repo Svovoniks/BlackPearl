@@ -496,6 +496,33 @@ fn explicit_saves_resolve_the_playing_checkpoint_before_phone_seek_and_end() -> 
 }
 
 #[test]
+fn an_unpaused_retry_after_a_busy_write_checks_for_intervening_progress() -> Result<()> {
+    for competing_save in [false, true] {
+        let f = Fixture::new()?;
+        let db = &f.library;
+        let film = MediaItem {
+            id: "film".into(),
+            path: "film.mp4".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        db.save(&film)?;
+        let mut desktop = store::PlaybackProgress::default();
+        let writer = db.connect()?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        desktop.playing(db, &film, 31_100, 120_000, |save| save())?;
+        writer.execute_batch("ROLLBACK")?;
+        if competing_save {
+            db.save_progress("film", 67_000, 120_000, false)?;
+        }
+        desktop.save(db, &film, 31_100, 120_000, false, false)?;
+        let expected = if competing_save { 67_000 } else { 31_100 };
+        assert_eq!(db.all()?.remove(0).position_ms, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn unchanged_pause_does_not_wait_for_a_library_writer() -> Result<()> {
     use std::time::{Duration, Instant};
 
