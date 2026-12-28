@@ -32,10 +32,16 @@ use languages::Preferences;
 use native::{Command, Playback, Session};
 pub(crate) use native::{check_player, finish_shutdown};
 use std::{
+    cell::Cell,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+// GPUI exposes hide_cursor_until_mouse_moves on the running platform, not App.
+pub(crate) struct CursorPlatform(pub Rc<dyn gpui::Platform>);
+impl gpui::Global for CursorPlatform {}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Repeat {
@@ -133,6 +139,12 @@ enum Drag {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum VolumePart {
+    Button,
+    Slider,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Action {
     Back,
     Close,
@@ -195,6 +207,7 @@ struct Music {
 }
 
 const COUNTDOWN: Duration = Duration::from_secs(15);
+const HIDE_CURSOR: Duration = Duration::from_secs(1);
 const HIDE_CONTROLS: Duration = Duration::from_millis(2600);
 const HIDE_VOLUME: Duration = Duration::from_millis(1500);
 
@@ -303,11 +316,12 @@ pub struct Player {
     drag: Option<Drag>,
     scrub: Option<i64>,
     volume_shown: Option<Instant>,
-    volume_hovered: bool,
+    volume_hovered: Option<VolumePart>,
     pending_click: Option<Instant>,
     last_move: Instant,
+    cursor_idle: bool,
     controls_visible: bool,
-    over_controls: bool,
+    over_controls: Rc<Cell<bool>>,
     last_progress: Instant,
     reported: Option<(i64, i64, bool)>,
     viewport_height: f32,
@@ -412,11 +426,12 @@ impl Player {
             drag: None,
             scrub: None,
             volume_shown: None,
-            volume_hovered: false,
+            volume_hovered: None,
             pending_click: None,
             last_move: Instant::now(),
+            cursor_idle: false,
             controls_visible: true,
-            over_controls: false,
+            over_controls: Default::default(),
             last_progress: Instant::now(),
             reported: None,
             viewport_height: window.viewport_size().height.into(),
@@ -556,10 +571,11 @@ impl Player {
         self.scrub = None;
         self.volume_shown = None;
         self.pending_click = None;
-        self.volume_hovered = false;
+        self.volume_hovered = None;
         self.last_move = Instant::now();
+        self.cursor_idle = false;
         self.controls_visible = true;
-        self.over_controls = false;
+        self.over_controls.set(false);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1051,7 +1067,7 @@ impl Player {
             }
             redraw = true;
         }
-        if !self.volume_hovered
+        if self.volume_hovered.is_none()
             && self.drag != Some(Drag::Volume)
             && self
                 .volume_shown
@@ -1060,18 +1076,22 @@ impl Player {
             self.volume_shown = None;
             redraw = true;
         }
-        let visible = (self.paused() && !self.fullscreen)
-            || self.music.is_some()
-            || self.state.audio_only
-            || self.menu.is_some()
-            || self.over_controls
-            || self.volume_hovered
-            || self.drag.is_some()
-            || self.last_move.elapsed() < HIDE_CONTROLS;
-        if self.pip.is_none() && visible != self.controls_visible {
+        let idle = self.last_move.elapsed();
+        if !self.cursor_idle && idle >= HIDE_CURSOR {
+            // Also sample the pointer over the current layout on a paused frame.
+            self.cursor_idle = true;
+            redraw = true;
+        }
+        let pinned =
+            (self.paused() && !self.fullscreen) || self.music.is_some() || self.state.audio_only;
+        // Hover can keep the bars up, but a notice moving under a stationary
+        // pointer must not bring them back and move itself out of the way.
+        let active = self.controls_visible && (self.over_controls.get() || idle < HIDE_CONTROLS);
+        let visible = active || (self.pip.is_none() && (pinned || self.interacting()));
+        if visible != self.controls_visible {
             if !visible {
                 let focus = self.focus.clone();
-                let handle = self.main;
+                let handle = self.pip.unwrap_or(self.main);
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, cx| {
                         if focus.contains_focused(window, cx) {
@@ -1089,8 +1109,12 @@ impl Player {
         }
         true
     }
+    fn interacting(&self) -> bool {
+        self.menu.is_some() || self.volume_hovered.is_some() || self.drag.is_some()
+    }
     fn show_controls(&mut self, cx: &mut Context<Self>) {
         self.last_move = Instant::now();
+        self.cursor_idle = false;
         if !self.controls_visible {
             self.controls_visible = true;
             self.sync_subtitle_margin();
@@ -1192,6 +1216,7 @@ impl Player {
                 cx.emit(PlayerEvent::QueueRequest(QueueRequest::Refresh));
             }
             self.volume_shown = None;
+            self.volume_hovered = None;
             cx.notify();
             return;
         }
@@ -1475,6 +1500,8 @@ impl Player {
                         .detach();
                         cx.emit(PlayerEvent::Back);
                         this.focus(window, cx);
+                        this.volume_hovered = None;
+                        this.volume_shown = None;
                         this.controls_visible = false;
                         this.sync_subtitle_margin();
                     });

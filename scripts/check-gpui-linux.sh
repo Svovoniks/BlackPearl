@@ -47,7 +47,7 @@ capture() {
     sleep 0.4
     local X Y WIDTH HEIGHT
     eval "$(xdotool getwindowgeometry --shell "$wid")"
-    ffmpeg -y -loglevel error -f x11grab -draw_mouse 0 -video_size "${WIDTH}x${HEIGHT}" \
+    ffmpeg -y -loglevel error -f x11grab -draw_mouse "${2:-0}" -video_size "${WIDTH}x${HEIGHT}" \
         -i "$DISPLAY+$X,$Y" -frames:v 1 -threads 1 "$data/$name.png"
 }
 focus_app() {
@@ -325,6 +325,39 @@ ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 -t 90 -c:v libx264 -pr
 launch -Arguments "$movie"
 focus_app
 sleep 1
+# The 16:9 picture leaves black bars in this 1280x850 window. Include the
+# real cursor in the grabs so hiding just the controls cannot pass.
+move 640 23; capture moving 1
+sleep 0.6; capture cursor-idle 1
+sleep 1.3; capture header-idle 1
+move 198 811; sleep 2.7; capture play-hover 1
+move 480 811; sleep 2.7; capture dock-gap 1
+# The last painted row and the first pixel outside the bar.
+move 480 833; sleep 2.7; capture dock-border 1
+move 480 834; sleep 2.7; capture below-dock 1
+move 1024 811; sleep 0.5; move 1023 710; sleep 2.7; capture volume-hover 1
+python3 - "$data" <<'PY'
+import pathlib, subprocess, sys
+def pixels(name, crop='iw:56:0:0'):
+    return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i',
+        str(pathlib.Path(sys.argv[1]) / (name+'.png')), '-vf', 'crop='+crop,
+        '-f', 'rawvideo', '-pix_fmt', 'gray', '-'])
+def header_cursor(name):
+    return max(pixels(name, '60:56:620:0')) > 100
+assert header_cursor('moving'), 'Missing cursor after motion'
+assert not header_cursor('cursor-idle'), 'Idle cursor stayed over video'
+assert max(pixels('cursor-idle')) > 100, 'Controls hid before their timeout'
+assert max(pixels('header-idle')) < 10, 'Cursor or controls stayed over the empty title bar'
+assert max(pixels('play-hover')) > 100, 'Controls disappeared over Play'
+# Only the pointer draws bright pixels between the time and Audio.
+assert max(pixels('dock-gap', '48:36:472:804')) > 100, 'Cursor disappeared inside the dock'
+assert max(pixels('dock-gap')) > 100, 'Controls disappeared inside the dock'
+assert max(pixels('dock-border', '48:22:472:828')) > 100, 'Cursor disappeared on the dock border'
+assert max(pixels('dock-border')) > 100, 'Controls disappeared on the dock border'
+assert max(pixels('below-dock', '48:22:472:828')) < 10, 'Cursor stayed below the dock'
+assert max(pixels('below-dock')) < 10, 'Controls stayed below the dock'
+assert max(pixels('volume-hover')) > 100, 'Controls disappeared over the volume slider'
+PY
 move 768 740
 xdotool key space
 sleep 0.6
