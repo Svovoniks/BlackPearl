@@ -144,6 +144,12 @@ impl SegmentInput {
         let pad_until = self
             .pad_audio_until
             .filter(|&end| audio.is_some() && end >= start_ms + 11);
+        // FFmpeg 6 can exit successfully with only AAC when the seek lands
+        // beyond the last picture. Trigger the TV's earlier-input retry.
+        // Keep the retry itself and intentionally empty sub-frame tails valid.
+        if pad_until.is_some() && start_ms > 0 && !self.preroll {
+            cmd.args(["-abort_on", "empty_output_stream"]);
+        }
         let filtered;
         let graph = if lead > 0 || tail > 0 {
             // The first decoded frame after a TS seek may be later than
@@ -162,9 +168,21 @@ impl SegmentInput {
                 ("", start + 4.)
             };
             let window = format!("start={start:.6}:end={end:.6}");
+            // A long audio outro can outlast even the full preroll. Once
+            // we've tried cloning a real picture, fill any remaining time
+            // with black. An empty video window can report EOF at the old
+            // picture's timestamp. Anchor those frames to this segment
+            // without shifting any real frames inside the window.
+            let outro = if self.preroll && pad_until.is_some() && start_ms > 0 {
+                format!(
+                    "tpad=stop_mode=add:stop_duration=4,setpts='PTS+max(0,ceil({start:.6}/TB)-STARTPTS)',trim=end={end:.6},"
+                )
+            } else {
+                String::new()
+            };
             // Discard the lead-in before scaling. The subtitle decoder
             // still receives earlier packets and holds the active picture.
-            filtered = graph.replacen("]scale=", &format!("]{pad}trim={window},scale="), 1);
+            filtered = graph.replacen("]scale=", &format!("]{pad}trim={window},{outro}scale="), 1);
             &filtered
         } else {
             graph

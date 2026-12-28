@@ -237,14 +237,67 @@ fn delayed_tv_audio_keeps_the_first_video_piece_playable() -> Result<()> {
     assert_eq!(prepared["kind"], "direct");
     assert_eq!(prepared["audioOnly"], true);
     let stream = f.watch("tv", json!({"type":"watch", "id":"delayed.mkv"}));
-    let tail = format!("stream/{}/2", stream["streamId"].as_str().unwrap());
+    // Piece 2 begins half a second after the last picture, beyond the
+    // normal 350 ms audio lead. Recovery should hold the real last frame.
+    let pixels = decode_tv_tail(&f, &stream, 2)?;
+    assert!(pixels.iter().any(|&v| v > 32));
+    let piece = format!("stream/{}/0", stream["streamId"].as_str().unwrap());
+    let (_, data) = f
+        .host
+        .media
+        .read("tv", &piece, 0, 262144)
+        .expect("first TV segment");
+    std::fs::write(f.root.path().join("first.ts"), data)?;
+    let samples = f.ffmpeg(&[
+        "-i", "first.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+    ])?;
+    assert!(samples.len() >= 3 * 96000);
+    assert!(samples[..96000].iter().all(|s| *s == 0));
+    assert!(samples[2 * 96000..].iter().any(|s| *s != 0));
+    Ok(())
+}
+
+#[test]
+fn tv_audio_plays_beyond_the_last_picture_and_the_bounded_preroll() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24:d=7.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=21",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "48",
+        "-c:a",
+        "aac",
+        "outro.mkv",
+    ])?;
+    let stream = f.watch("tv", json!({"type":"watch", "id":"outro.mkv"}));
+    assert_eq!(stream["segments"], 6);
+    // Even the full 12-second lead-in starts after the picture ends.
+    let pixels = decode_tv_tail(&f, &stream, 5)?;
+    assert!(pixels.iter().all(|&v| v < 32));
+    Ok(())
+}
+
+fn decode_tv_tail(f: &Fixture, stream: &Value, index: u64) -> Result<Vec<u8>> {
+    let tail = format!("stream/{}/{index}", stream["streamId"].as_str().unwrap());
     let (_, last) = f
         .host
         .media
         .read("tv", &tail, 0, 262144)
         .expect("TV audio tail");
-    // Piece 2 begins half a second after the last picture, beyond the
-    // normal 350 ms audio lead. Both outputs must be decodable.
     std::fs::write(f.root.path().join("last.ts"), last)?;
     let pixels = f.ffmpeg(&[
         "-i",
@@ -264,20 +317,7 @@ fn delayed_tv_audio_keeps_the_first_video_piece_playable() -> Result<()> {
         "-i", "last.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
     ])?;
     assert!(audio.len() >= 90000 && audio.iter().any(|s| *s != 0));
-    let piece = format!("stream/{}/0", stream["streamId"].as_str().unwrap());
-    let (_, data) = f
-        .host
-        .media
-        .read("tv", &piece, 0, 262144)
-        .expect("first TV segment");
-    std::fs::write(f.root.path().join("first.ts"), data)?;
-    let samples = f.ffmpeg(&[
-        "-i", "first.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
-    ])?;
-    assert!(samples.len() >= 3 * 96000);
-    assert!(samples[..96000].iter().all(|s| *s == 0));
-    assert!(samples[2 * 96000..].iter().any(|s| *s != 0));
-    Ok(())
+    Ok(pixels)
 }
 
 #[test]
