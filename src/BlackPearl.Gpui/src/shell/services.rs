@@ -227,6 +227,11 @@ impl Shell {
             return;
         }
         let mut state = self.player.read(cx).phone_state();
+        // Publishing pause allows phone saves. If a playing sample is still
+        // queued, publish on the next tick so it cannot overwrite the phone.
+        if state["playing"] == false && !self.playback.progress.can_publish_pause() {
+            return;
+        }
         state["type"] = json!("state");
         state["media"] = json!(self.playback.title.is_some());
         state["title"] = json!(self.playback.title);

@@ -418,6 +418,86 @@ fn no_media_exclusions_music_and_transport_streams() -> Result<()> {
 }
 
 #[test]
+fn playing_coalesces_saves_and_retries_a_busy_library_at_the_latest_position() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let film = MediaItem {
+        id: "film".into(),
+        path: "film.mp4".into(),
+        kind: "Movie".into(),
+        ..Default::default()
+    };
+    db.save(&film)?;
+    let mut desktop = store::PlaybackProgress::default();
+    let mut job = None;
+    desktop.playing(db, &film, 12_000, 120_000, |save| job = Some(save))?;
+    // Delay the worker. New frames must neither wait nor queue more jobs.
+    desktop.playing(db, &film, 12_500, 120_000, |_| panic!("duplicate worker"))?;
+    assert!(db.setting("position:film")?.is_none());
+
+    let writer = db.connect()?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let save = job.unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        save();
+        let _ = done.send(());
+    });
+    let finished = wait.recv_timeout(std::time::Duration::from_secs(2));
+    writer.execute_batch("ROLLBACK")?;
+    worker.join().unwrap();
+    finished.expect("Periodic save waited for the writer");
+    desktop.playing(db, &film, 13_500, 120_000, |save| save())?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("13500"));
+    let checkpoint = desktop.playing(db, &film, 14_000, 120_000, |_| panic!("too soon"))?;
+    assert_eq!(checkpoint.unwrap().position_ms, 13_500);
+
+    assert!(desktop.report(14_500, true));
+    desktop.save(db, &film, 14_500, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("14500"));
+    Ok(())
+}
+
+#[test]
+fn explicit_saves_resolve_the_playing_checkpoint_before_phone_seek_and_end() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let film = MediaItem {
+        id: "film".into(),
+        path: "film.mp4".into(),
+        kind: "Movie".into(),
+        ..Default::default()
+    };
+    db.save(&film)?;
+    let mut desktop = store::PlaybackProgress::default();
+    let mut job = None;
+    desktop.playing(db, &film, 31_000, 120_000, |save| job = Some(save))?;
+    // Publishing pause lets the phone save even before the decoder reports
+    // the final paused position. Never let a queued sample overwrite it.
+    assert!(!desktop.can_publish_pause());
+    job.unwrap()();
+    assert!(desktop.can_publish_pause());
+    db.save_progress("film", 67_000, 120_000, false)?;
+    assert!(desktop.report(31_250, true));
+    desktop.save(db, &film, 31_250, 120_000, true, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("67000"));
+
+    let mut replay = store::PlaybackProgress::default();
+    replay.playing(db, &film, 68_000, 120_000, |save| save())?;
+    replay.seek();
+    replay.save(db, &film, 25_000, 120_000, false, false)?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("25000"));
+
+    let mut ending = store::PlaybackProgress::default();
+    ending.playing(db, &film, 85_000, 120_000, |save| save())?;
+    ending.save(db, &film, 120_000, 120_000, true, true)?;
+    ending.playing(db, &film, 119_000, 120_000, |_| panic!("resaved credits"))?;
+    assert_eq!(db.setting("watched:film")?.as_deref(), Some("true"));
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("0"));
+    Ok(())
+}
+
+#[test]
 fn unchanged_pause_does_not_wait_for_a_library_writer() -> Result<()> {
     use std::time::{Duration, Instant};
 

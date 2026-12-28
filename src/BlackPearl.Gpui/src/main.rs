@@ -344,6 +344,8 @@ fn run(mut options: Options) -> Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(640.))),
                 window_decorations: Some(WindowDecorations::Client),
+                // Video stays visible while another window has keyboard focus.
+                inactive_frame_interval: None,
                 titlebar: Some(TitlebarOptions {
                     title: Some("BlackPearl".into()),
                     appears_transparent: true,

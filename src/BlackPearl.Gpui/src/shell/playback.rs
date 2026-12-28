@@ -1068,15 +1068,26 @@ impl Shell {
             return;
         };
         let player = self.player.read(cx);
-        match self.playback.progress.save(
+        let result = self.playback.progress.save(
             &self.library,
             current,
             player.position_ms(),
             player.duration_ms(),
             player.paused(),
             ended,
-        ) {
+        );
+        self.saved_progress(result);
+    }
+
+    fn saved_progress(
+        &mut self,
+        result: anyhow::Result<Option<crate::library::store::ResumePoint>>,
+    ) {
+        match result {
             Ok(Some(point)) => {
+                let Some(current) = &self.playback.current else {
+                    return;
+                };
                 if let Some(m) = self.items.iter_mut().find(|m| m.id == current.id) {
                     m.position_ms = point.position_ms;
                     m.watched = point.watched;
@@ -1243,8 +1254,25 @@ impl Shell {
                 if self.playback.room {
                     self.rooms.update(cx, |r, _| r.set_duration(*duration_ms));
                 }
-                if self.playback.progress.report(*position_ms, *paused) {
-                    self.save_playback(false, cx);
+                if *paused {
+                    if self.playback.progress.report(*position_ms, true) {
+                        self.save_playback(false, cx);
+                    }
+                } else if let Some(current) =
+                    self.playback.current.as_ref().filter(|m| !m.is_music())
+                {
+                    let result = self.playback.progress.playing(
+                        &self.library,
+                        current,
+                        *position_ms,
+                        *duration_ms,
+                        |save| {
+                            cx.background_executor()
+                                .spawn(async move { save() })
+                                .detach()
+                        },
+                    );
+                    self.saved_progress(result);
                 }
                 return;
             }

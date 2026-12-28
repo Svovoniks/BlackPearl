@@ -24,6 +24,16 @@ pub(super) fn wanted_ids(db: &Connection) -> Result<HashSet<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn busy(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(DatabaseBusy | DatabaseLocked)
+    )
+}
+
 pub(crate) fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
@@ -124,6 +134,13 @@ pub(crate) struct PlaybackProgress {
     seeking: bool,
     last_save: Option<(Instant, i64)>,
     checkpoint: Option<ResumePoint>,
+    pending: Option<PendingSave>,
+}
+
+struct PendingSave {
+    position_ms: i64,
+    started: Instant,
+    result: async_channel::Receiver<Result<Option<ResumePoint>>>,
 }
 
 impl PlaybackProgress {
@@ -143,6 +160,7 @@ impl PlaybackProgress {
         }
         self.reported = true;
         self.seeking
+            || (paused && self.pending.is_some())
             || self.last_save.is_none_or(|(at, position)| {
                 position != position_ms && (paused || at.elapsed() >= Duration::from_secs(5))
             })
@@ -150,6 +168,86 @@ impl PlaybackProgress {
 
     pub fn seek(&mut self) {
         self.seeking = true;
+    }
+
+    // The single sender belongs to the worker until it finishes writing.
+    pub fn can_publish_pause(&self) -> bool {
+        self.pending.as_ref().is_none_or(|s| s.result.is_closed())
+    }
+
+    // Only the periodic playing sample may be deferred. Keep at most one
+    // transaction in flight and retry a busy library with the next sample.
+    pub fn playing(
+        &mut self,
+        library: &Library,
+        item: &MediaItem,
+        position_ms: i64,
+        duration_ms: i64,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) -> Result<Option<ResumePoint>> {
+        if self.seeking {
+            return self.save(library, item, position_ms, duration_ms, false, false);
+        }
+        let saved = self.finish_pending(false)?;
+        if self.pending.is_some() || !self.report(position_ms, false) {
+            return Ok(saved);
+        }
+        let library = library.clone();
+        let id = item.id.clone();
+        let watched = item.watched;
+        let (tx, result) = async_channel::bounded(1);
+        self.pending = Some(PendingSave {
+            position_ms,
+            started: Instant::now(),
+            result,
+        });
+        spawn(Box::new(move || {
+            let save = || {
+                let mut db = library.connect()?;
+                db.busy_timeout(Duration::ZERO)?;
+                Library::write_progress(
+                    &mut db,
+                    &id,
+                    position_ms,
+                    duration_ms,
+                    false,
+                    watched,
+                    None,
+                )
+            };
+            let _ = tx.try_send(save());
+        }));
+        Ok(saved)
+    }
+
+    fn finish_pending(&mut self, wait: bool) -> Result<Option<ResumePoint>> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        let result = if wait {
+            pending
+                .result
+                .recv_blocking()
+                .context("Progress worker stopped")?
+        } else {
+            match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(async_channel::TryRecvError::Empty) => {
+                    self.pending = Some(pending);
+                    return Ok(None);
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        if result.as_ref().is_err_and(busy) {
+            return Ok(None);
+        }
+        let point = result?;
+        self.last_save = Some((pending.started, pending.position_ms));
+        if point.is_some() {
+            self.checkpoint = point;
+        }
+        Ok(point)
     }
 
     pub fn save(
@@ -161,9 +259,12 @@ impl PlaybackProgress {
         paused: bool,
         ended: bool,
     ) -> Result<Option<ResumePoint>> {
+        // Flush in order on pause, seek, navigation, completion or close. A
+        // failed periodic write must not suppress this newer, explicit save.
+        let previous = self.finish_pending(true);
         let unchanged = self.last_save.is_some_and(|(_, pos)| pos == position_ms);
         if !ended && !self.seeking && (!self.reported || (!paused && unchanged)) {
-            return Ok(None);
+            return previous;
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
@@ -176,7 +277,8 @@ impl PlaybackProgress {
             });
             (previous, unchanged)
         });
-        let saved = library.write_progress(
+        let saved = Library::write_progress(
+            &mut library.connect()?,
             &item.id,
             position_ms,
             duration_ms,
@@ -341,12 +443,20 @@ impl Library {
         duration_ms: i64,
         ended: bool,
     ) -> Result<()> {
-        self.write_progress(id, position_ms, duration_ms, ended, true, None)?;
+        Self::write_progress(
+            &mut self.connect()?,
+            id,
+            position_ms,
+            duration_ms,
+            ended,
+            true,
+            None,
+        )?;
         Ok(())
     }
 
     fn write_progress(
-        &self,
+        db: &mut Connection,
         id: &str,
         position_ms: i64,
         duration_ms: i64,
@@ -357,7 +467,6 @@ impl Library {
         if position_ms < 0 && !ended {
             return Ok(None);
         }
-        let mut db = self.connect()?;
         // Navigation and phone reloads can ask to save an unchanged pause
         // while a scan holds the writer. A deferred, read-only snapshot can
         // decide those cases without waiting for the scan to finish.

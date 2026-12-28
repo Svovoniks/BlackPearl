@@ -236,8 +236,16 @@ struct Output {
     size: AtomicU64,
     stop: AtomicBool,
     wake: SyncSender<()>,
+    frame_ready: async_channel::Sender<()>,
 }
 impl Output {
+    fn publish(&self, frame: Frame) {
+        self.inbox.lock().unwrap().frame = Some(frame);
+        // The UI takes the latest picture. One outstanding wake is enough,
+        // even when the window is hidden or the compositor falls behind.
+        let _ = self.frame_ready.try_send(());
+    }
+
     fn resize(&self, w: u32, h: u32) {
         let size = ((w.clamp(1, 7680) as u64) << 32) | h.clamp(1, 4320) as u64;
         if self.size.swap(size, Ordering::Relaxed) != size {
@@ -250,6 +258,7 @@ pub struct Session {
     seek_epoch: std::cell::Cell<u64>,
     tx: Sender<Command>,
     output: Arc<Output>,
+    pub frame_ready: async_channel::Receiver<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -269,11 +278,13 @@ impl Session {
     pub fn start(options: Options) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (wake, updates) = mpsc::sync_channel(1);
+        let (frame_ready, frames) = async_channel::bounded(1);
         let output = Arc::new(Output {
             inbox: Default::default(),
             size: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             wake,
+            frame_ready,
         });
         output.resize(options.width, options.height);
         let sink = output.clone();
@@ -288,6 +299,7 @@ impl Session {
         Ok(Self {
             tx,
             output,
+            frame_ready: frames,
             worker: Some(worker),
             seek_epoch: Default::default(),
         })
@@ -794,7 +806,7 @@ impl Renderer {
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
-            self.output.inbox.lock().unwrap().frame = Some(Frame {
+            self.output.publish(Frame {
                 width,
                 height,
                 bgra,
@@ -816,10 +828,10 @@ mod tests {
         assert_eq!(seconds(1), "0.001");
     }
 
-    #[test]
-    fn later_seeks_supersede_in_flight_progress_but_keep_errors() {
-        let (tx, _rx) = mpsc::channel();
+    fn test_session() -> (Session, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
         let (wake, _) = mpsc::sync_channel(1);
+        let (frame_ready, frames) = async_channel::bounded(1);
         let session = Session {
             seek_epoch: Default::default(),
             tx,
@@ -828,9 +840,37 @@ mod tests {
                 size: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 wake,
+                frame_ready,
             }),
+            frame_ready: frames,
             worker: None,
         };
+        (session, rx)
+    }
+
+    #[test]
+    fn a_slow_window_gets_one_wake_and_the_latest_picture() {
+        let (session, _rx) = test_session();
+        let publish = |level| {
+            session.output.publish(Frame {
+                width: 1,
+                height: 1,
+                bgra: vec![level, 0, 0, 255],
+            })
+        };
+        publish(1);
+        publish(2);
+        assert_eq!(session.frame_ready.try_recv(), Ok(()));
+        assert!(session.frame_ready.try_recv().is_err());
+        assert_eq!(session.take().frame.unwrap().bgra[0], 2);
+        publish(3);
+        assert_eq!(session.frame_ready.try_recv(), Ok(()));
+        assert_eq!(session.take().frame.unwrap().bgra[0], 3);
+    }
+
+    #[test]
+    fn later_seeks_supersede_in_flight_progress_but_keep_errors() {
+        let (session, _rx) = test_session();
         let publish = |epoch, ms| {
             let mut inbox = session.output.inbox.lock().unwrap();
             inbox.seek_epoch = epoch;

@@ -331,12 +331,14 @@ sleep 0.6
 xdotool key --delay 120 Right Right
 capture paused
 sleep 0.7
-python3 - "$data" <<'PY'
-import sqlite3, pathlib, subprocess, sys, time
+python3 - "$data" "$wid" <<'PY'
+import os, sqlite3, pathlib, subprocess, sys, time
 db = sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db')
-positions = db.execute("select cast(value as integer) from settings where key like 'position:%'").fetchall()
-assert any(t >= 20_000 for (t,) in positions), positions
-print('Player saved the position after both seeks', positions)
+def position():
+    return db.execute("select cast(value as integer) from settings where key like 'position:%'").fetchone()[0]
+paused = position()
+assert paused >= 20_000, paused
+print('Player saved the position after both seeks', paused)
 # Simulate a background scan holding the writer while the user changes
 # volume. The latest adjustment must persist before the player closes.
 db.execute('begin immediate')
@@ -353,6 +355,25 @@ for _ in range(50):
     time.sleep(.1)
 assert volume() == ('95',), volume()
 print('Player saved the latest volume after SQLite released the writer.')
+
+# Resume under a write lock and hold it across the next five-second save.
+# Check the picture itself. The audio clock can advance while GPUI hangs.
+db.execute('begin immediate')
+subprocess.run(['xdotool', 'key', 'space'], check=True)
+time.sleep(6)
+frames = subprocess.check_output([
+    'ffmpeg', '-loglevel', 'error', '-f', 'x11grab', '-window_id', sys.argv[2],
+    '-draw_mouse', '0', '-framerate', '4', '-i', os.environ['DISPLAY'],
+    '-vf', 'crop=iw/2:ih/2', '-frames:v', '3', '-f', 'framemd5', '-'], timeout=10)
+db.rollback()
+pictures = {line.split(b',')[-1] for line in frames.splitlines() if not line.startswith(b'#')}
+assert len(pictures) > 1, 'Picture froze while the library writer was busy'
+for _ in range(50):
+    if position() >= paused + 5000:
+        break
+    time.sleep(.1)
+assert position() >= paused + 5000, 'Playback did not retry the missed checkpoint'
+print('Picture kept advancing during a concurrent write and progress recovered.')
 PY
 launch -Stop
 
