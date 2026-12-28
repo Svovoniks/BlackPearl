@@ -824,7 +824,8 @@ impl Shell {
         self.playback.offer = None;
         self.playback.room = room;
         self.playback.title = Some(title.clone());
-        self.playback.progress = PlaybackProgress::default();
+        self.playback.progress =
+            PlaybackProgress::begin(&self.library, self.playback.current.as_ref());
         self.languages(cx);
         self.player.update(cx, |p, cx| {
             p.open(source.into(), title, start, cx);

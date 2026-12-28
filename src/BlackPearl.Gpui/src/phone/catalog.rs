@@ -313,7 +313,6 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
         None
     };
     let progress = PhoneProgress {
-        order: store::progress_order(),
         id: id.to_owned(),
         watched,
         rewatch_finished: rewatch.as_deref() == Some("0"),
@@ -327,6 +326,7 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
             .unwrap_or_default()
             .max(0),
     };
+    host.db.phone_written(id);
     tx.commit()?;
     host.event(PhoneEvent::Progress(progress));
     Ok(())

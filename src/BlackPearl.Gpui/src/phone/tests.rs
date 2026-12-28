@@ -1192,6 +1192,135 @@ fn unpaused_exit_cannot_replay_a_superseded_sample() -> Result<()> {
 }
 
 #[test]
+fn stale_snapshot_after_a_pause_cannot_break_the_next_handoff() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    db.save_progress("film", 31_000, 120_000, false)?;
+    let mut pending = PendingProgress::default();
+    pending.start();
+    let (mut snapshot, _) = db.all_with_tracking()?;
+    let original = snapshot[0].clone();
+    let mut catalog = original.clone();
+    let mut desktop = store::PlaybackProgress::default();
+    assert!(desktop.report(35_250, true));
+    let update = desktop
+        .save(db, &original, 35_250, 120_000, true, false)?
+        .unwrap();
+    update.apply(&mut catalog);
+    assert_eq!(catalog.position_ms, 35_250);
+    pending.finish(&mut snapshot);
+    catalog = snapshot.remove(0);
+    assert_eq!(catalog.position_ms, 31_000);
+    assert!(
+        desktop
+            .save(db, &original, 35_250, 120_000, true, false)?
+            .is_none()
+    );
+    // The new session can recover the saved position even while a scan
+    // holds SQLite's writer, without seeing its uncommitted edits.
+    let writer = db.connect()?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    store::put(&writer, "position:film", "43000")?;
+    let mut next = store::PlaybackProgress::begin(db, Some(&catalog));
+    writer.execute_batch("ROLLBACK")?;
+    next.playing(db, &catalog, 85_000, 120_000, |save| save())?;
+    assert!(next.report(85_225, true));
+    for _ in 0..2 {
+        next.save(db, &catalog, 85_225, 120_000, true, false)?;
+        assert_eq!(db.all()?.remove(0).position_ms, 85_225);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_phone_position_before_a_worker_survives_pause_and_retry() -> Result<()> {
+    for action in ["pause", "busy", "retry", "late event", "after commit"] {
+        let f = Fixture::new()?;
+        f.save("film", None, "")?;
+        let db = &f.host.db;
+        db.save_progress("film", 9_950, 120_000, false)?;
+        let original = db.all()?.remove(0);
+        let mut catalog = original.clone();
+        let mut desktop = store::PlaybackProgress::begin(db, Some(&original));
+        let mut job = None;
+        let sample = if action == "after commit" {
+            9_950
+        } else {
+            10_050
+        };
+        desktop.playing(db, &original, sample, 120_000, |save| job = Some(save))?;
+        if matches!(action, "busy" | "retry") {
+            let writer = db.connect()?;
+            writer.execute_batch("BEGIN IMMEDIATE")?;
+            job.take().unwrap()();
+            writer.execute_batch("ROLLBACK")?;
+        } else if action == "after commit" {
+            job.take().unwrap()();
+        }
+        f.host
+            .state
+            .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+        f.ask(json!({"type":"progress","id":"film","positionMs":9950,"durationMs":120000,"final":true}));
+        let PhoneEvent::Progress(update) = f.events.try_recv()? else {
+            panic!("expected phone progress")
+        };
+        if action != "late event" {
+            assert!(update.apply(&mut catalog));
+        }
+        if let Some(save) = job {
+            save();
+        }
+        if action == "retry" {
+            desktop.playing(db, &original, sample, 120_000, |save| save())?;
+        }
+        if action == "busy" {
+            desktop.save(db, &original, sample, 120_000, false, false)?;
+        }
+        assert_eq!(db.all()?.remove(0), original, "{action}");
+        for _ in 0..2 {
+            desktop.save(db, &original, 10_125, 120_000, true, false)?;
+            assert_eq!(db.all()?.remove(0), original, "{action}");
+        }
+        desktop.seek();
+        desktop.save(db, &original, 23_000, 120_000, true, false)?;
+        assert_eq!(db.all()?.remove(0).position_ms, 23_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_reports_only_supersede_outstanding_samples_for_the_same_title() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    f.save("other", None, "")?;
+    let db = &f.host.db;
+    let film = db.all()?.into_iter().find(|m| m.id == "film").unwrap();
+    let mut desktop = store::PlaybackProgress::begin(db, Some(&film));
+    let mut job = None;
+    desktop.playing(db, &film, 12_000, 120_000, |save| job = Some(save))?;
+    f.host
+        .state
+        .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+    f.ask(json!({"type":"progress","id":"other","positionMs":13000,"durationMs":120000}));
+    job.unwrap()();
+    assert_eq!(db.setting("position:other")?.as_deref(), Some("13000"));
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("12000"));
+    f.ask(json!({"type":"progress","id":"film","positionMs":9900,"durationMs":120000}));
+    assert!(
+        desktop
+            .save(db, &film, 12_000, 120_000, true, false)?
+            .is_none()
+    );
+    let fresh = db.all()?.into_iter().find(|m| m.id == "film").unwrap();
+    assert_eq!(fresh.position_ms, 9_900);
+    let mut next = store::PlaybackProgress::begin(db, Some(&fresh));
+    next.playing(db, &fresh, 12_000, 120_000, |save| save())?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("12000"));
+    Ok(())
+}
+
+#[test]
 fn unchanged_pause_delivers_the_checkpoint_for_the_next_handoff() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;
@@ -1249,7 +1378,6 @@ fn newer_phone_progress_survives_late_desktop_delivery_and_handoff() -> Result<(
                 panic!("expected phone progress")
             };
             assert!(update.apply(&mut catalog));
-            desktop.phone_saved(update.order);
             assert_eq!(catalog.position_ms, phone);
             let late = match delivery {
                 "playing" => {

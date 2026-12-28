@@ -86,6 +86,7 @@ pub struct ScanReport {
 pub struct Library {
     pub(crate) root: PathBuf,
     retention_checked: std::sync::Arc<std::sync::Mutex<i64>>,
+    phone_writes: std::sync::Arc<store::PhoneWrites>,
     pub(crate) tmdb_relay: std::sync::Arc<crate::lookup::http::Relay>,
 }
 

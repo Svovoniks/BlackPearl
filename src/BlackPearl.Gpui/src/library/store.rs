@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -60,13 +64,41 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-// The desktop worker and phone host take their sequence numbers while
-// holding SQLite's writer lock. Delivery to this process's UI can be out
-// of order even when two writes leave identical resume values.
-pub(crate) fn progress_order() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static ORDER: AtomicU64 = AtomicU64::new(1);
-    ORDER.fetch_add(1, Ordering::Relaxed)
+// A phone report below ten seconds can leave every resume field unchanged.
+// The phone host and player share the Library. Invalidate only the affected
+// title's outstanding samples, including those still waiting for a writer.
+#[derive(Debug, Default)]
+pub(super) struct PhoneWrites(Mutex<HashMap<String, Weak<AtomicBool>>>);
+
+#[derive(Clone)]
+struct PhoneRevision(Arc<AtomicBool>);
+
+impl PhoneRevision {
+    fn changed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Library {
+    fn phone_revision(&self, id: &str) -> PhoneRevision {
+        let mut active = self.phone_writes.0.lock().unwrap();
+        if let Some(flag) = active.get(id).and_then(Weak::upgrade) {
+            return PhoneRevision(flag);
+        }
+        active.retain(|_, flag| flag.strong_count() > 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        active.insert(id.to_owned(), Arc::downgrade(&flag));
+        PhoneRevision(flag)
+    }
+
+    // Called before releasing the SQLite writer, independently of when the
+    // corresponding UI event arrives. Never hold the mutex across SQLite I/O.
+    pub(crate) fn phone_written(&self, id: &str) {
+        let mut active = self.phone_writes.0.lock().unwrap();
+        if let Some(flag) = active.remove(id).and_then(|w| w.upgrade()) {
+            flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +150,13 @@ enum OnMatch {
     Confirm,
 }
 
+#[derive(Clone, Copy)]
+struct Expected<'a> {
+    point: ResumePoint,
+    on_match: OnMatch,
+    phone: Option<&'a PhoneRevision>,
+}
+
 enum ProgressWrite {
     Skip(Option<ResumePoint>),
     Save(ResumePoint),
@@ -154,12 +193,20 @@ fn progress_write(
     db: &Connection,
     id: &str,
     position_ms: i64,
-    expected: Option<(ResumePoint, OnMatch)>,
+    expected: Option<Expected<'_>>,
 ) -> Result<ProgressWrite> {
     let Some(mut point) = read_progress(db, id)? else {
         return Ok(ProgressWrite::Skip(None));
     };
-    if let Some((old, on_match)) = expected {
+    if let Some(Expected {
+        point: old,
+        on_match,
+        phone,
+    }) = expected
+    {
+        if phone.is_some_and(PhoneRevision::changed) {
+            return Ok(ProgressWrite::Skip(None));
+        }
         // Undoing a Details mark reveals zero, undoing a card or phone
         // mark reveals the previous place. A newer phone save takes priority.
         let toggled = old.watched != point.watched
@@ -199,11 +246,13 @@ pub(crate) struct PlaybackProgress {
     // sample, but never for a pause from the superseded desktop session.
     observed: Option<ResumePoint>,
     pending: Option<PendingSave>,
-    latest_phone_write: u64,
+    // Keep the revision through a busy retry or pause. Only a different
+    // playing sample, an explicit seek or a new session may take over.
+    sample: Option<(i64, PhoneRevision)>,
 }
 
 enum PlayingSave {
-    Saved(ResumePoint, u64),
+    Saved(ResumePoint),
     Superseded(ResumePoint),
 }
 
@@ -215,6 +264,28 @@ struct PendingSave {
 }
 
 impl PlaybackProgress {
+    // A catalog read that began before a pause can finish after it. Take the
+    // new decoder's comparison point directly from one WAL snapshot after
+    // flushing the old decoder. Never wait for a writer or change the requested
+    // start. If the read fails, the usual catalog comparison still applies.
+    pub fn begin(library: &Library, item: Option<&MediaItem>) -> Self {
+        let Some(item) = item.filter(|item| !item.is_music()) else {
+            return Self::default();
+        };
+        let phone = library.phone_revision(&item.id);
+        let read = || -> Result<_> {
+            let mut db = library.connect()?;
+            db.busy_timeout(Duration::ZERO)?;
+            let snapshot = db.transaction()?;
+            read_progress(&snapshot, &item.id)
+        };
+        Self {
+            checkpoint: read().ok().flatten(),
+            sample: Some((item.position_ms, phone)),
+            ..Self::default()
+        }
+    }
+
     fn finished(&self) -> bool {
         self.last_save.is_some() && !self.reported && !self.seeking
     }
@@ -236,10 +307,6 @@ impl PlaybackProgress {
                 position != position_ms
                     && (paused || self.observed.is_some() || at.elapsed() >= Duration::from_secs(5))
             })
-    }
-
-    pub fn phone_saved(&mut self, order: u64) {
-        self.latest_phone_write = self.latest_phone_write.max(order);
     }
 
     pub fn seek(&mut self) {
@@ -273,6 +340,13 @@ impl PlaybackProgress {
         let mut expected = self.observed.unwrap_or_else(|| self.checkpoint(item));
         // before_mark is session bookkeeping, never stored in the database.
         expected.before_mark = None;
+        let phone = self
+            .sample
+            .as_ref()
+            .filter(|(pos, _)| *pos == position_ms)
+            .map(|(_, revision)| revision.clone())
+            .unwrap_or_else(|| library.phone_revision(&id));
+        self.sample = Some((position_ms, phone.clone()));
         let (tx, result) = async_channel::bounded(1);
         self.pending = Some(PendingSave {
             position_ms,
@@ -290,10 +364,9 @@ impl PlaybackProgress {
                 let Some(point) = read_progress(&tx, &id)? else {
                     return Ok(None);
                 };
-                if point != expected {
+                if point != expected || phone.changed() {
                     return Ok(Some(PlayingSave::Superseded(point)));
                 }
-                let order = progress_order();
                 let saved = Library::commit_progress(
                     tx,
                     &id,
@@ -303,7 +376,7 @@ impl PlaybackProgress {
                     watched,
                     point,
                 )?;
-                Ok(Some(PlayingSave::Saved(saved, order)))
+                Ok(Some(PlayingSave::Saved(saved)))
             };
             let _ = tx.try_send(save());
         }));
@@ -333,14 +406,18 @@ impl PlaybackProgress {
             return Ok(None);
         }
         match result? {
-            Some(PlayingSave::Saved(point, order)) => {
+            Some(PlayingSave::Saved(point)) => {
                 self.last_save = Some((pending.started, pending.position_ms));
                 self.checkpoint = Some(point);
                 self.observed = None;
-                Ok((order > self.latest_phone_write).then_some(ProgressUpdate {
-                    point,
-                    expected: Some(pending.expected),
-                }))
+                Ok(self
+                    .sample
+                    .as_ref()
+                    .is_none_or(|(_, phone)| !phone.changed())
+                    .then_some(ProgressUpdate {
+                        point,
+                        expected: Some(pending.expected),
+                    }))
             }
             Some(PlayingSave::Superseded(point)) => {
                 // Consume the rejected position just like a superseded pause.
@@ -379,6 +456,7 @@ impl PlaybackProgress {
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
+        let phone = self.sample.as_ref().map(|(_, revision)| revision);
         let expected = if ended || self.seeking {
             None
         } else if paused {
@@ -392,10 +470,20 @@ impl PlaybackProgress {
             } else {
                 OnMatch::Skip
             };
-            Some((self.checkpoint(item), on_match))
+            Some(Expected {
+                point: self.checkpoint(item),
+                on_match,
+                phone,
+            })
         } else {
-            retry.map(|point| (point, OnMatch::Write))
+            retry.map(|point| Expected {
+                point,
+                on_match: OnMatch::Write,
+                phone,
+            })
         };
+        let next_phone =
+            (expected.is_none() || phone.is_none()).then(|| library.phone_revision(&item.id));
         let saved = Library::write_progress(
             &mut library.connect()?,
             &item.id,
@@ -411,6 +499,9 @@ impl PlaybackProgress {
         self.reported = !ended;
         self.seeking = false;
         if saved.is_some() {
+            if let Some(phone) = next_phone {
+                self.sample = Some((position_ms, phone));
+            }
             self.checkpoint = saved;
             self.observed = None;
         }
@@ -428,6 +519,7 @@ impl Library {
         let library = Self {
             root: std::path::absolute(root)?,
             retention_checked: Default::default(),
+            phone_writes: Default::default(),
             tmdb_relay: Default::default(),
         };
         let mut db = library.connect()?;
@@ -585,7 +677,7 @@ impl Library {
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
-        expected: Option<(ResumePoint, OnMatch)>,
+        expected: Option<Expected<'_>>,
     ) -> Result<Option<ResumePoint>> {
         if position_ms < 0 && !ended {
             return Ok(None);

@@ -70,7 +70,6 @@ pub enum PhoneEvent {
 /// decoder's original resume point separate from this library projection.
 #[derive(Clone, Debug)]
 pub(crate) struct PhoneProgress {
-    pub order: u64,
     pub id: String,
     position_ms: i64,
     duration_ms: i64,
