@@ -330,7 +330,9 @@ fn run(mut options: Options) -> Result<()> {
     let library = Library::open(&options.data)?;
     let startup = std::rc::Rc::new(std::cell::Cell::new(Ok(())));
     let outcome = startup.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    gpui::Application::with_platform(platform.clone()).run(move |cx: &mut App| {
+        cx.set_global(player::CursorPlatform(platform));
         theme::initialize_fonts(cx);
         #[cfg(any(windows, target_os = "linux"))]
         theme::initialize_motion(cx);
