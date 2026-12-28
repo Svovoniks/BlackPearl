@@ -137,7 +137,7 @@ impl Layout {
 impl Player {
     // Use each visible panel's bounds, even when one mouse move reveals it
     // under a stationary pointer. Exclude the fades and empty title-bar space.
-    fn control_area(&self) -> impl IntoElement + use<> {
+    fn control_area(&self) -> impl IntoElement + Styled + use<> {
         let hovered = self.over_controls.clone();
         gpui::canvas(
             move |bounds, window, _| {
@@ -149,6 +149,12 @@ impl Player {
         )
         .absolute()
         .inset_0()
+    }
+
+    fn bordered_control_area(&self) -> impl IntoElement + use<> {
+        // Absolute children start inside the parent's border. Include the
+        // painted edge of border_1 panels without extending past it.
+        self.control_area().inset(px(-1.))
     }
 
     fn hint(&self, action: Action) -> Option<&'static str> {
@@ -281,11 +287,13 @@ impl Player {
     }
 
     fn header_chip(&self) -> Div {
-        glass().child(self.control_area()).bg(linear_gradient(
-            180.,
-            linear_color_stop(rgba(0x202028e6), 0.),
-            linear_color_stop(rgba(0x0e0e12dc), 1.),
-        ))
+        glass()
+            .child(self.bordered_control_area())
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x202028e6), 0.),
+                linear_color_stop(rgba(0x0e0e12dc), 1.),
+            ))
     }
 
     fn header(
@@ -736,7 +744,7 @@ impl Player {
                     .pt(px(2.))
                     .pb(px(8.))
                     // The entire dock, including the gaps between groups, is one panel.
-                    .child(self.control_area())
+                    .child(self.bordered_control_area())
                     .child(self.timeline(layout, cx))
                     .child(
                         row()
@@ -1152,7 +1160,7 @@ impl Player {
             .border_color(rgba(LINE))
             .rounded(px(16.))
             .occlude()
-            .child(self.control_area())
+            .child(self.bordered_control_area())
             .child(
                 div()
                     .text_size(px(10.))
@@ -1285,7 +1293,7 @@ impl Player {
             .border_color(rgba(LINE))
             .rounded(px(16.))
             .occlude()
-            .child(self.control_area())
+            .child(self.bordered_control_area())
             .gap(px(10.))
             .child(
                 row()
