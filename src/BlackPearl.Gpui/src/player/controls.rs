@@ -42,13 +42,6 @@ fn glass() -> Div {
             linear_color_stop(rgba(0xffffff0a), 1.),
         ))
 }
-fn header_chip() -> Div {
-    glass().bg(linear_gradient(
-        180.,
-        linear_color_stop(rgba(0x202028e6), 0.),
-        linear_color_stop(rgba(0x0e0e12dc), 1.),
-    ))
-}
 fn fade(angle: f32) -> gpui::Background {
     linear_gradient(
         angle,
@@ -142,6 +135,28 @@ impl Layout {
 }
 
 impl Player {
+    // Use each visible panel's bounds, even when one mouse move reveals it
+    // under a stationary pointer. Exclude the fades and empty title-bar space.
+    fn control_area(&self) -> impl IntoElement + Styled + use<> {
+        let hovered = self.over_controls.clone();
+        gpui::canvas(
+            move |bounds, window, _| {
+                if window.is_window_hovered() && bounds.contains(&window.mouse_position()) {
+                    hovered.set(true);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn bordered_control_area(&self) -> impl IntoElement + use<> {
+        // Absolute children start inside the parent's border. Include the
+        // painted edge of border_1 panels without extending past it.
+        self.control_area().inset(px(-1.))
+    }
+
     fn hint(&self, action: Action) -> Option<&'static str> {
         Some(match action {
             Action::Play if self.intends_playback() => "Pause (Space)",
@@ -271,6 +286,16 @@ impl Player {
             .child(icon(code, 13., color))
     }
 
+    fn header_chip(&self) -> Div {
+        glass()
+            .child(self.bordered_control_area())
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x202028e6), 0.),
+                linear_color_stop(rgba(0x0e0e12dc), 1.),
+            ))
+    }
+
     fn header(
         &self,
         layout: Layout,
@@ -296,7 +321,7 @@ impl Player {
             .pl(px(9.))
             .gap(px(6.))
             .bg(fade(180.))
-            .child(header_chip().flex_none().child(
+            .child(self.header_chip().flex_none().child(
                 self.button(Action::Back, cx).size(px(26.)).child(icon(
                     0xe72b,
                     11.,
@@ -311,7 +336,7 @@ impl Player {
                     .overflow_hidden()
                     .when(!full, crate::window_controls::titlebar)
                     .child(
-                        header_chip()
+                        self.header_chip()
                             .px(px(12.))
                             .gap(px(8.))
                             .min_w_0()
@@ -344,7 +369,7 @@ impl Player {
                 (rgb(0x3fb97a).into(), "Connected")
             };
             bar = bar.child(
-                header_chip()
+                self.header_chip()
                     .px(px(10.))
                     .gap(px(7.))
                     .text_size(px(11.5))
@@ -355,7 +380,7 @@ impl Player {
         }
         if room && layout.height >= 300. {
             bar = bar.child(
-                header_chip().child(
+                self.header_chip().child(
                     self.button(Action::Share, cx)
                         .px(px(10.))
                         .gap(px(6.))
@@ -377,7 +402,7 @@ impl Player {
             );
         }
         bar = bar.child(
-            header_chip()
+            self.header_chip()
                 .flex_none()
                 .p(px(1.))
                 .when(room, |el| {
@@ -442,7 +467,7 @@ impl Player {
                 }),
         );
         if !full {
-            let mut caption = row().flex_none().h(px(46.));
+            let mut caption = row().flex_none().h(px(46.)).child(self.control_area());
             for (action, code) in [
                 (Action::Minimize, 0xe921),
                 (
@@ -470,9 +495,7 @@ impl Player {
         } else {
             bar = bar.pr(px(14.));
         }
-        bar.occlude().on_mouse_move(
-            cx.listener(move |this, event, _, cx| this.move_pointer(layout, event, cx)),
-        )
+        bar.occlude()
     }
 
     fn timeline(&self, layout: Layout, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -660,8 +683,9 @@ impl Player {
         };
         let volume = row()
             .id("volume-group")
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.volume_hover(*hovered, cx);
+                this.volume_hover(VolumePart::Button, *hovered, cx);
             }))
             .child(
                 self.segment(Action::Sound, volume_icon, cx)
@@ -709,9 +733,6 @@ impl Player {
             .child(
                 column()
                     .occlude()
-                    .on_mouse_move(
-                        cx.listener(move |this, event, _, cx| this.move_pointer(layout, event, cx)),
-                    )
                     .on_scroll(cx.listener(Self::volume_wheel))
                     .w(px(width))
                     .h(px(DOCK_HEIGHT))
@@ -722,6 +743,8 @@ impl Player {
                     .px(px(10.))
                     .pt(px(2.))
                     .pb(px(8.))
+                    // The entire dock, including the gaps between groups, is one panel.
+                    .child(self.bordered_control_area())
                     .child(self.timeline(layout, cx))
                     .child(
                         row()
@@ -734,8 +757,12 @@ impl Player {
                     ),
             )
     }
-    fn volume_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.volume_hovered = hovered;
+    fn volume_hover(&mut self, part: VolumePart, hovered: bool, cx: &mut Context<Self>) {
+        // Moving directly to the slider can deliver its enter before the button's leave.
+        if !hovered && self.volume_hovered != Some(part) {
+            return;
+        }
+        self.volume_hovered = hovered.then_some(part);
         self.volume_shown = Some(Instant::now());
         cx.notify();
     }
@@ -752,6 +779,7 @@ impl Player {
         };
         center()
             .id("volume-slider")
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .track_focus(&self.volume_focus)
             .focus_visible(|d| d.border_color(self.theme.accent))
             .on_key_down(cx.listener(|this, event, _, cx| this.slider_key(Drag::Volume, event, cx)))
@@ -766,11 +794,10 @@ impl Player {
             .border_color(rgba(LINE))
             .cursor_pointer()
             .occlude()
-            .on_mouse_move(
-                cx.listener(move |this, event, _, cx| this.move_pointer(layout, event, cx)),
-            )
             .on_scroll(cx.listener(Self::volume_wheel))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.volume_hover(*hovered, cx)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.volume_hover(VolumePart::Slider, *hovered, cx)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1133,6 +1160,7 @@ impl Player {
             .border_color(rgba(LINE))
             .rounded(px(16.))
             .occlude()
+            .child(self.bordered_control_area())
             .child(
                 div()
                     .text_size(px(10.))
@@ -1198,6 +1226,7 @@ impl Player {
                 .w_full()
                 .bg(rgba(0x17181ff2))
                 .occlude()
+                .child(self.control_area())
                 .child(
                     row()
                         .pl(px(10.))
@@ -1264,6 +1293,7 @@ impl Player {
             .border_color(rgba(LINE))
             .rounded(px(16.))
             .occlude()
+            .child(self.bordered_control_area())
             .gap(px(10.))
             .child(
                 row()
@@ -1404,11 +1434,6 @@ impl Player {
     fn move_pointer(&mut self, layout: Layout, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let x: f32 = event.position.x.into();
         let y: f32 = event.position.y.into();
-        self.over_controls = self.pip.is_none()
-            && (y < 61.
-                || (y >= layout.height - DOCK_HEIGHT - layout.dock_bottom()
-                    && x >= layout.dock_left
-                    && x <= layout.dock_left + layout.dock_width));
         self.show_controls(cx);
         match self.drag {
             Some(Drag::Volume) => self.set_volume(layout.volume(y), cx),
@@ -1451,6 +1476,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        self.show_controls(cx);
         if self.menu.is_some() {
             self.close_menu();
             cx.notify();
@@ -1539,6 +1565,7 @@ impl Player {
                 d.child(
                     self.button(Action::Play, cx)
                         .occlude()
+                        .child(self.control_area())
                         .size(px(52.))
                         .rounded_full()
                         .bg(rgb(INK))
@@ -1556,6 +1583,7 @@ impl Player {
             .child(
                 self.button(Action::Pip, cx)
                     .occlude()
+                    .child(self.control_area())
                     .absolute()
                     .top(px(6.))
                     .right(px(6.))
@@ -1568,6 +1596,7 @@ impl Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pip = self.pip == Some(window.window_handle());
+        self.over_controls.set(false);
         let target = output_size(window);
         if pip || self.pip.is_none() {
             self.present_frame(window, cx);
@@ -1610,14 +1639,6 @@ impl Render for Player {
             .track_focus(&self.focus)
             .tab_group()
             .tab_stop(false)
-            .on_mouse_exit(cx.listener(|this, _, window, cx| {
-                this.over_controls = false;
-                this.volume_hovered = false;
-                if this.pip == Some(window.window_handle()) {
-                    this.controls_visible = false;
-                    cx.notify();
-                }
-            }))
             .relative()
             .overflow_hidden()
             .bg(rgb(0x000000))
@@ -1630,12 +1651,6 @@ impl Render for Player {
                     this.voice_key(false, cx);
                     cx.stop_propagation();
                 }
-            }))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if pip && edge != resize_edge(event.position, viewport) {
-                    cx.notify();
-                }
-                this.move_pointer(layout, event, cx)
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1679,6 +1694,7 @@ impl Render for Player {
                     root = root.child(
                         center().absolute().top(px(75.)).w_full().child(
                             div()
+                                .child(self.control_area())
                                 .px(px(18.))
                                 .py(px(9.))
                                 .rounded(px(20.))
@@ -1714,7 +1730,7 @@ impl Render for Player {
                             .take(if pip { 1 } else { 3 })
                             .rev()
                             .map(|notice| {
-                                header_chip()
+                                self.header_chip()
                                     .px(px(10.))
                                     .max_w_full()
                                     .child(div().min_w_0().truncate().child(notice.clone()))
@@ -1758,6 +1774,53 @@ impl Render for Player {
             } else if let Some(folding) = self.menu_motion.folding(window) {
                 root = root.child(folding);
             }
+        }
+        // Listen above the occluding bars and cards, but let clicks and
+        // scrolls through to their usual targets.
+        root = root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    if pip && edge != resize_edge(event.position, viewport) {
+                        cx.notify();
+                    }
+                    this.move_pointer(layout, event, cx)
+                }))
+                .on_mouse_exit(cx.listener(|this, _, window, cx| {
+                    this.over_controls.set(false);
+                    this.volume_hovered = None;
+                    if this.pip == Some(window.window_handle()) {
+                        this.controls_visible = false;
+                        cx.notify();
+                    }
+                })),
+        );
+        if self.cursor_idle
+            && self.session.is_some()
+            && self.music.is_none()
+            && !self.state.audio_only
+            && !self.interacting()
+            && window.is_window_hovered()
+            && cx.is_cursor_visible()
+        {
+            let hovered = self.over_controls.clone();
+            root = root.child(
+                gpui::canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |_, hitbox, window, cx| {
+                        // Use the hit test that keeps working after a keyboard
+                        // shortcut but still excludes dialogs covering the player.
+                        if !hovered.get() && hitbox.should_handle_scroll(window) {
+                            cx.global::<CursorPlatform>()
+                                .0
+                                .hide_cursor_until_mouse_moves();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         root
     }
