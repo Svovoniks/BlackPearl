@@ -501,6 +501,8 @@ The stable Linux executable at `/usr/lib/blackpearl/blackpearl` requests only
 verifies the download in the profile's `updates` directory and opens it with
 the desktop's file handler. The system installer handles confirmation and
 authentication. BlackPearl stays open because the installer can be cancelled.
+Scheduled checks skip the open download notice so its instructions stay
+visible until the user chooses **Done** or requests a new check manually.
 After installation the user restarts BlackPearl. **Show package** locates the
 verified file for manual installation if needed. This requires no APT repository.
 Debian installs through 0.3.200 need a one-time manual upgrade.

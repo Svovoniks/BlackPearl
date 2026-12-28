@@ -25,6 +25,17 @@ pub(super) struct Updates {
     reporting: Policy,
 }
 
+impl Updates {
+    fn check_target(&self, manual: bool) -> Option<Installation> {
+        // A timer must not replace Show package with a fresh download
+        // while the user is confirming installation or looking for the file.
+        if self.busy || self.progress.is_some() || (!manual && self.downloaded_deb.is_some()) {
+            return None;
+        }
+        self.installation
+    }
+}
+
 impl Settings {
     pub(super) fn load_diagnostics(&mut self) {
         self.updates.reporting = self.root.as_deref().map(Policy::read).unwrap_or_default();
@@ -38,12 +49,9 @@ impl Settings {
         Ok(())
     }
     fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(installation) = self.updates.installation else {
+        let Some(installation) = self.updates.check_target(manual) else {
             return;
         };
-        if self.updates.busy || self.updates.progress.is_some() {
-            return;
-        }
         self.updates.busy = true;
         if manual {
             self.updates.result = Some("Checking GitHub releases…".into());
@@ -254,9 +262,7 @@ impl Settings {
                 format!("Version {} · This copy runs outside the installed app, so it doesn't update itself.", crate::VERSION)
             }
         });
-        let can_check = self.updates.installation.is_some()
-            && !self.updates.busy
-            && self.updates.progress.is_none();
+        let can_check = self.updates.check_target(true).is_some();
         let check = self
             .action("check-release", can_check, cx, |s, _, cx| {
                 s.check_updates(true, cx);
@@ -359,5 +365,32 @@ impl Settings {
             .child(self.hint("Streaming-provider data supplied by JustWatch via TMDB.").mt(px(10.)))
             .child(row().child(self.link("JustWatch","https://www.justwatch.com/",cx)));
         col().child(update).child(diagnostics).child(about)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_checks_preserve_the_downloaded_package_notice() {
+        let mut updates = Updates {
+            installation: Some(Installation::Debian),
+            ..Default::default()
+        };
+        assert_eq!(updates.check_target(false), Some(Installation::Debian));
+        updates.progress = Some(100);
+        assert_eq!(updates.check_target(false), None);
+        assert_eq!(updates.check_target(true), None);
+
+        // The handoff can finish before the 15-second startup timer fires.
+        updates.progress = None;
+        updates.downloaded_deb = Some("blackpearl_1.2.3_amd64.deb".into());
+        assert_eq!(updates.check_target(false), None);
+        assert_eq!(updates.check_target(true), Some(Installation::Debian));
+
+        // Done closes the notice without dismissing future checks.
+        updates.downloaded_deb = None;
+        assert_eq!(updates.check_target(false), Some(Installation::Debian));
     }
 }
