@@ -14,7 +14,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Seek},
     process::{Command, Stdio},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 const QUALITIES: [(&str, u32, u32); 3] = [
@@ -77,7 +77,7 @@ fn run_until(
     Some(bytes)
 }
 
-static ENCODER: LazyLock<bool> = LazyLock::new(|| {
+fn has_encoder() -> bool {
     run(
         tool("ffmpeg").args(["-hide_banner", "-encoders"]),
         3,
@@ -89,6 +89,23 @@ static ENCODER: LazyLock<bool> = LazyLock::new(|| {
             .split_whitespace()
             .any(|token| token == "libx264")
     })
+}
+
+// Shared by all phones and TV conversions. Starting the check must not hold
+// the serial request worker hostage to a slow FFmpeg installation.
+static ENCODER: LazyLock<Arc<OnceLock<bool>>> = LazyLock::new(|| {
+    let result = Arc::new(OnceLock::new());
+    let worker = result.clone();
+    if std::thread::Builder::new()
+        .name("phone-encoder".into())
+        .spawn(move || {
+            let _ = worker.set(has_encoder());
+        })
+        .is_err()
+    {
+        let _ = result.set(false);
+    }
+    result
 });
 
 struct Track {
@@ -177,11 +194,18 @@ fn prepare_text(
 pub(super) struct Conversion {
     pub(super) id: String,
     path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    length: u64,
+    subtitle: Option<usize>,
+    pub(super) direct: bool,
+    audio_only: bool,
+    stopped: AtomicBool,
     graph: String,
     input: media_tools::SegmentInput,
     directory: Option<tempfile::TempDir>,
     kbps: u32,
     audio: Option<u64>,
+    audio_ordinal: Option<usize>,
     subtitles: Vec<Track>,
     segments: u64,
     // Serialise conversion on each stream and reuse pieces across media links.
@@ -189,6 +213,25 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    // Re-probe on revision changes and re-run track selection on Play.
+    // An id supplied by a client is never enough to revive a stream.
+    pub(super) fn same_plan(&self, other: &Self) -> bool {
+        self.modified.is_some()
+            && self.modified == other.modified
+            && self.path == other.path
+            && self.length == other.length
+            && self.audio == other.audio
+            && self.subtitle == other.subtitle
+            && self.direct == other.direct
+            && self.audio_only == other.audio_only
+            && self.graph == other.graph
+            && self.kbps == other.kbps
+    }
+
     pub fn plan(
         host: &Host,
         m: &MediaItem,
@@ -220,7 +263,8 @@ impl Conversion {
             reply["note"] = json!("This PC can stream the original file only.");
         }
         let len = file.len();
-        if len < 512 || !probe::available() {
+        let can_copy = television && (msg["directAvc"] == true || msg["directHevc"] == true);
+        if len < 512 || !probe::available(can_copy) {
             return None;
         }
         let wait = match (wanted, known) {
@@ -229,6 +273,7 @@ impl Conversion {
             // Allow for both bounded subprocesses on first use.
             (Some(_), _) => Duration::from_secs(7),
         };
+        let deadline = Instant::now() + wait;
         let info = host.media.probes.get(&m.path, file, wait, watch);
         let (width, height) = if wanted.is_none()
             && let Some((w, h)) = known
@@ -246,6 +291,11 @@ impl Conversion {
             reply["durationMs"] = json!(p.duration);
             (p.width, p.height)
         };
+        // A sized original must return immediately. For a probed phone stream,
+        // confirm libx264 before advertising any resolutions or retry options.
+        if !television && !wait.is_zero() && !probe::encoder_ready(&ENCODER, deadline, watch) {
+            return None;
+        }
         let class = height.max((width * 9 + 8) / 16);
         let mut qualities = if television {
             Vec::new()
@@ -274,9 +324,8 @@ impl Conversion {
             reply["note"] = json!("The original file is already smaller than this conversion.");
             return None;
         }
-        // A phone can explicitly request conversion even when it saves
-        // no bandwidth. TVs always need conversion. Cap these encodes at
-        // the source bitrate, with the same 300 kbps floor as WPF.
+        // Cap fallback encodes at the source bitrate, with the same
+        // 300 kbps floor as WPF.
         let kbps = file_kbps.clamp(300, u64::from(kbps)) as u32;
         let fonts: Vec<_> = probe["streams"]
             .as_array()?
@@ -313,14 +362,63 @@ impl Conversion {
             video["color_transfer"].as_str(),
             Some("smpte2084" | "arib-std-b67")
         );
-        let input = media_tools::SegmentInput::new(
-            probe["format"]["format_name"].as_str().unwrap_or_default(),
-            probe["format"]["start_time"]
+        // Only negotiate originals for the paired TV's indexed player.
+        // The client also checks the exact codec string against MSE.
+        // Burn-in, tone mapping and explicit downscaling still require HLS.
+        let start_time = |s: &Value| {
+            s["start_time"]
                 .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_default(),
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or_default()
+        };
+        let origin = start_time(&probe["format"]);
+        let direct = can_copy
+            && start_time(video) - origin < 0.1
+            && !hdr
+            && draw.is_none()
+            && (matches!(msg["quality"].as_str(), None | Some("auto" | "original"))
+                || requested + 8 >= class)
+            && matches!(
+                probe["format"]["format_name"].as_str(),
+                Some("mov,mp4,m4a,3gp,3g2,mj2" | "matroska,webm")
+            )
+            && probe["streams"]
+                .as_array()?
+                .iter()
+                .filter(|s| s["codec_type"] == "video")
+                .count()
+                == 1
+            && match video["codec_name"].as_str() {
+                Some("h264") => msg["directAvc"] == true && video["pix_fmt"] == "yuv420p",
+                Some("hevc") => {
+                    msg["directHevc"] == true
+                        && matches!(video["pix_fmt"].as_str(), Some("yuv420p" | "yuv420p10le"))
+                }
+                _ => false,
+            };
+        let audio_only = direct
+            && chosen.is_some_and(|i| {
+                let selected = &probe["streams"][audio[i].stream as usize];
+                selected["codec_name"] != "aac"
+                    // Insert leading silence on the shared clock. Otherwise MSE
+                    // can wait forever for the first overlapping media samples.
+                    || start_time(selected) - origin >= 0.1
+                    || selected["profile"] != "LC"
+                    || selected["channels"].as_u64().unwrap_or(0) > 2
+            });
+        // Compatible tracks need only ffprobe. Check the video encoder
+        // only for routes that actually encode video.
+        if (!direct && !probe::encoder_ready(&ENCODER, deadline, watch))
+            || (audio_only && media_tools::location("ffmpeg").is_none())
+        {
+            return None;
+        }
+        let mut input = media_tools::SegmentInput::new(
+            probe["format"]["format_name"].as_str().unwrap_or_default(),
+            origin,
             matches!(draw, Some(DrawSubtitle::Image(_))),
         );
+        input.pad_audio_until = television.then_some(duration);
         let graph =
             media_tools::video_filter(Some(video["index"].as_u64()?), height, target, hdr, draw);
         let id = protocol::random_hex::<16>();
@@ -328,10 +426,17 @@ impl Conversion {
         let conversion = Self {
             id: id.clone(),
             path,
+            length: len,
+            modified: file.modified().ok(),
+            subtitle,
+            direct,
+            audio_only,
+            stopped: AtomicBool::new(false),
             graph,
             input,
             directory,
             kbps,
+            audio_ordinal: chosen,
             audio: chosen.map(|i| audio[i].stream),
             subtitles,
             segments,
@@ -352,18 +457,21 @@ impl Conversion {
             fields.remove(key);
         }
         fields.extend(metadata.as_object()?.clone());
+        if direct {
+            fields.insert("kind".into(), json!("direct"));
+            fields.insert("quality".into(), json!(format!("{height}p")));
+            fields.insert("length".into(), json!(len));
+            fields.insert("audioOnly".into(), json!(audio_only));
+        }
         Some(conversion)
     }
 
-    pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
-        if self.id != id {
-            return None;
-        }
-        let key = index;
-        let mut cache = self.cache.lock().unwrap();
-        if let Some((_, data)) = cache.iter().find(|(k, _)| *k == key) {
-            return Some(data.clone());
-        }
+    fn encode_piece(
+        &self,
+        index: u64,
+        input: &media_tools::SegmentInput,
+        seconds: u64,
+    ) -> Option<Vec<u8>> {
         let mut cmd = tool("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -374,13 +482,25 @@ impl Conversion {
             "-threads",
             "2",
         ]);
-        if index < self.segments {
-            let start = index * SEGMENT_MS;
+        let start = index * SEGMENT_MS;
+        if self.audio_only {
+            // Keep the original video packets. Use the existing AAC clock,
+            // including its lead-in and packet cuts, for the selected audio.
+            media_tools::sound_piece(
+                &mut cmd,
+                &self.path,
+                self.audio_ordinal?,
+                start,
+                SEGMENT_MS,
+                self.input.pad_audio_until,
+            );
+            cmd.args(["-vn", "-sn", "-dn", "-f", "adts", "pipe:1"]);
+        } else {
             if let Some(dir) = &self.directory {
                 cmd.current_dir(dir.path());
             }
             cmd.args(["-filter_complex_threads", "2"]);
-            self.input.append(
+            input.append(
                 &mut cmd,
                 &self.path,
                 &self.graph,
@@ -420,11 +540,45 @@ impl Conversion {
                 "mpegts",
                 "pipe:1",
             ]);
-        } else {
+        }
+        run_until(&mut cmd, seconds, 16 * 1024 * 1024, || {
+            self.stopped.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
+        if self.id != id
+            || self.stopped.load(Ordering::Acquire)
+            || index >= self.segments
+            || (self.direct && !self.audio_only)
+        {
             return None;
         }
-        let mut data = run_until(&mut cmd, 20, 16 * 1024 * 1024, || false)?;
+        let key = index;
+        let mut cache = self.cache.lock().unwrap();
+        if let Some((_, data)) = cache.iter().find(|(k, _)| *k == key) {
+            return Some(data.clone());
+        }
+        let started = Instant::now();
+        let mut result = self.encode_piece(index, &self.input, 20);
+        if index > 0
+            && !self.direct
+            && self.audio.is_some()
+            && result.as_ref().is_none_or(Vec::is_empty)
+            && let Some(earlier) = self.input.earlier_tv_input()
+        {
+            let remaining = Duration::from_secs(20)
+                .saturating_sub(started.elapsed())
+                .as_secs();
+            if remaining > 0 {
+                result = self.encode_piece(index, &earlier, remaining).or(result);
+            }
+        }
+        let mut data = result?;
         if data.is_empty() {
+            if self.direct {
+                return None;
+            }
             data.extend_from_slice(&media_tools::empty_segment());
         }
         let bytes = Arc::new(data);

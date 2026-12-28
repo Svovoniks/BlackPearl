@@ -22,6 +22,14 @@ struct Stream {
     disconnected: Option<Instant>,
 }
 
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(plan) = &self.conversion {
+            plan.stop();
+        }
+    }
+}
+
 // Keep only the viewing identity after releasing the file and conversion.
 // A delayed progress report cannot use this to update a rewatch.
 struct ExpiredViewing {
@@ -33,11 +41,15 @@ struct ExpiredViewing {
 #[derive(Default)]
 struct Streams {
     active: HashMap<String, Stream>,
+    // At most one speculative title per TV. It cannot save progress,
+    // affect rewatch state or replace the current viewing.
+    prepared: HashMap<String, (Instant, Stream)>,
     expired: HashMap<String, ExpiredViewing>,
 }
 
 impl Streams {
     fn expire_at(&mut self, now: Instant) {
+        self.prepared.retain(|_, (until, _)| now < *until);
         self.active.retain(|device, stream| {
             let Some(drop) = stream.disconnected else {
                 return true;
@@ -73,10 +85,16 @@ impl Watch {
 }
 
 #[derive(Default)]
+struct Pending {
+    watches: HashMap<String, Arc<AtomicBool>>,
+    preparations: HashMap<String, Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
 pub(super) struct Resources {
     subtitles: convert::SubtitleFiles,
     pub(super) probes: convert::Probes,
-    preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    preparing: Mutex<Pending>,
     streams: Mutex<Streams>,
     art: Mutex<HashMap<String, PathBuf>>,
     images: Mutex<HashMap<String, Arc<Vec<u8>>>>,
@@ -84,16 +102,31 @@ pub(super) struct Resources {
 
 impl Resources {
     pub fn accept(&self, id: &str, kind: &str) -> Watch {
-        if !matches!(kind, "watch" | "stream-stop" | "play") {
+        if !matches!(
+            kind,
+            "watch" | "prepare-stream" | "discard-stream" | "stream-stop" | "play"
+        ) {
             return Watch::default();
         }
         let mut pending = self.preparing.lock().unwrap();
-        if let Some(old) = pending.remove(id) {
+        // A Play interrupts any speculative work. Browsing or closing a
+        // detail page must never interrupt a Play queued ahead of it.
+        if let Some(old) = pending.preparations.remove(id) {
             old.store(true, Ordering::Release);
         }
-        if kind == "watch" {
+        if !matches!(kind, "prepare-stream" | "discard-stream")
+            && let Some(old) = pending.watches.remove(id)
+        {
+            old.store(true, Ordering::Release);
+        }
+        if matches!(kind, "watch" | "prepare-stream") {
             let token = Arc::new(AtomicBool::new(false));
-            pending.insert(id.to_owned(), token.clone());
+            let slot = if kind == "watch" {
+                &mut pending.watches
+            } else {
+                &mut pending.preparations
+            };
+            slot.insert(id.to_owned(), token.clone());
             Watch(Some(token))
         } else {
             Watch::default()
@@ -104,12 +137,14 @@ impl Resources {
         let mut streams = self.streams.lock().unwrap();
         // The reconnect can arrive between two expiry checks.
         streams.expire_at(Instant::now());
+        streams.prepared.remove(id);
         if let Some(stream) = streams.active.get_mut(id) {
             stream.disconnected = None;
         }
     }
     pub fn disconnected(&self, id: &str) {
         self.accept(id, "stream-stop");
+        self.discard(id);
         if let Some(stream) = self.streams.lock().unwrap().active.get_mut(id) {
             stream.disconnected = Some(Instant::now());
         }
@@ -129,7 +164,55 @@ impl Resources {
     pub fn end_stream(&self, id: &str) {
         let mut streams = self.streams.lock().unwrap();
         streams.active.remove(id);
+        streams.prepared.remove(id);
         streams.expired.remove(id);
+    }
+    pub fn discard(&self, id: &str) {
+        self.streams.lock().unwrap().prepared.remove(id);
+    }
+    pub fn prepare(
+        &self,
+        id: &str,
+        item: &MediaItem,
+        file: File,
+        conversion: convert::Conversion,
+        watch: &Watch,
+    ) -> bool {
+        let _pending = self.preparing.lock().unwrap();
+        if watch.replaced() {
+            return false;
+        }
+        let mut streams = self.streams.lock().unwrap();
+        streams.prepared.insert(
+            id.to_owned(),
+            (
+                Instant::now() + Duration::from_secs(30),
+                Stream {
+                    id: item.id.clone(),
+                    file: Arc::new(Mutex::new(file)),
+                    conversion: Some(Arc::new(conversion)),
+                    rewatch: false,
+                    disconnected: None,
+                },
+            ),
+        );
+        true
+    }
+    pub fn matches_prepared(
+        &self,
+        id: &str,
+        item: &str,
+        token: &str,
+        plan: &convert::Conversion,
+    ) -> bool {
+        let streams = self.streams.lock().unwrap();
+        streams.prepared.get(id).is_some_and(|(until, s)| {
+            *until > Instant::now()
+                && s.id == item
+                && s.conversion
+                    .as_ref()
+                    .is_some_and(|c| c.id == token && c.same_plan(plan))
+        })
     }
     pub fn start(
         &self,
@@ -160,12 +243,21 @@ impl Resources {
         let rewatch = desktop_rewatch
             .or(previous)
             .unwrap_or_else(|| !item.is_music() && item.watched);
+        // Transfer ownership of a matching prepared job and its cache.
+        // Dropping any other job also interrupts a pending FFmpeg read.
+        let mut prepared = streams.prepared.remove(id);
+        let conversion = conversion.map(|plan| {
+            prepared
+                .as_mut()
+                .and_then(|(_, p)| p.conversion.take_if(|c| c.id == plan.id))
+                .unwrap_or_else(|| Arc::new(plan))
+        });
         streams.active.insert(
             id.into(),
             Stream {
                 id: item.id.clone(),
                 file: Arc::new(Mutex::new(file)),
-                conversion: conversion.map(Arc::new),
+                conversion,
                 rewatch,
                 disconnected: None,
             },
@@ -323,14 +415,47 @@ impl Resources {
                 .ok()
                 .flatten(),
             ["stream", id, index] => {
-                let conversion = self
-                    .streams
-                    .lock()
-                    .unwrap()
-                    .active
-                    .get(phone)?
-                    .conversion
-                    .clone()?;
+                let (file, conversion) = {
+                    let streams = self.streams.lock().unwrap();
+                    let prepared = streams
+                        .prepared
+                        .get(phone)
+                        .filter(|(until, _)| Instant::now() < *until)
+                        .map(|(_, s)| s);
+                    streams
+                        .active
+                        .get(phone)
+                        .into_iter()
+                        .chain(prepared)
+                        .find_map(|s| {
+                            let c = s.conversion.as_ref().filter(|c| c.id == *id)?;
+                            Some((s.file.clone(), c.clone()))
+                        })?
+                };
+                // Each original-file block is a small resource in its own
+                // right, even for files larger than the TV's 32-bit limit.
+                if let Some(block) = index.strip_prefix('b') {
+                    if !conversion.direct {
+                        return None;
+                    }
+                    let base = block.parse::<u64>().ok()?.checked_mul(MAX_READ as u64)?;
+                    let mut file = file.lock().unwrap();
+                    let length = file
+                        .metadata()
+                        .ok()?
+                        .len()
+                        .checked_sub(base)?
+                        .min(MAX_READ as u64);
+                    if length == 0 {
+                        return None;
+                    }
+                    let offset = offset.min(length);
+                    let size = (length - offset).min(count as u64) as usize;
+                    let mut bytes = vec![0; size];
+                    file.seek(SeekFrom::Start(base + offset)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    return Some((length, bytes));
+                }
                 let data = conversion.piece(id, index.parse().ok()?)?;
                 let start = offset.min(data.len() as u64) as usize;
                 Some((

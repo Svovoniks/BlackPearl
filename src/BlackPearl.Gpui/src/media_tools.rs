@@ -83,17 +83,29 @@ pub(crate) fn video_filter(
 /// *past* the preceding keyframe, and a bitmap cue can start in a previous
 /// piece. Decode a bounded lead-in in those cases and trim on the original
 /// timeline. A seek late in a movie must not reread it from the beginning.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SegmentInput {
     origin: f64,
     preroll: bool,
+    pub(crate) pad_audio_until: Option<u64>,
 }
 
 impl SegmentInput {
+    // If a TV piece starts entirely after the picture ended, the usual
+    // audio lead-in can have no frame for tpad to clone. Retry from the
+    // same bounded preroll we use for non-indexed inputs.
+    pub fn earlier_tv_input(&self) -> Option<Self> {
+        (!self.preroll && self.pad_audio_until.is_some()).then_some(Self {
+            preroll: true,
+            ..*self
+        })
+    }
+
     pub fn new(format: &str, origin: f64, bitmap: bool) -> Self {
         Self {
             origin: if origin.is_finite() { origin } else { 0.0 },
             preroll: bitmap || matches!(format, "mpegts" | "mpeg"),
+            pad_audio_until: None,
         }
     }
 
@@ -127,21 +139,67 @@ impl SegmentInput {
             "-i",
         ])
         .arg(path);
-        if lead > 0 || tail > 0 {
+        // A tail shorter than half an AAC frame can lie wholly between
+        // packet boundaries. Preserve the existing empty-segment behavior.
+        let pad_until = self
+            .pad_audio_until
+            .filter(|&end| audio.is_some() && end >= start_ms + 11);
+        // FFmpeg 6 can exit successfully with only AAC when the seek lands
+        // beyond the last picture. Trigger the TV's earlier-input retry.
+        // Keep the retry itself and intentionally empty sub-frame tails valid.
+        if pad_until.is_some() && start_ms > 0 && !self.preroll {
+            cmd.args(["-abort_on", "empty_output_stream"]);
+        }
+        let filtered;
+        let graph = if lead > 0 || tail > 0 {
             // The first decoded frame after a TS seek may be later than
             // the demuxer's audio start. Bound both ends on the same clock.
             let start = self.origin + start_ms as f64 / 1000.;
-            let window = format!("start={start:.6}:end={:.6}", start + 4.);
+            // The final audio samples may outlast the picture. Hold its last
+            // frame only as far as the end of this advertised TV segment.
+            let (pad, end) = if let Some(duration) = pad_until {
+                (
+                    // Cover up to 12 seconds of preroll plus this piece. The
+                    // following trim still limits the output to the time window.
+                    "tpad=stop_mode=clone:stop_duration=16,",
+                    self.origin + duration.min(start_ms + 4000) as f64 / 1000.,
+                )
+            } else {
+                ("", start + 4.)
+            };
+            let window = format!("start={start:.6}:end={end:.6}");
+            // A long audio outro can outlast even the full preroll. Once
+            // we've tried cloning a real picture, fill any remaining time
+            // with black. An empty video window can report EOF at the old
+            // picture's timestamp. Anchor those frames to this segment
+            // without shifting any real frames inside the window.
+            let outro = if self.preroll && pad_until.is_some() && start_ms > 0 {
+                format!(
+                    "tpad=stop_mode=add:stop_duration=4,setpts='PTS+max(0,ceil({start:.6}/TB)-STARTPTS)',trim=end={end:.6},"
+                )
+            } else {
+                String::new()
+            };
             // Discard the lead-in before scaling. The subtitle decoder
             // still receives earlier packets and holds the active picture.
-            let filtered = graph.replacen("]scale=", &format!("]trim={window},scale="), 1);
-            cmd.args(["-filter_complex", &filtered]);
+            filtered = graph.replacen("]scale=", &format!("]{pad}trim={window},{outro}scale="), 1);
+            &filtered
+        } else {
+            graph
+        };
+        if let Some(map) = audio {
+            aac(
+                cmd,
+                &map,
+                self.origin,
+                start_ms,
+                4000,
+                pad_until,
+                Some(graph),
+            );
         } else {
             cmd.args(["-filter_complex", graph]);
-        }
-        cmd.args(["-map", "[out]"]);
-        if let Some(map) = audio {
-            aac(cmd, &map, self.origin, start_ms, 4000);
+            cmd.args(["-map", "[out]"]);
         }
     }
 }
@@ -157,6 +215,7 @@ pub(crate) fn sound_piece(
     track: usize,
     start_ms: u64,
     length_ms: u64,
+    pad_until: Option<u64>,
 ) {
     let lead = start_ms.min(AAC_LEAD_MS);
     let seek = start_ms - lead;
@@ -171,7 +230,17 @@ pub(crate) fn sound_piece(
         "-i",
     ])
     .arg(path);
-    aac(cmd, &format!("0:a:{track}"), 0., start_ms, length_ms);
+    aac(
+        cmd,
+        &format!("0:a:{track}"),
+        0.,
+        start_ms,
+        length_ms,
+        // Four-second ADTS pieces start on whole or half AAC frames. Even
+        // the shortest advertised tail needs to cross the half-frame boundary.
+        pad_until.map(|end| end.max(start_ms + 11)),
+        None,
+    );
 }
 
 /// Four seconds is 187.5 AAC frames. Assign whole frames to each piece on
@@ -179,20 +248,39 @@ pub(crate) fn sound_piece(
 /// for the resampler, warm the encoder with eight frames, and keep only
 /// packets belonging to this piece. Otherwise each fresh AAC encoder adds
 /// priming and trailing silence, overlapping the next piece by ~32 ms.
-fn aac(cmd: &mut Command, map: &str, origin: f64, start_ms: u64, length_ms: u64) {
+fn aac(
+    cmd: &mut Command,
+    map: &str,
+    origin: f64,
+    start_ms: u64,
+    length_ms: u64,
+    pad_until: Option<u64>,
+    video: Option<&str>,
+) {
     const FRAME: i128 = 1024;
     let base = (origin * 48_000.).round() as i64;
     let boundary = |ms: u64| i128::from(base) + (i128::from(ms) * 48 + FRAME - 1) / FRAME * FRAME;
     let first = boundary(start_ms);
-    let end = boundary(start_ms + length_ms);
+    let end = boundary((start_ms + length_ms).min(pad_until.unwrap_or(u64::MAX)));
     let warm = if start_ms == 0 {
         first
     } else {
         first - 8 * FRAME
     };
     // first_pts uses the input sample rate, so normalize it before aligning.
+    // A TV buffers audio and video separately. Keep the advertised audio
+    // timeline even after the last sample. An entirely silent piece has no
+    // input timestamps, so anchor the padded samples to the same AAC clock.
+    let pad = if pad_until.is_some() {
+        format!(
+            ",apad=whole_len={},asetpts=N/SR/TB+({warm})",
+            end + 3 * FRAME - warm
+        )
+    } else {
+        String::new()
+    };
     let filter = format!(
-        "aresample=48000,aresample=48000:first_pts={warm},atrim=end_pts={}",
+        "aresample=48000,aresample=48000:first_pts={warm}{pad},atrim=end_pts={}",
         end + 3 * FRAME
     );
     // FFmpeg's noise bitstream filter with only a drop expression discards
@@ -205,9 +293,28 @@ fn aac(cmd: &mut Command, map: &str, origin: f64, start_ms: u64, length_ms: u64)
     } else {
         format!("noise=drop='lt(pts,{first})+gte(pts,{end})'")
     };
+    if let Some(graph) = video
+        && pad_until.is_some()
+    {
+        // With delayed audio, a separate apad graph can wait for the video
+        // graph indefinitely. Schedule both outputs in one bounded graph.
+        let combined = format!("{graph};[{map}]{filter}[aud]");
+        cmd.args([
+            "-filter_complex",
+            &combined,
+            "-map",
+            "[out]",
+            "-map",
+            "[aud]",
+        ]);
+    } else {
+        if let Some(graph) = video {
+            cmd.args(["-filter_complex", graph, "-map", "[out]"]);
+        }
+        cmd.args(["-map", map, "-af", &filter]);
+    }
     cmd.args([
-        "-map", map, "-af", &filter, "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
-        "-bsf:a", &packets,
+        "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000", "-bsf:a", &packets,
     ]);
 }
 

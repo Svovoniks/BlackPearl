@@ -469,10 +469,10 @@ impl Televisions {
             return false;
         };
         match msg["type"].as_str() {
-            Some("watch") => msg.get("takeOver").is_none_or(|t| t == false),
+            Some("watch" | "prepare-stream") => msg.get("takeOver").is_none_or(|t| t == false),
             Some(
-                "browse" | "queues" | "progress" | "stream-stop" | "tv-state" | "tv-result"
-                | "tv-ready",
+                "browse" | "queues" | "progress" | "stream-stop" | "discard-stream" | "tv-state"
+                | "tv-result" | "tv-ready",
             ) => true,
             Some("mark-watched" | "hide-continue") => d.control_tv,
             _ => false,

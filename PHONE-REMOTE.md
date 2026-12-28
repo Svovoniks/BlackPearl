@@ -740,6 +740,15 @@ The PC associates `television` and `controlTv` with the stored pairing. Both def
 * The host forwards a per-request token in `controller`. The TV returns `tv-result` with that token, `request` and an optional `error`. For play, it waits for playback to start. The host verifies the target and requesting session and answers the phone with `done` or `error` and `target`. A disconnected phone leaves TV playback running.
 * A locally enrolled Windows PC may send `tv-prepare` only after checking a signed release. The TV responds with `tv-ready` and the matching `nonce` only when foreground and idle. Packages never travel over the playback channel. The optional built-in installer uses a direct Developer Mode connection to the enrolled home IPv4 address. Older SDK enrollments continue to use their configured tools. `tv-update-error` clears the installation screen if the session is still active.
 
+### Optional TV stream preparation
+
+A TV that receives `tv-stream-v1` in the PC welcome may send `prepare-stream` with the same item and track choices as `watch`. The reply is a stream description. Opening a title can prepare its first data without starting a viewing, taking over the desktop, or accepting progress. Each TV has one preparation. It expires after 30 seconds, on disconnect, on `stream-stop`, or on `discard-stream`. A later `watch` can include `prepared` with that stream ID. The PC checks the selection and file revision again. The TV reuses its buffered data only when the returned ID matches.
+
+* Both requests may include `directAvc` and `directHevc` based on the TV's MSE codec support. With automatic quality the host can return the source resolution. Choosing a smaller resolution, burning in subtitles, tone mapping or an unsupported video format uses H.264/AAC HLS. Older clients continue to receive HLS.
+* A `direct` reply includes the original byte `length`, actual `quality`, selected tracks and `audioOnly`. The paired TV can read the original bytes of this file, including other tracks and embedded metadata. Use `stream/<streamId>/b<N>` for zero-based 256 KiB blocks. Each block has a separate length and offset. The final block can be shorter. The TV never receives a path or a phone's `file/` resource.
+* For `audioOnly: true`, numeric `stream/<streamId>/<N>` reads return the selected audio converted to 48 kHz stereo AAC in ADTS. Pieces start at the first whole 1,024-sample packet at or after the boundary given by `segmentMs`. Only piece zero includes an extra initial encoder priming packet. For HLS the numeric resources remain MPEG-TS.
+* If the player cannot open or decode a direct stream, retry `watch` once without direct codec flags at the same playback position, keeping the selected tracks. Only the active stream can report viewing progress.
+
 ### Local Samsung TV signing (experimental)
 
 1. Enable **Settings → Profile → Phone remote** on the Windows PC. Choose **Add Samsung TV**. On the TV, enable Developer Mode, enter the Windows PC address and restart. Select a TV or enter its private IPv4 address. Discovery only shows responding Samsung devices on the home network.
