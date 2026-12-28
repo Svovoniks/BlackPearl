@@ -2,6 +2,7 @@
 //! protocol's test vectors, and every database is created in a tempdir.
 use super::{protocol::*, *};
 
+mod direct;
 mod languages;
 mod probes;
 mod subtitles;

@@ -177,11 +177,18 @@ fn prepare_text(
 pub(super) struct Conversion {
     pub(super) id: String,
     path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    length: u64,
+    subtitle: Option<usize>,
+    pub(super) direct: bool,
+    audio_only: bool,
+    stopped: AtomicBool,
     graph: String,
     input: media_tools::SegmentInput,
     directory: Option<tempfile::TempDir>,
     kbps: u32,
     audio: Option<u64>,
+    audio_ordinal: Option<usize>,
     subtitles: Vec<Track>,
     segments: u64,
     // Serialise conversion on each stream and reuse pieces across media links.
@@ -189,6 +196,25 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    // Re-probe on revision changes and re-run track selection on Play.
+    // An id supplied by a client is never enough to revive a stream.
+    pub(super) fn same_plan(&self, other: &Self) -> bool {
+        self.modified.is_some()
+            && self.modified == other.modified
+            && self.path == other.path
+            && self.length == other.length
+            && self.audio == other.audio
+            && self.subtitle == other.subtitle
+            && self.direct == other.direct
+            && self.audio_only == other.audio_only
+            && self.graph == other.graph
+            && self.kbps == other.kbps
+    }
+
     pub fn plan(
         host: &Host,
         m: &MediaItem,
@@ -220,7 +246,8 @@ impl Conversion {
             reply["note"] = json!("This PC can stream the original file only.");
         }
         let len = file.len();
-        if len < 512 || !probe::available() {
+        let can_copy = television && (msg["directAvc"] == true || msg["directHevc"] == true);
+        if len < 512 || !probe::available(can_copy) {
             return None;
         }
         let wait = match (wanted, known) {
@@ -274,9 +301,8 @@ impl Conversion {
             reply["note"] = json!("The original file is already smaller than this conversion.");
             return None;
         }
-        // A phone can explicitly request conversion even when it saves
-        // no bandwidth. TVs always need conversion. Cap these encodes at
-        // the source bitrate, with the same 300 kbps floor as WPF.
+        // Cap fallback encodes at the source bitrate, with the same
+        // 300 kbps floor as WPF.
         let kbps = file_kbps.clamp(300, u64::from(kbps)) as u32;
         let fonts: Vec<_> = probe["streams"]
             .as_array()?
@@ -313,6 +339,44 @@ impl Conversion {
             video["color_transfer"].as_str(),
             Some("smpte2084" | "arib-std-b67")
         );
+        // Only negotiate originals for the paired TV's indexed player.
+        // The client also checks the exact codec string against MSE.
+        // Burn-in, tone mapping and explicit downscaling still require HLS.
+        let direct = can_copy
+            && !hdr
+            && draw.is_none()
+            && (matches!(msg["quality"].as_str(), None | Some("auto" | "original"))
+                || requested + 8 >= class)
+            && matches!(
+                probe["format"]["format_name"].as_str(),
+                Some("mov,mp4,m4a,3gp,3g2,mj2" | "matroska,webm")
+            )
+            && probe["streams"]
+                .as_array()?
+                .iter()
+                .filter(|s| s["codec_type"] == "video")
+                .count()
+                == 1
+            && match video["codec_name"].as_str() {
+                Some("h264") => msg["directAvc"] == true && video["pix_fmt"] == "yuv420p",
+                Some("hevc") => {
+                    msg["directHevc"] == true
+                        && matches!(video["pix_fmt"].as_str(), Some("yuv420p" | "yuv420p10le"))
+                }
+                _ => false,
+            };
+        let audio_only = direct
+            && chosen.is_some_and(|i| {
+                let selected = &probe["streams"][audio[i].stream as usize];
+                selected["codec_name"] != "aac"
+                    || selected["profile"] != "LC"
+                    || selected["channels"].as_u64().unwrap_or(0) > 2
+            });
+        // Compatible tracks need only ffprobe. Check the video encoder
+        // only for routes that actually encode video.
+        if (!direct && !*ENCODER) || (audio_only && media_tools::location("ffmpeg").is_none()) {
+            return None;
+        }
         let input = media_tools::SegmentInput::new(
             probe["format"]["format_name"].as_str().unwrap_or_default(),
             probe["format"]["start_time"]
@@ -328,10 +392,17 @@ impl Conversion {
         let conversion = Self {
             id: id.clone(),
             path,
+            length: len,
+            modified: file.modified().ok(),
+            subtitle,
+            direct,
+            audio_only,
+            stopped: AtomicBool::new(false),
             graph,
             input,
             directory,
             kbps,
+            audio_ordinal: chosen,
             audio: chosen.map(|i| audio[i].stream),
             subtitles,
             segments,
@@ -352,11 +423,21 @@ impl Conversion {
             fields.remove(key);
         }
         fields.extend(metadata.as_object()?.clone());
+        if direct {
+            fields.insert("kind".into(), json!("direct"));
+            fields.insert("quality".into(), json!(format!("{height}p")));
+            fields.insert("length".into(), json!(len));
+            fields.insert("audioOnly".into(), json!(audio_only));
+        }
         Some(conversion)
     }
 
     pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
-        if self.id != id {
+        if self.id != id
+            || self.stopped.load(Ordering::Acquire)
+            || index >= self.segments
+            || (self.direct && !self.audio_only)
+        {
             return None;
         }
         let key = index;
@@ -374,8 +455,13 @@ impl Conversion {
             "-threads",
             "2",
         ]);
-        if index < self.segments {
-            let start = index * SEGMENT_MS;
+        let start = index * SEGMENT_MS;
+        if self.audio_only {
+            // Keep the original video packets. Use the existing AAC clock,
+            // including its lead-in and packet cuts, for the selected audio.
+            media_tools::sound_piece(&mut cmd, &self.path, self.audio_ordinal?, start, SEGMENT_MS);
+            cmd.args(["-vn", "-sn", "-dn", "-f", "adts", "pipe:1"]);
+        } else {
             if let Some(dir) = &self.directory {
                 cmd.current_dir(dir.path());
             }
@@ -420,11 +506,14 @@ impl Conversion {
                 "mpegts",
                 "pipe:1",
             ]);
-        } else {
-            return None;
         }
-        let mut data = run_until(&mut cmd, 20, 16 * 1024 * 1024, || false)?;
+        let mut data = run_until(&mut cmd, 20, 16 * 1024 * 1024, || {
+            self.stopped.load(Ordering::Acquire)
+        })?;
         if data.is_empty() {
+            if self.direct {
+                return None;
+            }
             data.extend_from_slice(&media_tools::empty_segment());
         }
         let bytes = Arc::new(data);

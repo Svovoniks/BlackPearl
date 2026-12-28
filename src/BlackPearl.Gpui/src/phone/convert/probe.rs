@@ -32,19 +32,17 @@ pub(super) struct Probe {
     pub duration: u64,
 }
 
-// Check for the tools without waiting for an encoder listing on a cold
-// start. Once the background worker has checked libx264, use its verdict.
-pub(super) fn available() -> bool {
-    LazyLock::get(&ENCODER)
-        .copied()
-        .unwrap_or_else(|| media_tools::location("ffmpeg").is_some())
+// A direct stream never needs a video encoder. For other routes, avoid
+// listing encoders until the host actually requests a conversion.
+pub(super) fn available(can_copy: bool) -> bool {
+    (can_copy
+        || LazyLock::get(&ENCODER)
+            .copied()
+            .unwrap_or_else(|| media_tools::location("ffmpeg").is_some()))
         && media_tools::location("ffprobe").is_some()
 }
 
 fn read(path: &str) -> Option<Probe> {
-    if !*ENCODER {
-        return None;
-    }
     let mut command = tool("ffprobe");
     command.args([
         "-protocol_whitelist", "file", "-format_whitelist", FORMATS,
@@ -52,7 +50,7 @@ fn read(path: &str) -> Option<Probe> {
         "-of", "json", "-show_entries",
         concat!(
             "format=duration,format_name,start_time:",
-            "stream=index,codec_type,width,height,codec_name,channel_layout,color_transfer,extradata_size:",
+            "stream=index,codec_type,width,height,codec_name,profile,pix_fmt,channels,channel_layout,color_transfer,extradata_size:",
             "stream_tags=language,title:stream_disposition=default,forced,attached_pic"
         ),
         "-i",

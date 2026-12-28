@@ -129,6 +129,13 @@ fn handle(
             "This action isn't allowed for this TV.",
         )));
     }
+    if matches!(kind, "prepare-stream" | "discard-stream") && tv_session.is_none() {
+        return Ok(Some(missing()));
+    }
+    if kind == "discard-stream" {
+        host.media.discard(phone);
+        return Ok(None);
+    }
     if kind == "stream-stop" {
         host.media.end_stream(phone);
         return Ok(None);
@@ -198,7 +205,7 @@ fn handle(
         return Ok(Some(missing()));
     }
     let result = match kind {
-        "play" | "watch" => ctx.stream(phone, index, msg, tv_session, watch)?,
+        "play" | "watch" | "prepare-stream" => ctx.stream(phone, index, msg, tv_session, watch)?,
         "hide-continue" => {
             let Some(hidden) = msg.get("hidden").map_or(Some(true), Value::as_bool) else {
                 return Ok(Some(invalid()));
@@ -834,7 +841,7 @@ impl Listing<'_> {
             "length":metadata.len(),"extension":extension,"quality":"original","qualities":["original"],"note":null,
             "convertible":false,"previous":previous,"next":next,"first":first,"tracks":tracks,"queue":queue,
             "width":null,"height":null});
-        let conversion = convert::Conversion::plan(
+        let mut conversion = convert::Conversion::plan(
             self.host,
             m,
             &metadata,
@@ -847,17 +854,31 @@ impl Listing<'_> {
             return Ok(replaced());
         }
         if let Some(session) = tv_session {
-            // TV clients understand HLS pieces only. Never fall back to
-            // sending a raw file, even on the home network.
-            if conversion.is_none() {
+            // Both TV modes require a stream-scoped plan. Never grant
+            // the phone's unscoped original-file resource to a TV.
+            let Some(mut plan) = conversion else {
                 return Ok(error(
                     "conversion",
                     "The PC could not convert this video for TV playback. Check FFmpeg and free disk space.",
                 ));
-            }
+            };
             if !self.host.tv.current(phone, session) {
                 return Ok(missing());
             }
+            if msg["type"] == "prepare-stream" {
+                return Ok(if self.host.media.prepare(phone, m, file, plan, watch) {
+                    reply
+                } else {
+                    replaced()
+                });
+            }
+            if let Some(token) = msg["prepared"].as_str()
+                && self.host.media.matches_prepared(phone, &m.id, token, &plan)
+            {
+                plan.id = token.to_owned();
+                reply["streamId"] = json!(token);
+            }
+            conversion = Some(plan);
         }
         if self
             .host
