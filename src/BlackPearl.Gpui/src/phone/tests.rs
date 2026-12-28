@@ -1259,6 +1259,61 @@ fn phone_progress_before_a_queued_desktop_write_survives_the_next_pause() -> Res
 }
 
 #[test]
+fn a_busy_desktop_retry_keeps_its_comparison_through_pause_and_close() -> Result<()> {
+    for (retry, paused, newer_phone, final_ms, expected) in [
+        (false, true, false, 67_250, 31_000),
+        (true, true, false, 68_625, 68_625),
+        (true, true, false, 68_750, 68_750),
+        (true, true, true, 68_625, 42_000),
+        (true, true, true, 68_750, 42_000),
+        (true, false, false, 68_750, 68_750),
+        (true, false, true, 68_750, 42_000),
+    ] {
+        let f = Fixture::new()?;
+        f.save("film", None, "")?;
+        let db = &f.host.db;
+        db.save_progress("film", 67_000, 120_000, false)?;
+        let item = db.all()?.remove(0);
+        let mut desktop = store::PlaybackProgress::begin(db, Some(&item));
+        let phone = |ms: i64| {
+            f.ask(json!({"type":"progress","id":"film","positionMs":ms,
+                "durationMs":120000,"final":true}));
+        };
+        f.host
+            .state
+            .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+        phone(31_000);
+        // The first sample on resume discovers the phone's newer checkpoint.
+        desktop.playing(db, &item, 67_125, 120_000, |save| save())?;
+        assert_eq!(db.all()?[0].position_ms, 31_000);
+        if retry {
+            let writer = db.connect()?;
+            writer.execute_batch("BEGIN IMMEDIATE")?;
+            for ms in [67_625, 68_125, 68_625] {
+                desktop.playing(db, &item, ms, 120_000, |save| save())?;
+            }
+            writer.execute_batch("ROLLBACK")?;
+        }
+        if newer_phone {
+            phone(42_000);
+            assert_eq!(db.all()?[0].position_ms, 42_000);
+        }
+        if paused {
+            assert!(desktop.report(final_ms, true));
+        }
+        for _ in 0..2 {
+            desktop.save(db, &item, final_ms, 120_000, paused, false)?;
+            assert_eq!(
+                db.all()?[0].position_ms,
+                expected,
+                "retry={retry} paused={paused} newer_phone={newer_phone} final_ms={final_ms}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unpaused_exit_cannot_replay_a_superseded_sample() -> Result<()> {
     for action in ["exit", "continue", "seek", "end"] {
         let f = Fixture::new()?;

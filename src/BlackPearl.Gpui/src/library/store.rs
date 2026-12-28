@@ -84,6 +84,14 @@ impl From<&MediaItem> for ResumePoint {
     }
 }
 
+impl ResumePoint {
+    fn stored(mut self) -> Self {
+        // before_mark belongs only to this session's watch-mark undo.
+        self.before_mark = None;
+        self
+    }
+}
+
 // A background commit can be delivered after the shell has already applied
 // a newer phone event. Compare the whole checkpoint, including short plays
 // that don't advance last_played. Synchronous saves already run on the UI.
@@ -211,10 +219,16 @@ pub(crate) struct PlaybackProgress {
     latest: Option<PlaybackSample>,
     last_save: Option<(Instant, i64)>,
     checkpoint: Option<ResumePoint>,
-    // An intervening phone save can be the baseline for the next playing
-    // sample, but never for a pause from the superseded desktop session.
-    observed: Option<ResumePoint>,
+    retry: Option<ProgressRetry>,
     pending: Option<PendingSave>,
+}
+
+#[derive(Clone, Copy)]
+enum ProgressRetry {
+    // Only a different playing sample may build on an intervening phone save.
+    Superseded(ResumePoint),
+    // A write that could not run can also be retried at pause or close.
+    Unwritten(ResumePoint),
 }
 
 enum PlayingSave {
@@ -293,7 +307,7 @@ impl PlaybackProgress {
             || (paused && self.pending.is_some())
             || self.last_save.is_none_or(|(at, position)| {
                 position != position_ms
-                    && (paused || self.observed.is_some() || at.elapsed() >= Duration::from_secs(5))
+                    && (paused || self.retry.is_some() || at.elapsed() >= Duration::from_secs(5))
             });
         due.then_some(sample)
     }
@@ -333,9 +347,10 @@ impl PlaybackProgress {
         let library = library.clone();
         let id = item.id.clone();
         let watched = item.watched;
-        let mut expected = self.observed.unwrap_or_else(|| self.checkpoint(item));
-        // before_mark is session bookkeeping, never stored in the database.
-        expected.before_mark = None;
+        let expected = match self.retry {
+            Some(ProgressRetry::Superseded(point) | ProgressRetry::Unwritten(point)) => point,
+            None => self.checkpoint(item),
+        };
         let (tx, result) = async_channel::bounded(1);
         self.pending = Some(PendingSave {
             position_ms,
@@ -353,7 +368,7 @@ impl PlaybackProgress {
                 let Some(point) = read_progress(&tx, &id)? else {
                     return Ok(None);
                 };
-                if point != expected {
+                if point != expected.stored() {
                     return Ok(Some(PlayingSave::Superseded(point)));
                 }
                 let saved =
@@ -384,17 +399,22 @@ impl PlaybackProgress {
                 Err(e) => Err(e.into()),
             }
         };
-        if result.as_ref().is_err_and(busy) {
-            return Ok(None);
+        if let Err(error) = &result {
+            // Keep this attempt's comparison even if the decoder advances
+            // before the ordered flush. A later phone report must still win.
+            self.retry = Some(ProgressRetry::Unwritten(pending.expected));
+            if busy(error) {
+                return Ok(None);
+            }
         }
         match result? {
             Some(PlayingSave::Saved(point)) => {
                 self.last_save = Some((pending.started, pending.position_ms));
                 self.checkpoint = Some(point);
-                self.observed = None;
+                self.retry = None;
                 Ok(Some(ProgressUpdate {
                     point,
-                    expected: Some(pending.expected),
+                    expected: Some(pending.expected.stored()),
                 }))
             }
             Some(PlayingSave::Superseded(point)) => {
@@ -402,7 +422,7 @@ impl PlaybackProgress {
                 // Stop or close must not replay it. A different playing sample
                 // can retry immediately using the observed database value.
                 self.last_save = Some((pending.started, pending.position_ms));
-                self.observed = Some(point);
+                self.retry = Some(ProgressRetry::Superseded(point));
                 Ok(None)
             }
             None => Ok(None),
@@ -421,13 +441,6 @@ impl PlaybackProgress {
         let sample = self.sample(position_ms);
         // Flush in order on pause, seek, navigation, completion or close. A
         // failed periodic write must not suppress this newer, explicit save.
-        // A busy worker may never have acquired the writer. If the flush
-        // retries that very sample, keep its original comparison too.
-        let retry = self
-            .pending
-            .as_ref()
-            .filter(|save| save.position_ms == position_ms)
-            .map(|save| save.expected);
         let previous = self.finish_pending(true);
         let unchanged = self.last_save.is_some_and(|(_, pos)| pos == position_ms);
         if !ended && !self.seeking && (!self.reported || (!paused && unchanged)) {
@@ -437,6 +450,8 @@ impl PlaybackProgress {
         // reports its final position. Check in the same transaction as the write.
         let expected = if ended || self.seeking {
             None
+        } else if let Some(ProgressRetry::Unwritten(point)) = self.retry {
+            Some((point, OnMatch::Write))
         } else if paused {
             // An unchanged pause needs no write, but it may be the first
             // opportunity to publish the worker's result. Only do that if
@@ -450,7 +465,7 @@ impl PlaybackProgress {
             };
             Some((self.checkpoint(item), on_match))
         } else {
-            retry.map(|point| (point, OnMatch::Write))
+            None
         };
         let saved = Library::write_progress(
             &mut library.connect()?,
@@ -468,7 +483,7 @@ impl PlaybackProgress {
         self.seeking = false;
         if saved.is_some() {
             self.checkpoint = saved;
-            self.observed = None;
+            self.retry = None;
         }
         Ok(saved.map(|point| ProgressUpdate {
             point,
