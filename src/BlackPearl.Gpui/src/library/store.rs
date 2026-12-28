@@ -1,10 +1,6 @@
 use super::*;
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::{
-    Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
-};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -64,48 +60,14 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-// A phone report below ten seconds can leave every resume field unchanged.
-// The phone host and player share the Library. Invalidate only the affected
-// title's outstanding samples, including those still waiting for a writer.
-#[derive(Debug, Default)]
-pub(super) struct PhoneWrites(Mutex<HashMap<String, Weak<AtomicBool>>>);
-
-#[derive(Clone)]
-struct PhoneRevision(Arc<AtomicBool>);
-
-impl PhoneRevision {
-    fn changed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-impl Library {
-    fn phone_revision(&self, id: &str) -> PhoneRevision {
-        let mut active = self.phone_writes.0.lock().unwrap();
-        if let Some(flag) = active.get(id).and_then(Weak::upgrade) {
-            return PhoneRevision(flag);
-        }
-        active.retain(|_, flag| flag.strong_count() > 0);
-        let flag = Arc::new(AtomicBool::new(false));
-        active.insert(id.to_owned(), Arc::downgrade(&flag));
-        PhoneRevision(flag)
-    }
-
-    // Called before releasing the SQLite writer, independently of when the
-    // corresponding UI event arrives. Never hold the mutex across SQLite I/O.
-    pub(crate) fn phone_written(&self, id: &str) {
-        let mut active = self.phone_writes.0.lock().unwrap();
-        if let Some(flag) = active.remove(id).and_then(|w| w.upgrade()) {
-            flag.store(true, Ordering::Release);
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ResumePoint {
     watched: bool,
     position_ms: i64,
     last_played: i64,
+    // A short phone report may leave every visible field unchanged. This
+    // revision follows the checkpoint across windows sharing the same file.
+    phone_revision: i64,
     // First-view checkpoint hidden by a manual watch mark during this pause.
     before_mark: Option<i64>,
 }
@@ -116,6 +78,7 @@ impl From<&MediaItem> for ResumePoint {
             watched: item.watched,
             position_ms: item.position_ms,
             last_played: item.last_played,
+            phone_revision: item.phone_revision,
             before_mark: None,
         }
     }
@@ -130,7 +93,7 @@ pub(crate) struct ProgressUpdate {
 }
 
 impl ProgressUpdate {
-    pub fn apply(self, item: &mut MediaItem) {
+    pub fn apply(&self, item: &mut MediaItem) {
         if self
             .expected
             .is_some_and(|old| old != ResumePoint::from(&*item))
@@ -140,6 +103,7 @@ impl ProgressUpdate {
         item.position_ms = self.point.position_ms;
         item.watched = self.point.watched;
         item.last_played = self.point.last_played;
+        item.phone_revision = self.point.phone_revision;
     }
 }
 
@@ -148,13 +112,6 @@ enum OnMatch {
     Write,
     Skip,
     Confirm,
-}
-
-#[derive(Clone, Copy)]
-struct Expected<'a> {
-    point: ResumePoint,
-    on_match: OnMatch,
-    phone: Option<&'a PhoneRevision>,
 }
 
 enum ProgressWrite {
@@ -185,6 +142,7 @@ fn read_progress(db: &Connection, id: &str) -> Result<Option<ResumePoint>> {
         watched,
         position_ms: number(if watched { "rewatch" } else { "position" })?,
         last_played: number("played")?,
+        phone_revision: number("phone-progress")?,
         before_mark: None,
     }))
 }
@@ -193,18 +151,13 @@ fn progress_write(
     db: &Connection,
     id: &str,
     position_ms: i64,
-    expected: Option<Expected<'_>>,
+    expected: Option<(ResumePoint, OnMatch)>,
 ) -> Result<ProgressWrite> {
     let Some(mut point) = read_progress(db, id)? else {
         return Ok(ProgressWrite::Skip(None));
     };
-    if let Some(Expected {
-        point: old,
-        on_match,
-        phone,
-    }) = expected
-    {
-        if phone.is_some_and(PhoneRevision::changed) {
+    if let Some((old, on_match)) = expected {
+        if old.phone_revision != point.phone_revision {
             return Ok(ProgressWrite::Skip(None));
         }
         // Undoing a Details mark reveals zero, undoing a card or phone
@@ -246,9 +199,6 @@ pub(crate) struct PlaybackProgress {
     // sample, but never for a pause from the superseded desktop session.
     observed: Option<ResumePoint>,
     pending: Option<PendingSave>,
-    // Keep the revision through a busy retry or pause. Only a different
-    // playing sample, an explicit seek or a new session may take over.
-    sample: Option<(i64, PhoneRevision)>,
 }
 
 enum PlayingSave {
@@ -272,7 +222,6 @@ impl PlaybackProgress {
         let Some(item) = item.filter(|item| !item.is_music()) else {
             return Self::default();
         };
-        let phone = library.phone_revision(&item.id);
         let read = || -> Result<_> {
             let mut db = library.connect()?;
             db.busy_timeout(Duration::ZERO)?;
@@ -281,9 +230,15 @@ impl PlaybackProgress {
         };
         Self {
             checkpoint: read().ok().flatten(),
-            sample: Some((item.position_ms, phone)),
             ..Self::default()
         }
+    }
+
+    pub fn confirmed(&self) -> Option<ProgressUpdate> {
+        self.checkpoint.map(|point| ProgressUpdate {
+            point,
+            expected: None,
+        })
     }
 
     fn finished(&self) -> bool {
@@ -340,13 +295,6 @@ impl PlaybackProgress {
         let mut expected = self.observed.unwrap_or_else(|| self.checkpoint(item));
         // before_mark is session bookkeeping, never stored in the database.
         expected.before_mark = None;
-        let phone = self
-            .sample
-            .as_ref()
-            .filter(|(pos, _)| *pos == position_ms)
-            .map(|(_, revision)| revision.clone())
-            .unwrap_or_else(|| library.phone_revision(&id));
-        self.sample = Some((position_ms, phone.clone()));
         let (tx, result) = async_channel::bounded(1);
         self.pending = Some(PendingSave {
             position_ms,
@@ -364,7 +312,7 @@ impl PlaybackProgress {
                 let Some(point) = read_progress(&tx, &id)? else {
                     return Ok(None);
                 };
-                if point != expected || phone.changed() {
+                if point != expected {
                     return Ok(Some(PlayingSave::Superseded(point)));
                 }
                 let saved = Library::commit_progress(
@@ -410,14 +358,10 @@ impl PlaybackProgress {
                 self.last_save = Some((pending.started, pending.position_ms));
                 self.checkpoint = Some(point);
                 self.observed = None;
-                Ok(self
-                    .sample
-                    .as_ref()
-                    .is_none_or(|(_, phone)| !phone.changed())
-                    .then_some(ProgressUpdate {
-                        point,
-                        expected: Some(pending.expected),
-                    }))
+                Ok(Some(ProgressUpdate {
+                    point,
+                    expected: Some(pending.expected),
+                }))
             }
             Some(PlayingSave::Superseded(point)) => {
                 // Consume the rejected position just like a superseded pause.
@@ -456,7 +400,6 @@ impl PlaybackProgress {
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
-        let phone = self.sample.as_ref().map(|(_, revision)| revision);
         let expected = if ended || self.seeking {
             None
         } else if paused {
@@ -470,20 +413,10 @@ impl PlaybackProgress {
             } else {
                 OnMatch::Skip
             };
-            Some(Expected {
-                point: self.checkpoint(item),
-                on_match,
-                phone,
-            })
+            Some((self.checkpoint(item), on_match))
         } else {
-            retry.map(|point| Expected {
-                point,
-                on_match: OnMatch::Write,
-                phone,
-            })
+            retry.map(|point| (point, OnMatch::Write))
         };
-        let next_phone =
-            (expected.is_none() || phone.is_none()).then(|| library.phone_revision(&item.id));
         let saved = Library::write_progress(
             &mut library.connect()?,
             &item.id,
@@ -499,9 +432,6 @@ impl PlaybackProgress {
         self.reported = !ended;
         self.seeking = false;
         if saved.is_some() {
-            if let Some(phone) = next_phone {
-                self.sample = Some((position_ms, phone));
-            }
             self.checkpoint = saved;
             self.observed = None;
         }
@@ -519,7 +449,6 @@ impl Library {
         let library = Self {
             root: std::path::absolute(root)?,
             retention_checked: Default::default(),
-            phone_writes: Default::default(),
             tmdb_relay: Default::default(),
         };
         let mut db = library.connect()?;
@@ -677,7 +606,7 @@ impl Library {
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
-        expected: Option<Expected<'_>>,
+        expected: Option<(ResumePoint, OnMatch)>,
     ) -> Result<Option<ResumePoint>> {
         if position_ms < 0 && !ended {
             return Ok(None);
@@ -838,7 +767,7 @@ impl Library {
 
 pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = db.prepare("SELECT key, value FROM settings WHERE key GLOB 'watched:*' OR key GLOB 'position:*'
-        OR key GLOB 'played:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
+        OR key GLOB 'played:*' OR key GLOB 'phone-progress:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
         OR key GLOB 'version:*' OR key GLOB 'duration:*' OR key GLOB 'trackList:*' OR key GLOB 'trackLanguage:*'
         OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'trackHeader:*' OR key GLOB 'trackIndex:*' OR key GLOB 'sidecars:*'")?;
     Ok(stmt
@@ -872,6 +801,7 @@ impl MediaItem {
         self.rewatch_finished = self.watched && value("rewatch") == Some("0");
         self.position_ms = number(if self.watched { "rewatch" } else { "position" });
         self.last_played = number("played");
+        self.phone_revision = number("phone-progress");
         self.hidden_at = number("continue-hidden");
         self.added_at = number("added");
         self.duration_ms = number("duration");

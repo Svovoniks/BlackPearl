@@ -242,6 +242,33 @@ impl Playback {
         self.show_order = checked.show_order;
     }
 
+    // A catalog load or a different window may have left this row behind
+    // SQLite. Align both copies before accepting a deferred save. Only an
+    // ordinary local resume takes its start from the confirmed checkpoint.
+    fn begin_session(
+        &mut self,
+        library: &Library,
+        items: &mut [MediaItem],
+        mut item: Option<MediaItem>,
+        requested: Option<i64>,
+    ) -> i64 {
+        self.progress = PlaybackProgress::begin(library, item.as_ref());
+        if let Some(next) = &mut item
+            && let Some(checkpoint) = self.progress.confirmed()
+        {
+            checkpoint.apply(next);
+            if let Some(row) = items.iter_mut().find(|row| row.id == next.id) {
+                checkpoint.apply(row);
+            }
+        }
+        self.current = item;
+        requested.unwrap_or_else(|| {
+            self.current
+                .as_ref()
+                .map_or(0, |m| Destination::Local.start_ms(m))
+        })
+    }
+
     fn refresh_current(&mut self, items: &[MediaItem]) {
         let Some(playing) = &mut self.current else {
             return;
@@ -256,6 +283,7 @@ impl Playback {
                 watched: playing.watched,
                 position_ms: playing.position_ms,
                 last_played: playing.last_played,
+                phone_revision: playing.phone_revision,
                 ..row.clone()
             };
         }
@@ -737,6 +765,11 @@ impl Shell {
         }
         self.playback.order.reset();
         self.playback.show_order.reset();
+        let destination = if restart {
+            Destination::LocalAt(0)
+        } else {
+            destination
+        };
         self.start_item(m, destination, window, cx);
     }
 
@@ -775,7 +808,7 @@ impl Shell {
             self.start_player(
                 item.path.clone(),
                 item.queue_title(),
-                start,
+                (destination != Destination::Local).then_some(start),
                 Some(item),
                 false,
                 true,
@@ -798,34 +831,20 @@ impl Shell {
         &mut self,
         source: String,
         title: String,
-        start: i64,
-        mut item: Option<MediaItem>,
+        requested: Option<i64>,
+        item: Option<MediaItem>,
         room: bool,
         playing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.save_playback(false, cx);
-        // Reopening the same title can have just flushed a newer checkpoint
-        // from the outgoing decoder. The requested start remains independent.
-        if let Some(next) = &mut item
-            && self
-                .playback
-                .current
-                .as_ref()
-                .is_some_and(|old| old.id == next.id)
-            && let Some(saved) = self.item(&next.id)
-        {
-            next.position_ms = saved.position_ms;
-            next.last_played = saved.last_played;
-            next.watched = saved.watched;
-        }
-        self.playback.current = item;
+        let start = self
+            .playback
+            .begin_session(&self.library, &mut self.items, item, requested);
         self.playback.offer = None;
         self.playback.room = room;
         self.playback.title = Some(title.clone());
-        self.playback.progress =
-            PlaybackProgress::begin(&self.library, self.playback.current.as_ref());
         self.languages(cx);
         self.player.update(cx, |p, cx| {
             p.open(source.into(), title, start, cx);
@@ -1413,7 +1432,7 @@ impl Shell {
                 self.start_player(
                     source.clone(),
                     title.clone(),
-                    *position_ms,
+                    Some(*position_ms),
                     local,
                     true,
                     *playing,
@@ -1511,6 +1530,70 @@ mod tests {
         };
         assert_eq!(Destination::Local.start_ms(&track), 0);
         assert_eq!(Destination::LocalAt(45_000).start_ms(&track), 0);
+    }
+
+    #[test]
+    fn queued_handoff_survives_next_and_previous_after_a_stale_snapshot() -> anyhow::Result<()> {
+        let mut files = [movie("a"), movie("b")];
+        let root = local_files(&mut files);
+        let db = crate::library::Library::open(root.path())?;
+        for item in &files {
+            db.save(item)?;
+        }
+        db.save_progress("a", 31_000, 120_000, false)?;
+        let mut pending = crate::phone::PendingProgress::default();
+        pending.start();
+        let (mut catalog, _) = db.all_with_tracking()?;
+        db.save_progress("a", 35_250, 120_000, false)?;
+        pending.finish(&mut catalog);
+        let a = catalog.iter().position(|item| item.id == "a").unwrap();
+        assert_eq!(catalog[a].position_ms, 31_000);
+        let mut playback = Playback {
+            ids: vec!["a".into(), "b".into()],
+            index: Some(0),
+            queue: true,
+            ..Default::default()
+        };
+        let selected = catalog[a].clone();
+        let requested = Destination::LocalAt(85_000).start_ms(&selected);
+        let start = playback.begin_session(&db, &mut catalog, Some(selected), Some(requested));
+        let current = playback.current.as_ref().unwrap();
+        assert_eq!(
+            (catalog[a].position_ms, current.position_ms, start),
+            (35_250, 35_250, 85_000)
+        );
+        playback
+            .progress
+            .playing(&db, current, start, 120_000, |save| save())?;
+        assert_eq!(db.setting("position:a")?.as_deref(), Some("85000"));
+        // Next flushes exactly the first playing sample before a second tick.
+        if let Some(update) = playback
+            .progress
+            .save(&db, current, start, 120_000, false, false)?
+        {
+            update.apply(&mut catalog[a]);
+        }
+        assert_eq!(catalog[a].position_ms, 85_000);
+        let mut resume = 0;
+        for (direction, target) in [(1, "b"), (-1, "a")] {
+            let by_id = catalog.iter().map(|m| (m.id.as_str(), m)).collect();
+            let index = playback.neighbor(direction, &by_id).unwrap();
+            assert_eq!(playback.ids[index], target);
+            playback.index = Some(index);
+            let selected = by_id[target].clone();
+            resume = playback.begin_session(&db, &mut catalog, Some(selected), None);
+            // A second late snapshot while B is open cannot roll A back either.
+            if target == "b" {
+                catalog[a].position_ms = 31_000;
+            }
+        }
+        let current = playback.current.as_ref().unwrap();
+        playback
+            .progress
+            .playing(&db, current, resume, 120_000, |save| save())?;
+        assert_eq!(db.setting("position:a")?.as_deref(), Some("85000"));
+        assert_eq!(resume, 85_000);
+        Ok(())
     }
 
     #[test]

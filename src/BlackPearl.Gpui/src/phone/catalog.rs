@@ -312,7 +312,16 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
     } else {
         None
     };
+    // The phone host can run in another process. Commit the revision and
+    // position together, even when the position is identical to the last one.
+    let revision = tx.query_row(
+        "INSERT INTO settings(key,value) VALUES(?1,1)
+         ON CONFLICT(key) DO UPDATE SET value=value+1 RETURNING CAST(value AS INTEGER)",
+        [format!("phone-progress:{id}")],
+        |row| row.get(0),
+    )?;
     let progress = PhoneProgress {
+        revision,
         id: id.to_owned(),
         watched,
         rewatch_finished: rewatch.as_deref() == Some("0"),
@@ -326,7 +335,6 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
             .unwrap_or_default()
             .max(0),
     };
-    host.db.phone_written(id);
     tx.commit()?;
     host.event(PhoneEvent::Progress(progress));
     Ok(())

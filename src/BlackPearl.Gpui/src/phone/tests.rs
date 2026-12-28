@@ -1234,6 +1234,33 @@ fn stale_snapshot_after_a_pause_cannot_break_the_next_handoff() -> Result<()> {
 }
 
 #[test]
+fn another_window_preserves_a_repeated_phone_position() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let other = Library::open(f.root.path())?;
+    other.save_progress("film", 9_950, 120_000, false)?;
+    let original = other.all()?.remove(0);
+    let mut desktop = store::PlaybackProgress::begin(&other, Some(&original));
+    let mut job = None;
+    desktop.playing(&other, &original, 10_050, 120_000, |save| job = Some(save))?;
+    // Only the first window hosts the phone. The second receives no UI event.
+    f.host.state.send_replace(json!({"media":false}));
+    f.ask(
+        json!({"type":"progress","id":"film","positionMs":9950,"durationMs":120000,"final":true}),
+    );
+    assert!(matches!(f.events.try_recv()?, PhoneEvent::Progress(_)));
+    job.unwrap()();
+    assert!(desktop.report(10_125, true));
+    for _ in 0..2 {
+        desktop.save(&other, &original, 10_125, 120_000, true, false)?;
+        let saved = f.host.db.all()?.remove(0);
+        assert_eq!(saved.position_ms, 9_950);
+        assert!(!saved.can_resume());
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_phone_position_before_a_worker_survives_pause_and_retry() -> Result<()> {
     for action in ["pause", "busy", "retry", "late event", "after commit"] {
         let f = Fixture::new()?;
@@ -1277,15 +1304,54 @@ fn repeated_phone_position_before_a_worker_survives_pause_and_retry() -> Result<
         if action == "busy" {
             desktop.save(db, &original, sample, 120_000, false, false)?;
         }
-        assert_eq!(db.all()?.remove(0), original, "{action}");
+        let mut expected = original.clone();
+        expected.phone_revision += 1;
+        assert_eq!(db.all()?.remove(0), expected, "{action}");
         for _ in 0..2 {
             desktop.save(db, &original, 10_125, 120_000, true, false)?;
-            assert_eq!(db.all()?.remove(0), original, "{action}");
+            assert_eq!(db.all()?.remove(0), expected, "{action}");
         }
         desktop.seek();
         desktop.save(db, &original, 23_000, 120_000, true, false)?;
         assert_eq!(db.all()?.remove(0).position_ms, 23_000);
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_phone_events_cannot_undo_a_newer_snapshot_or_desktop_write() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    let mut catalog = db.all()?;
+    let mut pending = PendingProgress::default();
+    pending.start();
+    for position in [1_000, 2_000] {
+        f.ask(json!({"type":"progress","id":"film","positionMs":position,"durationMs":120000}));
+    }
+    let (PhoneEvent::Progress(first), PhoneEvent::Progress(second)) =
+        (f.events.try_recv()?, f.events.try_recv()?)
+    else {
+        panic!("expected phone progress")
+    };
+    pending.record(&second);
+    pending.record(&first);
+    pending.finish(&mut catalog);
+    assert_eq!(catalog[0].position_ms, 2_000);
+    assert!(!first.apply(&mut catalog[0]));
+    let original = catalog[0].clone();
+    let mut desktop = store::PlaybackProgress::begin(db, Some(&original));
+    desktop.playing(db, &original, 3_000, 120_000, |save| save())?;
+    desktop
+        .save(db, &original, 3_000, 120_000, false, false)?
+        .unwrap()
+        .apply(&mut catalog[0]);
+    assert!(!second.apply(&mut catalog[0]));
+    assert_eq!(catalog[0].position_ms, 3_000);
+    db.mark_watched("film", true)?;
+    let mut marked = db.all()?.remove(0);
+    assert!(!second.apply(&mut marked));
+    assert!(marked.watched);
     Ok(())
 }
 
