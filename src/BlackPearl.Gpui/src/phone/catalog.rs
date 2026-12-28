@@ -745,11 +745,11 @@ impl Listing<'_> {
                     "Leave the room on the PC to play this there.",
                 ));
             }
-            let position_ms = if m.is_music() {
-                0
-            } else {
-                msg["positionMs"].as_i64().unwrap_or(m.position_ms).max(0)
-            };
+            // An in-flight desktop save can make this snapshot obsolete
+            // before the shell processes the play request.
+            let position_ms = msg["positionMs"]
+                .as_i64()
+                .map(|ms| if m.is_music() { 0 } else { ms.max(0) });
             let queue = queue.map(|(saved, places, cursor)| (saved.id.clone(), places[cursor].0));
             if self.host.background && !self.host.reserve_open() {
                 return Ok(error(

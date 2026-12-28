@@ -776,14 +776,15 @@ impl Shell {
     pub(super) fn start_phone_item(
         &mut self,
         item: MediaItem,
-        position_ms: i64,
+        position_ms: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.playback.play_all = false;
         self.playback.order.reset();
         self.playback.show_order.reset();
-        self.start_item(item, Destination::LocalAt(position_ms), window, cx);
+        let destination = position_ms.map_or(Destination::Local, Destination::LocalAt);
+        self.start_item(item, destination, window, cx);
     }
 
     fn start_item(

@@ -407,6 +407,10 @@ position, and answers `{"type":"done","request":<n>}` once it has started. It ne
 `error` with code `not-allowed`, `in-room` (the PC is in a room), `gone`, or `opening` (BlackPearl is starting on the PC: ask again once the phone has reconnected to it). The PC ends the phone's stream before it
 answers: the phone is no longer watching, and an answer queued behind video it still reads can take seconds to arrive.
 
+On the Rust desktop, omit `positionMs` to resume from the saved position after the current player has finished
+saving. Send `"positionMs":0` to start at the beginning. This applies to both individual videos and queue entries,
+including requests that open the desktop from the background phone host.
+
 ### Marking watched
 
 A PC whose welcome lists `mark-watched` takes the phone's watched marks. Phone → PC:

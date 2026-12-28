@@ -57,7 +57,8 @@ pub enum PhoneEvent {
     },
     Play {
         id: String,
-        position_ms: i64,
+        // None resumes after the outgoing decoder has saved. Some(0) restarts.
+        position_ms: Option<i64>,
         // Stable queue ID and original row, including unavailable entries.
         queue: Option<(String, usize)>,
     },

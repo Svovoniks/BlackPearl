@@ -112,7 +112,7 @@ fn phone_browse_music_can_start_on_pc_without_writing_video_progress() -> Result
     let play = json!({"type":"play","id":"song","positionMs":19000});
     assert_eq!(f.ask(play.clone())["type"], "done");
     assert!(matches!(f.events.try_recv(), Ok(PhoneEvent::Play {
-        id, position_ms: 0, queue: None
+        id, position_ms: Some(0), queue: None
     }) if id == "song"));
     f.host.db.set_queues(&[SavedQueue {
         id: "q".into(),
@@ -122,7 +122,7 @@ fn phone_browse_music_can_start_on_pc_without_writing_video_progress() -> Result
     let queued = json!({"type":"play","id":"song","queue":"q","queueIndex":1,"positionMs":32000});
     assert_eq!(f.ask(queued.clone())["type"], "done");
     assert!(matches!(f.events.try_recv(), Ok(PhoneEvent::Play {
-        id, position_ms: 0, queue: Some((queue_id, 1))
+        id, position_ms: Some(0), queue: Some((queue_id, 1))
     }) if id == "song" && queue_id == "q"));
     f.ask(json!({"type":"progress","id":"song","positionMs":15000,"durationMs":120000}));
     assert_eq!(
@@ -909,7 +909,7 @@ fn queues_preserve_duplicate_places_and_hide_paths() -> Result<()> {
         f.events.try_recv(),
         Ok(PhoneEvent::Play {
             queue: Some((queue_id, 3)),
-            position_ms: 13000,
+            position_ms: Some(13000),
             ..
         }) if queue_id == "q"
     ));
@@ -1192,6 +1192,77 @@ fn unpaused_exit_cannot_replay_a_superseded_sample() -> Result<()> {
 }
 
 #[test]
+fn phone_reopen_uses_the_outgoing_save_unless_a_position_was_requested() -> Result<()> {
+    for queued in [true, false] {
+        for busy in [true, false] {
+            for requested in [None, Some(0), Some(48_000)] {
+                let f = Fixture::new()?;
+                f.save("film", None, "")?;
+                let db = &f.host.db;
+                db.save_progress("film", 31_000, 120_000, false)?;
+                db.set_queues(&[SavedQueue {
+                    id: "q".into(),
+                    name: "Queue".into(),
+                    media_ids: vec!["film".into()],
+                }])?;
+                let play = |position: Option<i64>| -> Result<Option<i64>> {
+                    let mut message = json!({"type":"play","id":"film"});
+                    if queued {
+                        message["queue"] = json!("q");
+                        message["queueIndex"] = json!(0);
+                    }
+                    if let Some(ms) = position {
+                        message["positionMs"] = json!(ms);
+                    }
+                    assert_eq!(f.ask(message)["type"], "done");
+                    let PhoneEvent::Play {
+                        id,
+                        position_ms,
+                        queue,
+                    } = f.events.try_recv()?
+                    else {
+                        panic!("expected a play request")
+                    };
+                    assert_eq!(id, "film");
+                    assert_eq!(queue, queued.then(|| ("q".into(), 0)));
+                    Ok(position_ms)
+                };
+                let first = play(Some(85_000))?.unwrap();
+                let mut item = db.all()?.remove(0);
+                let mut desktop = store::PlaybackProgress::begin(db, Some(&item));
+                let mut job = None;
+                desktop.playing(db, &item, first, 120_000, |save| job = Some(save))?;
+                if busy {
+                    let writer = db.connect()?;
+                    writer.execute_batch("BEGIN IMMEDIATE")?;
+                    job.take().unwrap()();
+                    writer.execute_batch("ROLLBACK")?;
+                }
+                // The request arrives while the host still sees the old position.
+                assert_eq!(db.all()?.remove(0).position_ms, 31_000);
+                let start = play(requested)?;
+                if let Some(save) = job {
+                    save();
+                }
+                desktop.save(db, &item, first, 120_000, false, false)?;
+                let mut next = store::PlaybackProgress::begin(db, Some(&item));
+                next.confirmed().unwrap().apply(&mut item);
+                assert_eq!(item.position_ms, first);
+                let resume = start.unwrap_or(item.position_ms);
+                next.playing(db, &item, resume, 120_000, |save| save())?;
+                assert_eq!(
+                    db.all()?.remove(0).position_ms,
+                    requested.unwrap_or(first),
+                    "queued={queued} busy={busy} requested={requested:?}"
+                );
+                assert_eq!(start, requested);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_snapshot_after_a_pause_cannot_break_the_next_handoff() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;
@@ -1315,6 +1386,29 @@ fn repeated_phone_position_before_a_worker_survives_pause_and_retry() -> Result<
         desktop.save(db, &original, 23_000, 120_000, true, false)?;
         assert_eq!(db.all()?.remove(0).position_ms, 23_000);
     }
+    Ok(())
+}
+
+#[test]
+fn readding_a_forgotten_title_does_not_restore_delayed_phone_progress() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    f.ask(json!({"type":"progress","id":"film","positionMs":32000,"durationMs":120000}));
+    let PhoneEvent::Progress(delayed) = f.events.try_recv()? else {
+        panic!("expected phone progress")
+    };
+    let db = &f.host.db;
+    store::remove(&db.connect()?, "film", true)?;
+    f.save("film", None, "")?;
+    let mut fresh = db.all()?.remove(0);
+    assert!(!delayed.apply(&mut fresh));
+    assert_eq!((fresh.position_ms, fresh.last_played), (0, 0));
+    f.ask(json!({"type":"progress","id":"film","positionMs":16000,"durationMs":120000}));
+    let PhoneEvent::Progress(current) = f.events.try_recv()? else {
+        panic!("expected new phone progress")
+    };
+    assert!(current.apply(&mut fresh));
+    assert_eq!(fresh.position_ms, 16_000);
     Ok(())
 }
 

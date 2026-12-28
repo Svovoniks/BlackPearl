@@ -1151,6 +1151,8 @@ pub(crate) fn remove(db: &Connection, id: &str, forget: bool) -> Result<()> {
     db.prepare_cached("DELETE FROM media WHERE id=?1")?
         .execute([id])?;
     if forget {
+        // Keep the phone-progress counter, which contains no resume position.
+        // A delayed report must stay obsolete if the same ID is added again.
         for key in [
             "position",
             "rewatch",
