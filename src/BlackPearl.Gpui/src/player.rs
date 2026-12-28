@@ -197,6 +197,49 @@ const COUNTDOWN: Duration = Duration::from_secs(15);
 const HIDE_CONTROLS: Duration = Duration::from_millis(2600);
 const HIDE_VOLUME: Duration = Duration::from_millis(1500);
 
+// Two pictures can arrive between compositor refreshes. Preserve the first
+// for one paint if it is still timely. Never let a slow window build a backlog.
+#[derive(Default)]
+struct PendingFrames {
+    earlier: Option<(Instant, Arc<RenderImage>)>,
+    latest: Option<Arc<RenderImage>>,
+    latest_at: Option<Instant>,
+}
+
+impl PendingFrames {
+    fn receive(&mut self, session: &Session, frame: native::Frame) -> bool {
+        let published = session.pacing_time(&frame);
+        let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
+            return false;
+        };
+        // GPUI's sprite atlas expects BGRA bytes in an image::Frame.
+        self.push(
+            Arc::new(RenderImage::new([image::Frame::new(rgba)])),
+            published,
+        );
+        true
+    }
+
+    fn push(&mut self, image: Arc<RenderImage>, published: Option<Instant>) {
+        self.earlier = self.latest_at.zip(self.latest.replace(image));
+        self.latest_at = published;
+    }
+
+    fn take(&mut self, now: Instant, refresh: Duration) -> Option<Arc<RenderImage>> {
+        let latest = self.latest.as_ref()?;
+        // Allow half a refresh of scheduling jitter, bounded even on a slow display.
+        let limit = (refresh + refresh / 2).min(Duration::from_millis(25));
+        if let Some((at, frame)) = self.earlier.take()
+            && now.saturating_duration_since(at) < limit
+            && frame.size(0) == latest.size(0)
+        {
+            return Some(frame);
+        }
+        self.latest_at = None;
+        self.latest.take()
+    }
+}
+
 pub struct Player {
     focus: FocusHandle,
     library: Option<crate::library::Library>,
@@ -212,6 +255,7 @@ pub struct Player {
     session: Option<Session>,
     poller: Option<Task<()>>,
     frame: Option<Arc<RenderImage>>,
+    pending_frames: PendingFrames,
     held_frame: Option<(Instant, crate::rooms::SwitchLead)>,
     state: Playback,
     generation: u64,
@@ -320,6 +364,7 @@ impl Player {
             session: None,
             poller: None,
             frame: None,
+            pending_frames: PendingFrames::default(),
             held_frame: None,
             state: Playback {
                 paused: true,
@@ -443,13 +488,17 @@ impl Player {
                 return;
             }
         };
+        let frames = session.frame_ready.clone();
         self.session = Some(session);
         self.sync_subtitle_margin();
         self.poller = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(15))
-                    .await;
+                // Present frames on the renderer's clock. Keep controls, audio-only
+                // playback and shutdown responsive when there are no pictures.
+                tokio::select! {
+                    _ = frames.recv() => {}
+                    _ = cx.background_executor().timer(Duration::from_millis(30)) => {}
+                }
                 if !matches!(this.update(cx, |this, cx| this.tick(cx)), Ok(true)) {
                     break;
                 }
@@ -465,6 +514,7 @@ impl Player {
         self.poller = None;
         self.session = None;
         self.held_frame = None;
+        self.pending_frames = PendingFrames::default();
         self.state = Playback {
             paused: true,
             ..Default::default()
@@ -686,7 +736,7 @@ impl Player {
                 let Ok(Err(error)) = this.update(cx, |player, _| player.save_volume(false)) else {
                     break;
                 };
-                if !volume::busy(&error) {
+                if !crate::library::store::busy(&error) {
                     eprintln!("Could not save the playback volume: {error}");
                     break;
                 }
@@ -722,6 +772,7 @@ impl Player {
         self.countdown_paused = false;
         self.state.ended = false;
         self.state.position = ms;
+        self.pending_frames = PendingFrames::default();
         self.send(Command::Seek(ms));
         cx.notify();
     }
@@ -828,6 +879,24 @@ impl Player {
         .detach();
     }
 
+    fn present_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let refresh = if self.paused() || !self.state.ready || self.state.ended {
+            Duration::ZERO
+        } else {
+            window
+                .refresh_interval(cx)
+                .unwrap_or(Duration::from_micros(16_667))
+        };
+        if let Some(frame) = self.pending_frames.take(Instant::now(), refresh) {
+            if let Some(previous) = self.frame.replace(frame) {
+                cx.drop_image(previous, Some(window));
+            }
+            if self.pending_frames.latest.is_some() {
+                window.request_animation_frame();
+            }
+        }
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.process_media_requests(cx);
         let Some(session) = &self.session else {
@@ -837,15 +906,10 @@ impl Player {
         let updates = session.take();
         let mut redraw = false;
         if let Some(frame) = updates.frame
-            && let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+            && self.pending_frames.receive(session, frame)
         {
-            // GPUI's sprite atlas expects BGRA bytes in an image::Frame.
-            let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
             if let Some((started, lead)) = self.held_frame.take() {
                 lead.shown(started.elapsed());
-            }
-            if let Some(previous) = self.frame.replace(image) {
-                cx.drop_image(previous, None);
             }
             redraw = true;
         }
@@ -1380,6 +1444,8 @@ impl Player {
                     window_min_size: Some(size(px(135.), px(135.))),
                     is_minimizable: false,
                     window_decorations: Some(WindowDecorations::Client),
+                    // The floating player usually runs without keyboard focus.
+                    inactive_frame_interval: None,
                     kind: WindowKind::Floating,
                     app_id: Some("BlackPearl".into()),
                     ..Default::default()
@@ -1617,6 +1683,60 @@ fn should_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn picture(width: u32) -> Arc<RenderImage> {
+        Arc::new(RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(width, 1),
+        )]))
+    }
+
+    #[test]
+    fn two_arrivals_before_a_refresh_get_one_paint_each() {
+        let mut frames = PendingFrames::default();
+        let start = Instant::now();
+        let refresh = Duration::from_micros(16_667);
+        let a = picture(2);
+        let b = picture(2);
+        frames.push(a.clone(), Some(start));
+        frames.push(b.clone(), Some(start + Duration::from_millis(14)));
+        let paint = start + Duration::from_millis(18);
+        assert_eq!(frames.take(paint, refresh).unwrap().id, a.id);
+        assert_eq!(frames.take(paint + refresh, refresh).unwrap().id, b.id);
+        assert!(frames.take(paint + refresh * 2, refresh).is_none());
+    }
+
+    #[test]
+    fn a_late_paused_or_resized_window_goes_straight_to_the_latest_picture() {
+        for (age_ms, interval_ms, width) in [(26, 33, 2), (13, 8, 2), (9, 0, 2), (14, 16, 3)] {
+            let mut frames = PendingFrames::default();
+            let start = Instant::now();
+            let paint = start + Duration::from_millis(age_ms);
+            let refresh = Duration::from_millis(interval_ms);
+            frames.push(picture(2), Some(start));
+            let latest = picture(width);
+            frames.push(latest.clone(), Some(paint));
+            assert_eq!(frames.take(paint, refresh).unwrap().id, latest.id);
+            assert!(frames.take(paint, refresh).is_none());
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_retains_at_most_two_pending_images() {
+        let mut frames = PendingFrames::default();
+        let start = Instant::now();
+        let first = picture(2);
+        frames.push(first.clone(), Some(start));
+        frames.push(picture(2), Some(start + Duration::from_millis(16)));
+        let last = picture(2);
+        frames.push(last.clone(), Some(start + Duration::from_millis(33)));
+        assert_eq!(Arc::strong_count(&first), 1);
+        let visible = start + Duration::from_secs(1);
+        assert_eq!(
+            frames.take(visible, Duration::from_millis(16)).unwrap().id,
+            last.id
+        );
+        assert!(frames.latest.is_none());
+    }
+
     #[test]
     fn paused_seeks_are_never_throttled_or_repeated() {
         let short = Duration::from_millis(90);

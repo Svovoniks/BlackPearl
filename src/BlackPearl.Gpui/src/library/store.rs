@@ -24,6 +24,16 @@ pub(super) fn wanted_ids(db: &Connection) -> Result<HashSet<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn busy(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(DatabaseBusy | DatabaseLocked)
+    )
+}
+
 pub(crate) fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
@@ -51,12 +61,65 @@ fn now() -> i64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResumePoint {
-    pub watched: bool,
-    pub position_ms: i64,
-    pub last_played: i64,
+struct ResumePoint {
+    watched: bool,
+    position_ms: i64,
+    last_played: i64,
+    // A short phone report may leave every visible field unchanged. This
+    // revision follows the checkpoint across windows sharing the same file.
+    phone_revision: i64,
     // First-view checkpoint hidden by a manual watch mark during this pause.
     before_mark: Option<i64>,
+}
+
+impl From<&MediaItem> for ResumePoint {
+    fn from(item: &MediaItem) -> Self {
+        Self {
+            watched: item.watched,
+            position_ms: item.position_ms,
+            last_played: item.last_played,
+            phone_revision: item.phone_revision,
+            before_mark: None,
+        }
+    }
+}
+
+impl ResumePoint {
+    fn stored(mut self) -> Self {
+        // before_mark belongs only to this session's watch-mark undo.
+        self.before_mark = None;
+        self
+    }
+}
+
+// A background commit can be delivered after the shell has already applied
+// a newer phone event. Compare the whole checkpoint, including short plays
+// that don't advance last_played. Synchronous saves already run on the UI.
+pub(crate) struct ProgressUpdate {
+    point: ResumePoint,
+    expected: Option<ResumePoint>,
+}
+
+impl ProgressUpdate {
+    pub fn apply(&self, item: &mut MediaItem) {
+        if self
+            .expected
+            .is_some_and(|old| old != ResumePoint::from(&*item))
+        {
+            return;
+        }
+        item.position_ms = self.point.position_ms;
+        item.watched = self.point.watched;
+        item.last_played = self.point.last_played;
+        item.phone_revision = self.point.phone_revision;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OnMatch {
+    Write,
+    Skip,
+    Confirm,
 }
 
 enum ProgressWrite {
@@ -64,12 +127,22 @@ enum ProgressWrite {
     Save(ResumePoint),
 }
 
-fn progress_write(
-    db: &Connection,
-    id: &str,
+#[derive(Clone, Copy)]
+struct PlaybackSample {
     position_ms: i64,
-    expected: Option<(ResumePoint, bool)>,
-) -> Result<ProgressWrite> {
+    played_at: i64,
+}
+
+impl PlaybackSample {
+    fn new(position_ms: i64) -> Self {
+        Self {
+            position_ms,
+            played_at: now(),
+        }
+    }
+}
+
+fn read_progress(db: &Connection, id: &str) -> Result<Option<ResumePoint>> {
     let music = db
         .query_row(
             "SELECT json_extract(json,'$.kind')='Music' FROM media WHERE id=?1",
@@ -79,7 +152,7 @@ fn progress_write(
         .optional()?
         .unwrap_or(false);
     if music {
-        return Ok(ProgressWrite::Skip(None));
+        return Ok(None);
     }
     let watched = setting(db, &format!("watched:{id}"))?.as_deref() == Some("true");
     let number = |key: &str| -> Result<i64> {
@@ -88,13 +161,28 @@ fn progress_write(
             .unwrap_or_default()
             .max(0))
     };
-    let mut point = ResumePoint {
+    Ok(Some(ResumePoint {
         watched,
         position_ms: number(if watched { "rewatch" } else { "position" })?,
         last_played: number("played")?,
+        phone_revision: number("phone-progress")?,
         before_mark: None,
+    }))
+}
+
+fn progress_write(
+    db: &Connection,
+    id: &str,
+    position_ms: i64,
+    expected: Option<(ResumePoint, OnMatch)>,
+) -> Result<ProgressWrite> {
+    let Some(mut point) = read_progress(db, id)? else {
+        return Ok(ProgressWrite::Skip(None));
     };
-    if let Some((old, unchanged)) = expected {
+    if let Some((old, on_match)) = expected {
+        if old.phone_revision != point.phone_revision {
+            return Ok(ProgressWrite::Skip(None));
+        }
         // Undoing a Details mark reveals zero, undoing a card or phone
         // mark reveals the previous place. A newer phone save takes priority.
         let toggled = old.watched != point.watched
@@ -109,8 +197,14 @@ fn progress_write(
                 // Accept the restored checkpoint without updating played time.
                 return Ok(ProgressWrite::Skip(Some(point)));
             }
-        } else if old != point || unchanged {
+        } else if old != point {
             return Ok(ProgressWrite::Skip(None));
+        } else {
+            match on_match {
+                OnMatch::Write => {}
+                OnMatch::Skip => return Ok(ProgressWrite::Skip(None)),
+                OnMatch::Confirm => return Ok(ProgressWrite::Skip(Some(point))),
+            }
         }
     }
     Ok(ProgressWrite::Save(point))
@@ -122,11 +216,61 @@ fn progress_write(
 pub(crate) struct PlaybackProgress {
     reported: bool,
     seeking: bool,
+    latest: Option<PlaybackSample>,
     last_save: Option<(Instant, i64)>,
     checkpoint: Option<ResumePoint>,
+    retry: Option<ProgressRetry>,
+    pending: Option<PendingSave>,
+}
+
+#[derive(Clone, Copy)]
+enum ProgressRetry {
+    // Only a different playing sample may build on an intervening phone save.
+    Superseded(ResumePoint),
+    // A write that could not run can also be retried at pause or close.
+    Unwritten(ResumePoint),
+}
+
+enum PlayingSave {
+    Saved(ResumePoint),
+    Superseded(ResumePoint),
+}
+
+struct PendingSave {
+    position_ms: i64,
+    expected: ResumePoint,
+    started: Instant,
+    result: async_channel::Receiver<Result<Option<PlayingSave>>>,
 }
 
 impl PlaybackProgress {
+    // A catalog read that began before a pause can finish after it. Take the
+    // new decoder's comparison point directly from one WAL snapshot after
+    // flushing the old decoder. Never wait for a writer or change the requested
+    // start. If the read fails, the usual catalog comparison still applies.
+    pub fn begin(library: &Library, item: Option<&MediaItem>) -> Self {
+        let Some(item) = item.filter(|item| !item.is_music()) else {
+            return Self::default();
+        };
+        let read = || -> Result<_> {
+            let mut db = library.connect()?;
+            db.busy_timeout(Duration::ZERO)?;
+            let snapshot = db.transaction()?;
+            read_progress(&snapshot, &item.id)
+        };
+        Self {
+            checkpoint: read().ok().flatten(),
+            ..Self::default()
+        }
+    }
+
+    pub fn confirmed(&self) -> Option<ProgressUpdate> {
+        self.checkpoint.map(|point| ProgressUpdate {
+            point,
+            expected: None,
+        })
+    }
+
     fn finished(&self) -> bool {
         self.last_save.is_some() && !self.reported && !self.seeking
     }
@@ -136,20 +280,153 @@ impl PlaybackProgress {
     }
 
     pub fn report(&mut self, position_ms: i64, paused: bool) -> bool {
+        self.due_sample(position_ms, paused).is_some()
+    }
+
+    // Continue watching compares playback time with the time of removal.
+    // Keep the first observation of a position through a delayed write,
+    // a busy retry, or a flush that has to wait for the previous worker.
+    fn sample(&mut self, position_ms: i64) -> PlaybackSample {
+        if let Some(sample) = self.latest.filter(|s| s.position_ms == position_ms) {
+            return sample;
+        }
+        let sample = PlaybackSample::new(position_ms);
+        self.latest = Some(sample);
+        sample
+    }
+
+    fn due_sample(&mut self, position_ms: i64, paused: bool) -> Option<PlaybackSample> {
         // Finish can leave the credits running. Ignore them until an
         // explicit seek or replay begins a new viewing.
         if self.finished() {
-            return false;
+            return None;
         }
         self.reported = true;
-        self.seeking
+        let sample = self.sample(position_ms);
+        let due = self.seeking
+            || (paused && self.pending.is_some())
             || self.last_save.is_none_or(|(at, position)| {
-                position != position_ms && (paused || at.elapsed() >= Duration::from_secs(5))
-            })
+                position != position_ms
+                    && (paused || self.retry.is_some() || at.elapsed() >= Duration::from_secs(5))
+            });
+        due.then_some(sample)
     }
 
     pub fn seek(&mut self) {
         self.seeking = true;
+        self.latest = None;
+    }
+
+    fn checkpoint(&self, item: &MediaItem) -> ResumePoint {
+        self.checkpoint.unwrap_or_else(|| item.into())
+    }
+
+    // Only the periodic playing sample may be deferred. Keep at most one
+    // transaction in flight and retry a busy library with the next sample.
+    pub fn playing(
+        &mut self,
+        library: &Library,
+        item: &MediaItem,
+        position_ms: i64,
+        duration_ms: i64,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) -> Result<Option<ProgressUpdate>> {
+        if self.seeking {
+            return self.save(library, item, position_ms, duration_ms, false, false);
+        }
+        let saved = self.finish_pending(false)?;
+        if position_ms < 0 {
+            return Ok(saved);
+        }
+        let Some(sample) = self
+            .due_sample(position_ms, false)
+            .filter(|_| self.pending.is_none())
+        else {
+            return Ok(saved);
+        };
+        let library = library.clone();
+        let id = item.id.clone();
+        let watched = item.watched;
+        let expected = match self.retry {
+            Some(ProgressRetry::Superseded(point) | ProgressRetry::Unwritten(point)) => point,
+            None => self.checkpoint(item),
+        };
+        let (tx, result) = async_channel::bounded(1);
+        self.pending = Some(PendingSave {
+            position_ms,
+            expected,
+            started: Instant::now(),
+            result,
+        });
+        spawn(Box::new(move || {
+            let save = || {
+                let mut db = library.connect()?;
+                db.busy_timeout(Duration::ZERO)?;
+                // The phone may still see the last pause if playback resumed
+                // between two state broadcasts. Compare under the writer lock.
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(point) = read_progress(&tx, &id)? else {
+                    return Ok(None);
+                };
+                if point != expected.stored() {
+                    return Ok(Some(PlayingSave::Superseded(point)));
+                }
+                let saved =
+                    Library::commit_progress(tx, &id, sample, duration_ms, false, watched, point)?;
+                Ok(Some(PlayingSave::Saved(saved)))
+            };
+            let _ = tx.try_send(save());
+        }));
+        Ok(saved)
+    }
+
+    fn finish_pending(&mut self, wait: bool) -> Result<Option<ProgressUpdate>> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        let result = if wait {
+            pending
+                .result
+                .recv_blocking()
+                .context("Progress worker stopped")?
+        } else {
+            match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(async_channel::TryRecvError::Empty) => {
+                    self.pending = Some(pending);
+                    return Ok(None);
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        if let Err(error) = &result {
+            // Keep this attempt's comparison even if the decoder advances
+            // before the ordered flush. A later phone report must still win.
+            self.retry = Some(ProgressRetry::Unwritten(pending.expected));
+            if busy(error) {
+                return Ok(None);
+            }
+        }
+        match result? {
+            Some(PlayingSave::Saved(point)) => {
+                self.last_save = Some((pending.started, pending.position_ms));
+                self.checkpoint = Some(point);
+                self.retry = None;
+                Ok(Some(ProgressUpdate {
+                    point,
+                    expected: Some(pending.expected.stored()),
+                }))
+            }
+            Some(PlayingSave::Superseded(point)) => {
+                // Consume the rejected position just like a superseded pause.
+                // Stop or close must not replay it. A different playing sample
+                // can retry immediately using the observed database value.
+                self.last_save = Some((pending.started, pending.position_ms));
+                self.retry = Some(ProgressRetry::Superseded(point));
+                Ok(None)
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn save(
@@ -160,25 +437,40 @@ impl PlaybackProgress {
         duration_ms: i64,
         paused: bool,
         ended: bool,
-    ) -> Result<Option<ResumePoint>> {
+    ) -> Result<Option<ProgressUpdate>> {
+        let sample = self.sample(position_ms);
+        // Flush in order on pause, seek, navigation, completion or close. A
+        // failed periodic write must not suppress this newer, explicit save.
+        let previous = self.finish_pending(true);
         let unchanged = self.last_save.is_some_and(|(_, pos)| pos == position_ms);
         if !ended && !self.seeking && (!self.reported || (!paused && unchanged)) {
-            return Ok(None);
+            return previous;
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
-        let expected = (paused && !ended && !self.seeking).then(|| {
-            let previous = self.checkpoint.unwrap_or(ResumePoint {
-                watched: item.watched,
-                position_ms: item.position_ms,
-                last_played: item.last_played,
-                before_mark: None,
-            });
-            (previous, unchanged)
-        });
-        let saved = library.write_progress(
+        let expected = if ended || self.seeking {
+            None
+        } else if let Some(ProgressRetry::Unwritten(point)) = self.retry {
+            Some((point, OnMatch::Write))
+        } else if paused {
+            // An unchanged pause needs no write, but it may be the first
+            // opportunity to publish the worker's result. Only do that if
+            // the read-only snapshot still confirms the committed point.
+            let on_match = if !unchanged {
+                OnMatch::Write
+            } else if matches!(previous, Ok(Some(_))) {
+                OnMatch::Confirm
+            } else {
+                OnMatch::Skip
+            };
+            Some((self.checkpoint(item), on_match))
+        } else {
+            None
+        };
+        let saved = Library::write_progress(
+            &mut library.connect()?,
             &item.id,
-            position_ms,
+            sample,
             duration_ms,
             ended,
             item.watched,
@@ -191,8 +483,12 @@ impl PlaybackProgress {
         self.seeking = false;
         if saved.is_some() {
             self.checkpoint = saved;
+            self.retry = None;
         }
-        Ok(saved)
+        Ok(saved.map(|point| ProgressUpdate {
+            point,
+            expected: None,
+        }))
     }
 }
 
@@ -341,23 +637,31 @@ impl Library {
         duration_ms: i64,
         ended: bool,
     ) -> Result<()> {
-        self.write_progress(id, position_ms, duration_ms, ended, true, None)?;
+        Self::write_progress(
+            &mut self.connect()?,
+            id,
+            PlaybackSample::new(position_ms),
+            duration_ms,
+            ended,
+            true,
+            None,
+        )?;
         Ok(())
     }
 
     fn write_progress(
-        &self,
+        db: &mut Connection,
         id: &str,
-        position_ms: i64,
+        sample: PlaybackSample,
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
-        expected: Option<(ResumePoint, bool)>,
+        expected: Option<(ResumePoint, OnMatch)>,
     ) -> Result<Option<ResumePoint>> {
+        let position_ms = sample.position_ms;
         if position_ms < 0 && !ended {
             return Ok(None);
         }
-        let mut db = self.connect()?;
         // Navigation and phone reloads can ask to save an unchanged pause
         // while a scan holds the writer. A deferred, read-only snapshot can
         // decide those cases without waiting for the scan to finish.
@@ -372,10 +676,23 @@ impl Library {
         // Drop the snapshot before acquiring the writer. A phone may have
         // advanced or marked the video in between, so check again under lock.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut point = match progress_write(&tx, id, position_ms, expected)? {
+        let point = match progress_write(&tx, id, position_ms, expected)? {
             ProgressWrite::Skip(saved) => return Ok(saved),
             ProgressWrite::Save(point) => point,
         };
+        Self::commit_progress(tx, id, sample, duration_ms, ended, watched_at_start, point).map(Some)
+    }
+
+    fn commit_progress(
+        tx: rusqlite::Transaction<'_>,
+        id: &str,
+        sample: PlaybackSample,
+        duration_ms: i64,
+        ended: bool,
+        watched_at_start: bool,
+        mut point: ResumePoint,
+    ) -> Result<ResumePoint> {
+        let position_ms = sample.position_ms;
         let watched = point.watched;
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };
@@ -400,14 +717,14 @@ impl Library {
             put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
         }
         if position_ms >= 10_000 {
-            point.last_played = now();
+            point.last_played = sample.played_at;
             put(&tx, &format!("played:{id}"), &point.last_played.to_string())?;
         }
         if duration_ms > 0 {
             put(&tx, &format!("duration:{id}"), &duration_ms.to_string())?;
         }
         tx.commit()?;
-        Ok(Some(point))
+        Ok(point)
     }
 
     pub fn all(&self) -> Result<Vec<MediaItem>> {
@@ -493,7 +810,7 @@ impl Library {
 
 pub(crate) fn playback(db: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = db.prepare("SELECT key, value FROM settings WHERE key GLOB 'watched:*' OR key GLOB 'position:*'
-        OR key GLOB 'played:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
+        OR key GLOB 'played:*' OR key GLOB 'phone-progress:*' OR key GLOB 'added:*' OR key GLOB 'rewatch:*' OR key GLOB 'continue-hidden:*'
         OR key GLOB 'version:*' OR key GLOB 'duration:*' OR key GLOB 'trackList:*' OR key GLOB 'trackLanguage:*'
         OR key GLOB 'trackOrdinals:*' OR key GLOB 'trackLanguageFile:*' OR key GLOB 'trackHeader:*' OR key GLOB 'trackIndex:*' OR key GLOB 'sidecars:*'")?;
     Ok(stmt
@@ -527,6 +844,7 @@ impl MediaItem {
         self.rewatch_finished = self.watched && value("rewatch") == Some("0");
         self.position_ms = number(if self.watched { "rewatch" } else { "position" });
         self.last_played = number("played");
+        self.phone_revision = number("phone-progress");
         self.hidden_at = number("continue-hidden");
         self.added_at = number("added");
         self.duration_ms = number("duration");
@@ -876,6 +1194,8 @@ pub(crate) fn remove(db: &Connection, id: &str, forget: bool) -> Result<()> {
     db.prepare_cached("DELETE FROM media WHERE id=?1")?
         .execute([id])?;
     if forget {
+        // Keep the phone-progress counter, which contains no resume position.
+        // A delayed report must stay obsolete if the same ID is added again.
         for key in [
             "position",
             "rewatch",

@@ -57,7 +57,8 @@ pub enum PhoneEvent {
     },
     Play {
         id: String,
-        position_ms: i64,
+        // None resumes after the outgoing decoder has saved. Some(0) restarts.
+        position_ms: Option<i64>,
         // Stable queue ID and original row, including unavailable entries.
         queue: Option<(String, usize)>,
     },
@@ -74,19 +75,26 @@ pub(crate) struct PhoneProgress {
     position_ms: i64,
     duration_ms: i64,
     last_played: i64,
+    revision: i64,
     watched: bool,
     rewatch_finished: bool,
 }
 
 impl PhoneProgress {
     pub fn apply(&self, item: &mut MediaItem) -> bool {
-        if item.id != self.id || item.last_played > self.last_played {
+        // A snapshot at this revision already includes the phone report
+        // and can also contain a later desktop save or watch mark.
+        if item.id != self.id
+            || item.phone_revision >= self.revision
+            || item.last_played > self.last_played
+        {
             return false;
         }
         item.watched = self.watched;
         item.rewatch_finished = self.rewatch_finished;
         item.position_ms = self.position_ms;
         item.last_played = self.last_played;
+        item.phone_revision = self.revision;
         if self.duration_ms > 0 {
             item.duration_ms = self.duration_ms;
         }
@@ -106,7 +114,12 @@ impl PendingProgress {
 
     pub fn record(&mut self, progress: &PhoneProgress) {
         if let Some(changes) = &mut self.0 {
-            changes.insert(progress.id.clone(), progress.clone());
+            let latest = changes
+                .entry(progress.id.clone())
+                .or_insert_with(|| progress.clone());
+            if latest.revision < progress.revision {
+                *latest = progress.clone();
+            }
         }
     }
 

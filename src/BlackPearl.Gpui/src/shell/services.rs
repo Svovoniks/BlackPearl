@@ -171,14 +171,13 @@ impl Shell {
                     if self.rooms.read(cx).connected() || self.rooms.read(cx).joining() {
                         continue;
                     }
-                    let Some(mut item) = self
+                    let Some(item) = self
                         .item(&id)
                         .cloned()
                         .filter(|m| m.available && !m.is_virtual && !m.path.is_empty())
                     else {
                         continue;
                     };
-                    item.position_ms = position_ms.max(0);
                     if let Some((queue, row)) = queue {
                         let (ids, index) = match self
                             .queues
@@ -191,17 +190,15 @@ impl Shell {
                                 continue;
                             }
                         };
-                        self.playback.order.reset();
                         self.playback.queue = true;
                         self.playback.ids = ids;
                         self.playback.index = Some(index);
-                        self.start_phone_item(item, window, cx);
-                    } else {
-                        if let Some(m) = self.items.iter_mut().find(|m| m.id == id) {
-                            m.position_ms = item.position_ms;
-                        }
-                        self.play_item(&id, false, window, cx);
+                    } else if self.playback.queue {
+                        // Like a local library selection, keep the queue available
+                        // to Next without starting playback from one of its rows.
+                        self.playback.index = None;
                     }
+                    self.start_phone_item(item, position_ms, window, cx);
                 }
                 PhoneEvent::TakeOver { id } => {
                     if !self.playback.room

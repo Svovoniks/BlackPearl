@@ -312,7 +312,16 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
     } else {
         None
     };
+    // The phone host can run in another process. Commit the revision and
+    // position together, even when the position is identical to the last one.
+    let revision = tx.query_row(
+        "INSERT INTO settings(key,value) VALUES(?1,1)
+         ON CONFLICT(key) DO UPDATE SET value=value+1 RETURNING CAST(value AS INTEGER)",
+        [format!("phone-progress:{id}")],
+        |row| row.get(0),
+    )?;
     let progress = PhoneProgress {
+        revision,
         id: id.to_owned(),
         watched,
         rewatch_finished: rewatch.as_deref() == Some("0"),
@@ -736,11 +745,11 @@ impl Listing<'_> {
                     "Leave the room on the PC to play this there.",
                 ));
             }
-            let position_ms = if m.is_music() {
-                0
-            } else {
-                msg["positionMs"].as_i64().unwrap_or(m.position_ms).max(0)
-            };
+            // An in-flight desktop save can make this snapshot obsolete
+            // before the shell processes the play request.
+            let position_ms = msg["positionMs"]
+                .as_i64()
+                .map(|ms| if m.is_music() { 0 } else { ms.max(0) });
             let queue = queue.map(|(saved, places, cursor)| (saved.id.clone(), places[cursor].0));
             if self.host.background && !self.host.reserve_open() {
                 return Ok(error(
@@ -828,9 +837,11 @@ impl Listing<'_> {
                 && self.host.event(PhoneEvent::TakeOver { id: m.id.clone() })
             {
                 desktop_rewatch = state["desktopRewatch"].as_bool();
+                // A restart at zero can still have an older resume point
+                // on disk until the shell handles TakeOver and flushes.
                 position = state["positionMs"]
                     .as_i64()
-                    .filter(|n| *n > 0)
+                    .filter(|n| *n >= 0)
                     .unwrap_or(position);
             }
         }

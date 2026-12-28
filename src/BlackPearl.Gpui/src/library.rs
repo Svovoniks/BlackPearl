@@ -191,6 +191,8 @@ pub struct MediaItem {
     #[serde(skip)]
     pub last_played: i64,
     #[serde(skip)]
+    pub phone_revision: i64,
+    #[serde(skip)]
     pub hidden_at: i64,
     #[serde(skip)]
     pub added_at: i64,
@@ -295,6 +297,7 @@ impl Default for MediaItem {
             position_ms: Default::default(),
             duration_ms: Default::default(),
             last_played: Default::default(),
+            phone_revision: Default::default(),
             hidden_at: Default::default(),
             added_at: Default::default(),
             audio_languages: Default::default(),

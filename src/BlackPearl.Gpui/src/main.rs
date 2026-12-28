@@ -95,7 +95,10 @@ struct Options {
 
 impl Options {
     fn parse() -> Result<Self> {
-        let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+        Self::parse_args(env::args_os().skip(1).collect())
+    }
+
+    fn parse_args(mut args: Vec<std::ffi::OsString>) -> Result<Self> {
         if let Some(command) = profile::legacy_background(&args) {
             args = vec![command.to_owned()];
         }
@@ -108,7 +111,7 @@ impl Options {
         let mut phone_host = false;
         let mut signed_in = false;
         let mut play = None;
-        let mut position_ms = 0;
+        let mut position_ms = None;
         let mut queue = None;
         while let Some(arg) = args.next() {
             if arg == "--updated" && cfg!(feature = "stable-desktop") {
@@ -145,12 +148,12 @@ impl Options {
                 anyhow::ensure!(!id.is_empty() && id.len() <= 256, "Invalid media ID");
                 play = Some(id);
             } else if arg == "--play-position" {
-                position_ms = args
+                let ms = args
                     .next()
                     .context("Missing playback position")?
                     .to_string_lossy()
-                    .parse::<i64>()?
-                    .max(0);
+                    .parse::<i64>()?;
+                position_ms = Some(ms.max(0));
             } else if arg == "--play-queue" {
                 queue = Some(serde_json::from_str::<(String, usize)>(
                     &args.next().context("Missing queue")?.to_string_lossy(),
@@ -344,6 +347,8 @@ fn run(mut options: Options) -> Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(640.))),
                 window_decorations: Some(WindowDecorations::Client),
+                // Video stays visible while another window has keyboard focus.
+                inactive_frame_interval: None,
                 titlebar: Some(TitlebarOptions {
                     title: Some("BlackPearl".into()),
                     appears_transparent: true,

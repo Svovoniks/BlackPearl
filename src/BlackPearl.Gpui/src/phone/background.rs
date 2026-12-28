@@ -183,13 +183,11 @@ fn launch(args: &[String]) -> Result<()> {
     drop(child);
     Ok(())
 }
-fn play_args(id: String, position: i64, queue: Option<(String, usize)>) -> Vec<String> {
-    let mut args = vec![
-        "--play-id".into(),
-        id,
-        "--play-position".into(),
-        position.max(0).to_string(),
-    ];
+fn play_args(id: String, position: Option<i64>, queue: Option<(String, usize)>) -> Vec<String> {
+    let mut args = vec!["--play-id".into(), id];
+    if let Some(ms) = position {
+        args.extend(["--play-position".into(), ms.max(0).to_string()]);
+    }
     if let Some(queue) = queue {
         args.extend(["--play-queue".into(), json!(queue).to_string()]);
     }
@@ -428,6 +426,34 @@ mod tests {
         assert!(claim_host(dir.path(), Instant::now())?.is_some());
         Ok(())
     }
+    #[test]
+    fn launch_preserves_resume_restart_and_explicit_positions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for queue in [None, Some(("list".to_owned(), 1))] {
+            for position in [None, Some(0), Some(85_000)] {
+                let args = play_args("film".into(), position, queue.clone());
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--play-position"),
+                    position.is_some()
+                );
+                let mut launch = vec!["--data-dir".into(), dir.path().as_os_str().to_owned()];
+                launch.extend(args.into_iter().map(std::ffi::OsString::from));
+                let Some(PhoneEvent::Play {
+                    id,
+                    position_ms,
+                    queue: selected,
+                }) = crate::Options::parse_args(launch)?.play
+                else {
+                    panic!("expected a play request")
+                };
+                assert_eq!(id, "film");
+                assert_eq!(position_ms, position);
+                assert_eq!(selected, queue);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn continue_on_pc_carries_queue_and_prevents_double_open() -> Result<()> {
         let dir = tempfile::tempdir()?;

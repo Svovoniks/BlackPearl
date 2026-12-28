@@ -3,16 +3,6 @@
 use crate::library::{Library, store};
 use std::time::Duration;
 
-pub(super) fn busy(error: &anyhow::Error) -> bool {
-    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
-    matches!(
-        error
-            .downcast_ref::<rusqlite::Error>()
-            .and_then(rusqlite::Error::sqlite_error_code),
-        Some(DatabaseBusy | DatabaseLocked)
-    )
-}
-
 pub(crate) fn saved_level(library: &Library, fallback: u8) -> u8 {
     library
         .setting("volume")
@@ -127,8 +117,8 @@ mod tests {
         let mut writer = db.connect()?;
         let txn = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         assert!(volume.change(75));
-        assert!(busy(&volume.save(&db, false).unwrap_err()));
-        assert!(!busy(&anyhow::anyhow!("unrelated error")));
+        assert!(store::busy(&volume.save(&db, false).unwrap_err()));
+        assert!(!store::busy(&anyhow::anyhow!("unrelated error")));
         txn.commit()?;
         volume.save(&db, true)?;
         idle.save(&db, true)?;

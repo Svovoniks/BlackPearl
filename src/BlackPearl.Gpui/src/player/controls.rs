@@ -1569,6 +1569,9 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pip = self.pip == Some(window.window_handle());
         let target = output_size(window);
+        if pip || self.pip.is_none() {
+            self.present_frame(window, cx);
+        }
         if (pip || self.pip.is_none()) && self.size != target {
             self.size = target;
             if let Some(session) = &self.session {
