@@ -474,9 +474,7 @@ fn explicit_saves_resolve_the_playing_checkpoint_before_phone_seek_and_end() -> 
     desktop.playing(db, &film, 31_000, 120_000, |save| job = Some(save))?;
     // Publishing pause lets the phone save even before the decoder reports
     // the final paused position. Never let a queued sample overwrite it.
-    assert!(!desktop.can_publish_pause());
     job.unwrap()();
-    assert!(desktop.can_publish_pause());
     db.save_progress("film", 67_000, 120_000, false)?;
     assert!(desktop.report(31_250, true));
     desktop.save(db, &film, 31_250, 120_000, true, false)?;

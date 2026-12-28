@@ -202,16 +202,31 @@ const HIDE_VOLUME: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 struct PendingFrames {
     earlier: Option<(Instant, Arc<RenderImage>)>,
-    latest: Option<(Instant, Arc<RenderImage>)>,
+    latest: Option<Arc<RenderImage>>,
+    latest_at: Option<Instant>,
 }
 
 impl PendingFrames {
-    fn push(&mut self, image: Arc<RenderImage>, now: Instant) {
-        self.earlier = self.latest.replace((now, image));
+    fn receive(&mut self, session: &Session, frame: native::Frame) -> bool {
+        let published = session.pacing_time(&frame);
+        let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
+            return false;
+        };
+        // GPUI's sprite atlas expects BGRA bytes in an image::Frame.
+        self.push(
+            Arc::new(RenderImage::new([image::Frame::new(rgba)])),
+            published,
+        );
+        true
+    }
+
+    fn push(&mut self, image: Arc<RenderImage>, published: Option<Instant>) {
+        self.earlier = self.latest_at.zip(self.latest.replace(image));
+        self.latest_at = published;
     }
 
     fn take(&mut self, now: Instant, refresh: Duration) -> Option<Arc<RenderImage>> {
-        let (_, latest) = self.latest.as_ref()?;
+        let latest = self.latest.as_ref()?;
         // Allow half a refresh of scheduling jitter, bounded even on a slow display.
         let limit = (refresh + refresh / 2).min(Duration::from_millis(25));
         if let Some((at, frame)) = self.earlier.take()
@@ -220,7 +235,8 @@ impl PendingFrames {
         {
             return Some(frame);
         }
-        self.latest.take().map(|(_, frame)| frame)
+        self.latest_at = None;
+        self.latest.take()
     }
 }
 
@@ -890,14 +906,11 @@ impl Player {
         let updates = session.take();
         let mut redraw = false;
         if let Some(frame) = updates.frame
-            && let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+            && self.pending_frames.receive(session, frame)
         {
-            // GPUI's sprite atlas expects BGRA bytes in an image::Frame.
-            let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
             if let Some((started, lead)) = self.held_frame.take() {
                 lead.shown(started.elapsed());
             }
-            self.pending_frames.push(image, Instant::now());
             redraw = true;
         }
         if self
@@ -1683,8 +1696,8 @@ mod tests {
         let refresh = Duration::from_micros(16_667);
         let a = picture(2);
         let b = picture(2);
-        frames.push(a.clone(), start);
-        frames.push(b.clone(), start + Duration::from_millis(14));
+        frames.push(a.clone(), Some(start));
+        frames.push(b.clone(), Some(start + Duration::from_millis(14)));
         let paint = start + Duration::from_millis(18);
         assert_eq!(frames.take(paint, refresh).unwrap().id, a.id);
         assert_eq!(frames.take(paint + refresh, refresh).unwrap().id, b.id);
@@ -1698,9 +1711,9 @@ mod tests {
             let start = Instant::now();
             let paint = start + Duration::from_millis(age_ms);
             let refresh = Duration::from_millis(interval_ms);
-            frames.push(picture(2), start);
+            frames.push(picture(2), Some(start));
             let latest = picture(width);
-            frames.push(latest.clone(), paint);
+            frames.push(latest.clone(), Some(paint));
             assert_eq!(frames.take(paint, refresh).unwrap().id, latest.id);
             assert!(frames.take(paint, refresh).is_none());
         }
@@ -1711,10 +1724,10 @@ mod tests {
         let mut frames = PendingFrames::default();
         let start = Instant::now();
         let first = picture(2);
-        frames.push(first.clone(), start);
-        frames.push(picture(2), start + Duration::from_millis(16));
+        frames.push(first.clone(), Some(start));
+        frames.push(picture(2), Some(start + Duration::from_millis(16)));
         let last = picture(2);
-        frames.push(last.clone(), start + Duration::from_millis(33));
+        frames.push(last.clone(), Some(start + Duration::from_millis(33)));
         assert_eq!(Arc::strong_count(&first), 1);
         let visible = start + Duration::from_secs(1);
         assert_eq!(

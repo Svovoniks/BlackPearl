@@ -1118,6 +1118,41 @@ fn paused_desktop_close_preserves_phone_progress_and_watched_marks() -> Result<(
 }
 
 #[test]
+fn phone_progress_before_a_queued_desktop_write_survives_the_next_pause() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    db.save_progress("film", 31_000, 120_000, false)?;
+    let item = db.all()?.remove(0);
+    f.host
+        .state
+        .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+
+    // Resume and pause between phone broadcasts. The last published state
+    // still allows the phone to save before the worker starts its transaction.
+    let mut desktop = store::PlaybackProgress::default();
+    let mut job = None;
+    desktop.playing(db, &item, 31_100, 120_000, |save| job = Some(save))?;
+    f.ask(json!({"type":"progress","id":"film","positionMs":67000,"durationMs":120000}));
+    let phone = db.all()?.remove(0);
+    assert_eq!(phone.position_ms, 67_000);
+    job.unwrap()();
+    assert_eq!(db.all()?.remove(0), phone);
+    assert!(desktop.report(31_150, true));
+    desktop.save(db, &item, 31_150, 120_000, true, false)?;
+    assert_eq!(db.all()?.remove(0), phone);
+
+    // A still-playing desktop with an outdated catalog can save again on
+    // the next sample, without clobbering another intervening phone update.
+    let mut resumed = store::PlaybackProgress::default();
+    resumed.playing(db, &item, 68_000, 120_000, |save| save())?;
+    assert_eq!(db.all()?.remove(0), phone);
+    resumed.playing(db, &item, 68_500, 120_000, |save| save())?;
+    assert_eq!(db.all()?.remove(0).position_ms, 68_500);
+    Ok(())
+}
+
+#[test]
 fn phone_progress_racing_the_final_paused_sample_wins() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;

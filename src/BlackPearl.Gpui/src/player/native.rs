@@ -189,6 +189,8 @@ pub struct Playback {
 }
 
 pub struct Frame {
+    seek_epoch: u64,
+    published: Instant,
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
@@ -236,11 +238,20 @@ struct Output {
     size: AtomicU64,
     stop: AtomicBool,
     wake: SyncSender<()>,
+    // A render can outlive a seek. Stamp it when work starts, before
+    // libmpv can block waiting for the presentation time.
+    render_epoch: AtomicU64,
     frame_ready: async_channel::Sender<()>,
 }
 impl Output {
-    fn publish(&self, frame: Frame) {
-        self.inbox.lock().unwrap().frame = Some(frame);
+    fn publish(&self, seek_epoch: u64, width: u32, height: u32, bgra: Vec<u8>) {
+        self.inbox.lock().unwrap().frame = Some(Frame {
+            seek_epoch,
+            width,
+            height,
+            bgra,
+            published: Instant::now(),
+        });
         // The UI takes the latest picture. One outstanding wake is enough,
         // even when the window is hidden or the compositor falls behind.
         let _ = self.frame_ready.try_send(());
@@ -283,6 +294,7 @@ impl Session {
             inbox: Default::default(),
             size: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            render_epoch: AtomicU64::new(0),
             wake,
             frame_ready,
         });
@@ -322,6 +334,12 @@ impl Session {
         }
         updates
     }
+    // A frame from before the seek may be the only picture available
+    // (especially on a paused seek). Never keep it ahead of a newer one.
+    pub(super) fn pacing_time(&self, frame: &Frame) -> Option<Instant> {
+        (frame.seek_epoch == self.seek_epoch.get()).then_some(frame.published)
+    }
+
     pub fn finished(&self) -> bool {
         self.worker
             .as_ref()
@@ -571,7 +589,7 @@ impl Client {
         let render = Renderer::new(&client, output.clone())?;
         thread::scope(|scope| {
             let renderer = scope.spawn(move || render.run(updates));
-            let result = client.control(&o, rx, &output.inbox);
+            let result = client.control(&o, rx, output);
             output.stop.store(true, Ordering::Release);
             let _ = output.wake.try_send(());
             renderer
@@ -580,7 +598,8 @@ impl Client {
             result
         })
     }
-    fn control(&self, options: &Options, rx: Receiver<Command>, inbox: &Inbox) -> Result<()> {
+    fn control(&self, options: &Options, rx: Receiver<Command>, output: &Output) -> Result<()> {
+        let inbox = &output.inbox;
         let path = options.path.as_path();
         // Register the same files that Details offers before track selection.
         // Append one path per argument so list separators remain literal.
@@ -608,6 +627,7 @@ impl Client {
         let mut last_update = Instant::now();
         let mut deferred_seek = None;
         let mut seek_epoch = 0_u64;
+        let mut seek_started = false;
         loop {
             loop {
                 // Only this thread calls wait_event. Copy all fields before the next poll.
@@ -645,7 +665,16 @@ impl Client {
                         refresh_tracks = true;
                     }
                     18 if loaded => refresh_tracks = true,
-                    21 => dirty = true,
+                    // MPV_EVENT_SEEK then MPV_EVENT_PLAYBACK_RESTART.
+                    // A queued startup restart alone cannot settle a new seek.
+                    20 => seek_started = true,
+                    21 => {
+                        if seek_started {
+                            output.render_epoch.store(seek_epoch, Ordering::Release);
+                            seek_started = false;
+                        }
+                        dirty = true;
+                    }
                     _ => {}
                 }
             }
@@ -693,6 +722,7 @@ impl Client {
                 Command::Seek(ms) => {
                     // One FIFO consumer counts even superseded startup seeks.
                     seek_epoch = seek_epoch.wrapping_add(1);
+                    seek_started = false;
                     state.position = ms;
                     if !loaded {
                         deferred_seek = Some(ms);
@@ -704,7 +734,12 @@ impl Client {
                 }
                 _ => {}
             }
+            let seek = matches!(cmd, Command::Seek(_));
             if let Err(e) = self.execute(cmd) {
+                if seek {
+                    // A failed command has no corresponding restart.
+                    output.render_epoch.store(seek_epoch, Ordering::Release);
+                }
                 inbox.lock().unwrap().error = Some(e);
             }
             dirty = true;
@@ -760,6 +795,7 @@ impl Renderer {
         let mut last = 0;
         let mut decoded = false;
         while rx.recv().is_ok() && !self.output.stop.load(Ordering::Acquire) {
+            let seek_epoch = self.output.render_epoch.load(Ordering::Acquire);
             let size = self.output.size.load(Ordering::Relaxed);
             let flags = unsafe { (self.api.render_context_update)(self.handle) };
             if flags & 1 == 0 && last == size {
@@ -806,11 +842,7 @@ impl Renderer {
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
-            self.output.publish(Frame {
-                width,
-                height,
-                bgra,
-            });
+            self.output.publish(seek_epoch, width, height, bgra);
         }
         Ok(())
     }
@@ -839,6 +871,7 @@ mod tests {
                 inbox: Default::default(),
                 size: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
+                render_epoch: AtomicU64::new(0),
                 wake,
                 frame_ready,
             }),
@@ -851,13 +884,7 @@ mod tests {
     #[test]
     fn a_slow_window_gets_one_wake_and_the_latest_picture() {
         let (session, _rx) = test_session();
-        let publish = |level| {
-            session.output.publish(Frame {
-                width: 1,
-                height: 1,
-                bgra: vec![level, 0, 0, 255],
-            })
-        };
+        let publish = |level| session.output.publish(0, 1, 1, vec![level, 0, 0, 255]);
         publish(1);
         publish(2);
         assert_eq!(session.frame_ready.try_recv(), Ok(()));
@@ -866,6 +893,43 @@ mod tests {
         publish(3);
         assert_eq!(session.frame_ready.try_recv(), Ok(()));
         assert_eq!(session.take().frame.unwrap().bgra[0], 3);
+    }
+
+    #[test]
+    fn playing_seek_never_keeps_an_in_flight_picture_ahead_of_the_target() {
+        let (session, _rx) = test_session();
+        let mut frames = super::super::PendingFrames::default();
+        let red = vec![0, 0, 255, 255];
+        let blue = vec![255, 0, 0, 255];
+        // The old render finishes after the seek and playback restart.
+        let before = session.output.render_epoch.load(Ordering::Acquire);
+        session.send(Command::Seek(4000));
+        session.output.render_epoch.store(1, Ordering::Release);
+        session.output.publish(before, 1, 1, red);
+        assert!(frames.receive(&session, session.take().frame.unwrap()));
+        session.output.publish(1, 1, 1, blue.clone());
+        assert!(frames.receive(&session, session.take().frame.unwrap()));
+        let paint = frames
+            .take(Instant::now(), Duration::from_micros(16_667))
+            .unwrap();
+        assert_eq!(paint.as_bytes(0).unwrap(), blue);
+        assert!(frames.latest.is_none());
+    }
+
+    #[test]
+    fn a_delayed_inbox_read_does_not_reset_picture_age() {
+        let (session, _rx) = test_session();
+        let mut frames = super::super::PendingFrames::default();
+        session.output.publish(0, 1, 1, vec![1, 0, 0, 255]);
+        // Simulate 33 ms waiting for the UI and another 16 ms before paint.
+        let mut old = session.take().frame.unwrap();
+        old.published -= Duration::from_millis(33);
+        assert!(frames.receive(&session, old));
+        session.output.publish(0, 1, 1, vec![2, 0, 0, 255]);
+        assert!(frames.receive(&session, session.take().frame.unwrap()));
+        let paint = Instant::now() + Duration::from_millis(16);
+        let selected = frames.take(paint, Duration::from_micros(16_667)).unwrap();
+        assert_eq!(selected.as_bytes(0).unwrap()[0], 2);
     }
 
     #[test]
@@ -935,7 +999,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=red:s=160x90:r=24",
+                "color=c=red:s=160x90:r=60,drawbox=c=blue:t=fill:enable='between(t,4,6)'",
                 "-f",
                 "lavfi",
                 "-i",
@@ -996,6 +1060,30 @@ mod tests {
             })
         };
         wait(&s, "video frames", red);
+        s.send(Command::Seek(4500));
+        let mut frames = super::super::PendingFrames::default();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < until, "no blue frame after playing seek");
+            let Some(frame) = s.take().frame else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let blue = frame.bgra[0] > 240 && frame.bgra[2] < 10;
+            assert!(frames.receive(&s, frame));
+            if blue {
+                let picture = frames
+                    .take(Instant::now(), Duration::from_micros(16_667))
+                    .unwrap();
+                assert!(picture.as_bytes(0).unwrap()[0] > 240);
+                break;
+            }
+        }
+        wait(&s, "frame pacing resumes after seek", |u| {
+            u.frame
+                .as_ref()
+                .is_some_and(|frame| s.pacing_time(frame).is_some())
+        });
         s.send(Command::Pause(true));
         wait(&s, "pause", |u| u.state.as_ref().is_some_and(|x| x.paused));
         s.send(Command::Seek(3300));

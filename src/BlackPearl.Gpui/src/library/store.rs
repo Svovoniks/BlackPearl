@@ -74,12 +74,7 @@ enum ProgressWrite {
     Save(ResumePoint),
 }
 
-fn progress_write(
-    db: &Connection,
-    id: &str,
-    position_ms: i64,
-    expected: Option<(ResumePoint, bool)>,
-) -> Result<ProgressWrite> {
+fn read_progress(db: &Connection, id: &str) -> Result<Option<ResumePoint>> {
     let music = db
         .query_row(
             "SELECT json_extract(json,'$.kind')='Music' FROM media WHERE id=?1",
@@ -89,7 +84,7 @@ fn progress_write(
         .optional()?
         .unwrap_or(false);
     if music {
-        return Ok(ProgressWrite::Skip(None));
+        return Ok(None);
     }
     let watched = setting(db, &format!("watched:{id}"))?.as_deref() == Some("true");
     let number = |key: &str| -> Result<i64> {
@@ -98,11 +93,22 @@ fn progress_write(
             .unwrap_or_default()
             .max(0))
     };
-    let mut point = ResumePoint {
+    Ok(Some(ResumePoint {
         watched,
         position_ms: number(if watched { "rewatch" } else { "position" })?,
         last_played: number("played")?,
         before_mark: None,
+    }))
+}
+
+fn progress_write(
+    db: &Connection,
+    id: &str,
+    position_ms: i64,
+    expected: Option<(ResumePoint, bool)>,
+) -> Result<ProgressWrite> {
+    let Some(mut point) = read_progress(db, id)? else {
+        return Ok(ProgressWrite::Skip(None));
     };
     if let Some((old, unchanged)) = expected {
         // Undoing a Details mark reveals zero, undoing a card or phone
@@ -134,13 +140,21 @@ pub(crate) struct PlaybackProgress {
     seeking: bool,
     last_save: Option<(Instant, i64)>,
     checkpoint: Option<ResumePoint>,
+    // An intervening phone save can be the baseline for the next playing
+    // sample, but never for a pause from the superseded desktop session.
+    observed: Option<ResumePoint>,
     pending: Option<PendingSave>,
+}
+
+enum PlayingSave {
+    Saved(ResumePoint),
+    Superseded(ResumePoint),
 }
 
 struct PendingSave {
     position_ms: i64,
     started: Instant,
-    result: async_channel::Receiver<Result<Option<ResumePoint>>>,
+    result: async_channel::Receiver<Result<Option<PlayingSave>>>,
 }
 
 impl PlaybackProgress {
@@ -170,9 +184,13 @@ impl PlaybackProgress {
         self.seeking = true;
     }
 
-    // The single sender belongs to the worker until it finishes writing.
-    pub fn can_publish_pause(&self) -> bool {
-        self.pending.as_ref().is_none_or(|s| s.result.is_closed())
+    fn checkpoint(&self, item: &MediaItem) -> ResumePoint {
+        self.checkpoint.unwrap_or(ResumePoint {
+            watched: item.watched,
+            position_ms: item.position_ms,
+            last_played: item.last_played,
+            before_mark: None,
+        })
     }
 
     // Only the periodic playing sample may be deferred. Keep at most one
@@ -189,12 +207,15 @@ impl PlaybackProgress {
             return self.save(library, item, position_ms, duration_ms, false, false);
         }
         let saved = self.finish_pending(false)?;
-        if self.pending.is_some() || !self.report(position_ms, false) {
+        if position_ms < 0 || self.pending.is_some() || !self.report(position_ms, false) {
             return Ok(saved);
         }
         let library = library.clone();
         let id = item.id.clone();
         let watched = item.watched;
+        let mut expected = self.observed.unwrap_or_else(|| self.checkpoint(item));
+        // before_mark is session bookkeeping, never stored in the database.
+        expected.before_mark = None;
         let (tx, result) = async_channel::bounded(1);
         self.pending = Some(PendingSave {
             position_ms,
@@ -205,15 +226,25 @@ impl PlaybackProgress {
             let save = || {
                 let mut db = library.connect()?;
                 db.busy_timeout(Duration::ZERO)?;
-                Library::write_progress(
-                    &mut db,
+                // The phone may still see the last pause if playback resumed
+                // between two state broadcasts. Compare under the writer lock.
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(point) = read_progress(&tx, &id)? else {
+                    return Ok(None);
+                };
+                if point != expected {
+                    return Ok(Some(PlayingSave::Superseded(point)));
+                }
+                let saved = Library::commit_progress(
+                    tx,
                     &id,
                     position_ms,
                     duration_ms,
                     false,
                     watched,
-                    None,
-                )
+                    point,
+                )?;
+                Ok(Some(PlayingSave::Saved(saved)))
             };
             let _ = tx.try_send(save());
         }));
@@ -242,12 +273,19 @@ impl PlaybackProgress {
         if result.as_ref().is_err_and(busy) {
             return Ok(None);
         }
-        let point = result?;
-        self.last_save = Some((pending.started, pending.position_ms));
-        if point.is_some() {
-            self.checkpoint = point;
+        match result? {
+            Some(PlayingSave::Saved(point)) => {
+                self.last_save = Some((pending.started, pending.position_ms));
+                self.checkpoint = Some(point);
+                self.observed = None;
+                Ok(Some(point))
+            }
+            Some(PlayingSave::Superseded(point)) => {
+                self.observed = Some(point);
+                Ok(None)
+            }
+            None => Ok(None),
         }
-        Ok(point)
     }
 
     pub fn save(
@@ -268,15 +306,8 @@ impl PlaybackProgress {
         }
         // A phone can save as soon as pause is published, before the decoder
         // reports its final position. Check in the same transaction as the write.
-        let expected = (paused && !ended && !self.seeking).then(|| {
-            let previous = self.checkpoint.unwrap_or(ResumePoint {
-                watched: item.watched,
-                position_ms: item.position_ms,
-                last_played: item.last_played,
-                before_mark: None,
-            });
-            (previous, unchanged)
-        });
+        let expected =
+            (paused && !ended && !self.seeking).then(|| (self.checkpoint(item), unchanged));
         let saved = Library::write_progress(
             &mut library.connect()?,
             &item.id,
@@ -293,6 +324,7 @@ impl PlaybackProgress {
         self.seeking = false;
         if saved.is_some() {
             self.checkpoint = saved;
+            self.observed = None;
         }
         Ok(saved)
     }
@@ -481,10 +513,31 @@ impl Library {
         // Drop the snapshot before acquiring the writer. A phone may have
         // advanced or marked the video in between, so check again under lock.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut point = match progress_write(&tx, id, position_ms, expected)? {
+        let point = match progress_write(&tx, id, position_ms, expected)? {
             ProgressWrite::Skip(saved) => return Ok(saved),
             ProgressWrite::Save(point) => point,
         };
+        Self::commit_progress(
+            tx,
+            id,
+            position_ms,
+            duration_ms,
+            ended,
+            watched_at_start,
+            point,
+        )
+        .map(Some)
+    }
+
+    fn commit_progress(
+        tx: rusqlite::Transaction<'_>,
+        id: &str,
+        position_ms: i64,
+        duration_ms: i64,
+        ended: bool,
+        watched_at_start: bool,
+        mut point: ResumePoint,
+    ) -> Result<ResumePoint> {
         let watched = point.watched;
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };
@@ -516,7 +569,7 @@ impl Library {
             put(&tx, &format!("duration:{id}"), &duration_ms.to_string())?;
         }
         tx.commit()?;
-        Ok(Some(point))
+        Ok(point)
     }
 
     pub fn all(&self) -> Result<Vec<MediaItem>> {
