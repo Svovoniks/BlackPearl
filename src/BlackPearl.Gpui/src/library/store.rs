@@ -119,6 +119,21 @@ enum ProgressWrite {
     Save(ResumePoint),
 }
 
+#[derive(Clone, Copy)]
+struct PlaybackSample {
+    position_ms: i64,
+    played_at: i64,
+}
+
+impl PlaybackSample {
+    fn new(position_ms: i64) -> Self {
+        Self {
+            position_ms,
+            played_at: now(),
+        }
+    }
+}
+
 fn read_progress(db: &Connection, id: &str) -> Result<Option<ResumePoint>> {
     let music = db
         .query_row(
@@ -193,6 +208,7 @@ fn progress_write(
 pub(crate) struct PlaybackProgress {
     reported: bool,
     seeking: bool,
+    latest: Option<PlaybackSample>,
     last_save: Option<(Instant, i64)>,
     checkpoint: Option<ResumePoint>,
     // An intervening phone save can be the baseline for the next playing
@@ -250,22 +266,41 @@ impl PlaybackProgress {
     }
 
     pub fn report(&mut self, position_ms: i64, paused: bool) -> bool {
+        self.due_sample(position_ms, paused).is_some()
+    }
+
+    // Continue watching compares playback time with the time of removal.
+    // Keep the first observation of a position through a delayed write,
+    // a busy retry, or a flush that has to wait for the previous worker.
+    fn sample(&mut self, position_ms: i64) -> PlaybackSample {
+        if let Some(sample) = self.latest.filter(|s| s.position_ms == position_ms) {
+            return sample;
+        }
+        let sample = PlaybackSample::new(position_ms);
+        self.latest = Some(sample);
+        sample
+    }
+
+    fn due_sample(&mut self, position_ms: i64, paused: bool) -> Option<PlaybackSample> {
         // Finish can leave the credits running. Ignore them until an
         // explicit seek or replay begins a new viewing.
         if self.finished() {
-            return false;
+            return None;
         }
         self.reported = true;
-        self.seeking
+        let sample = self.sample(position_ms);
+        let due = self.seeking
             || (paused && self.pending.is_some())
             || self.last_save.is_none_or(|(at, position)| {
                 position != position_ms
                     && (paused || self.observed.is_some() || at.elapsed() >= Duration::from_secs(5))
-            })
+            });
+        due.then_some(sample)
     }
 
     pub fn seek(&mut self) {
         self.seeking = true;
+        self.latest = None;
     }
 
     fn checkpoint(&self, item: &MediaItem) -> ResumePoint {
@@ -286,9 +321,15 @@ impl PlaybackProgress {
             return self.save(library, item, position_ms, duration_ms, false, false);
         }
         let saved = self.finish_pending(false)?;
-        if position_ms < 0 || self.pending.is_some() || !self.report(position_ms, false) {
+        if position_ms < 0 {
             return Ok(saved);
         }
+        let Some(sample) = self
+            .due_sample(position_ms, false)
+            .filter(|_| self.pending.is_none())
+        else {
+            return Ok(saved);
+        };
         let library = library.clone();
         let id = item.id.clone();
         let watched = item.watched;
@@ -315,15 +356,8 @@ impl PlaybackProgress {
                 if point != expected {
                     return Ok(Some(PlayingSave::Superseded(point)));
                 }
-                let saved = Library::commit_progress(
-                    tx,
-                    &id,
-                    position_ms,
-                    duration_ms,
-                    false,
-                    watched,
-                    point,
-                )?;
+                let saved =
+                    Library::commit_progress(tx, &id, sample, duration_ms, false, watched, point)?;
                 Ok(Some(PlayingSave::Saved(saved)))
             };
             let _ = tx.try_send(save());
@@ -384,6 +418,7 @@ impl PlaybackProgress {
         paused: bool,
         ended: bool,
     ) -> Result<Option<ProgressUpdate>> {
+        let sample = self.sample(position_ms);
         // Flush in order on pause, seek, navigation, completion or close. A
         // failed periodic write must not suppress this newer, explicit save.
         // A busy worker may never have acquired the writer. If the flush
@@ -420,7 +455,7 @@ impl PlaybackProgress {
         let saved = Library::write_progress(
             &mut library.connect()?,
             &item.id,
-            position_ms,
+            sample,
             duration_ms,
             ended,
             item.watched,
@@ -590,7 +625,7 @@ impl Library {
         Self::write_progress(
             &mut self.connect()?,
             id,
-            position_ms,
+            PlaybackSample::new(position_ms),
             duration_ms,
             ended,
             true,
@@ -602,12 +637,13 @@ impl Library {
     fn write_progress(
         db: &mut Connection,
         id: &str,
-        position_ms: i64,
+        sample: PlaybackSample,
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
         expected: Option<(ResumePoint, OnMatch)>,
     ) -> Result<Option<ResumePoint>> {
+        let position_ms = sample.position_ms;
         if position_ms < 0 && !ended {
             return Ok(None);
         }
@@ -629,27 +665,19 @@ impl Library {
             ProgressWrite::Skip(saved) => return Ok(saved),
             ProgressWrite::Save(point) => point,
         };
-        Self::commit_progress(
-            tx,
-            id,
-            position_ms,
-            duration_ms,
-            ended,
-            watched_at_start,
-            point,
-        )
-        .map(Some)
+        Self::commit_progress(tx, id, sample, duration_ms, ended, watched_at_start, point).map(Some)
     }
 
     fn commit_progress(
         tx: rusqlite::Transaction<'_>,
         id: &str,
-        position_ms: i64,
+        sample: PlaybackSample,
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
         mut point: ResumePoint,
     ) -> Result<ResumePoint> {
+        let position_ms = sample.position_ms;
         let watched = point.watched;
         let finished = ended || (duration_ms > 0 && position_ms >= duration_ms - 2000);
         let time = if finished { 0 } else { position_ms.max(0) };
@@ -674,7 +702,7 @@ impl Library {
             put(&tx, &format!("rewatch:{id}"), &time.to_string())?;
         }
         if position_ms >= 10_000 {
-            point.last_played = now();
+            point.last_played = sample.played_at;
             put(&tx, &format!("played:{id}"), &point.last_played.to_string())?;
         }
         if duration_ms > 0 {

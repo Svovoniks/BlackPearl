@@ -186,6 +186,77 @@ fn phone_browse_missing_requires_a_playable_show_or_a_wanted_title() -> Result<(
 }
 
 #[test]
+fn a_delayed_desktop_save_cannot_undo_a_later_phone_hide() -> Result<()> {
+    for action in [
+        "pause",
+        "exit",
+        "busy pause",
+        "busy exit",
+        "busy retry",
+        "newer sample",
+    ] {
+        let f = Fixture::new()?;
+        f.save("film", None, "")?;
+        let db = &f.host.db;
+        db.save_progress("film", 31_000, 120_000, false)?;
+        let item = db.all()?.remove(0);
+        let mut desktop = store::PlaybackProgress::begin(db, Some(&item));
+        let mut job = None;
+        desktop.playing(db, &item, 31_000, 120_000, |save| job = Some(save))?;
+        if action.starts_with("busy") {
+            let writer = db.connect()?;
+            writer.execute_batch("BEGIN IMMEDIATE")?;
+            job.take().unwrap()();
+            writer.execute_batch("ROLLBACK")?;
+        }
+        let position = if action == "newer sample" {
+            // The decoder can advance again while the first job is still pending.
+            desktop.playing(db, &item, 31_250, 120_000, |_| panic!("second worker"))?;
+            31_250
+        } else {
+            31_000
+        };
+        let paused = !action.ends_with("exit");
+        if paused && action != "busy retry" {
+            assert!(desktop.report(position, true));
+        }
+        let sampled_by = chrono::Utc::now().timestamp_millis();
+        assert_eq!(f.continuing().unwrap()["id"], "film");
+        assert_eq!(
+            f.ask(json!({"type":"hide-continue","id":"film"}))["type"],
+            "done"
+        );
+        assert!(f.continuing().is_none());
+        // Make a commit-time timestamp distinguishable from the sample.
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(save) = job {
+            save();
+        }
+        if action == "busy retry" {
+            desktop.playing(db, &item, position, 120_000, |save| save())?;
+        }
+        for _ in 0..2 {
+            desktop.save(db, &item, position, 120_000, paused, false)?;
+            let saved = db.all()?.remove(0);
+            assert_eq!(saved.position_ms, position, "{action}");
+            assert!(
+                f.continuing().is_none(),
+                "{action}: title returned, played {} ms after removal",
+                saved.last_played - saved.hidden_at
+            );
+            assert!(saved.last_played <= sampled_by, "{action}");
+        }
+        // Genuine playback after removal should bring it back, even when
+        // the new decoder starts at exactly the same position.
+        let current = db.all()?.remove(0);
+        let mut replay = store::PlaybackProgress::begin(db, Some(&current));
+        replay.playing(db, &current, position, 120_000, |save| save())?;
+        assert_eq!(f.continuing().unwrap()["id"], "film");
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_hidden_resume_does_not_return_a_finished_film_to_unwatched() -> Result<()> {
     let f = Fixture::new()?;
     f.save_film_copies()?;
