@@ -200,8 +200,107 @@ fn tv_copies_video_and_only_converts_the_selected_incompatible_audio() -> Result
 }
 
 #[test]
+fn delayed_tv_audio_keeps_the_first_video_piece_playable() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24:d=8",
+        "-itsoffset",
+        "1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=8",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "48",
+        "-c:a",
+        "aac",
+        "delayed.mkv",
+    ])?;
+    let prepared = catalog::request_for(
+        &f.host,
+        "tv",
+        &json!({"type":"prepare-stream", "id":"delayed.mkv","directAvc":true}),
+        Some("first"),
+    )
+    .unwrap();
+    assert_eq!(prepared["kind"], "direct");
+    assert_eq!(prepared["audioOnly"], true);
+    let stream = f.watch("tv", json!({"type":"watch", "id":"delayed.mkv"}));
+    let tail = format!("stream/{}/2", stream["streamId"].as_str().unwrap());
+    let (_, last) = f
+        .host
+        .media
+        .read("tv", &tail, 0, 262144)
+        .expect("TV audio tail");
+    assert!(last.len() > 376);
+    let piece = format!("stream/{}/0", stream["streamId"].as_str().unwrap());
+    let (_, data) = f
+        .host
+        .media
+        .read("tv", &piece, 0, 262144)
+        .expect("first TV segment");
+    std::fs::write(f.root.path().join("first.ts"), data)?;
+    let samples = f.ffmpeg(&[
+        "-i", "first.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+    ])?;
+    assert!(samples.len() >= 3 * 96000);
+    assert!(samples[..96000].iter().all(|s| *s == 0));
+    assert!(samples[2 * 96000..].iter().any(|s| *s != 0));
+    Ok(())
+}
+
+#[test]
+fn only_compatible_sdr_hevc_at_source_quality_uses_direct_video() -> Result<()> {
+    if !has_conversion_tools(&[("-encoders", "libx265")])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=1280x720:r=8:d=1",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "pools=1:frame-threads=1:log-level=error",
+        "video.mkv",
+    ])?;
+    for (advertised, quality, expected) in [
+        (true, "auto", "direct"),
+        (false, "auto", "hls"),
+        (true, "480p", "hls"),
+    ] {
+        let stream = catalog::request_for(
+            &f.host,
+            "tv",
+            &json!({"type":"watch","id":"video.mkv","directHevc":advertised,"quality":quality}),
+            Some("first"),
+        )
+        .unwrap();
+        assert_eq!(stream["kind"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn cold_phone_never_offers_missing_encoder() -> Result<()> {
     const CLIP: &str = "BLACKPEARL_TEST_NO_ENCODER_CLIP";
+    const QUALITY: &str = "BLACKPEARL_TEST_NO_ENCODER_QUALITY";
     let f = Fixture::new()?;
     if let Some(path) = std::env::var_os(CLIP) {
         f.host.db.save(&MediaItem {
@@ -210,9 +309,11 @@ fn cold_phone_never_offers_missing_encoder() -> Result<()> {
             title: "Tiny".into(),
             ..Default::default()
         })?;
-        let reply = f.ask(json!({"type":"watch","id":"tiny","quality":"480p"}));
+        let quality = std::env::var(QUALITY)?;
+        let reply = f.ask(json!({"type":"watch","id":"tiny","quality":quality, "network":"home"}));
         assert_eq!(reply["kind"], "file");
         assert_eq!(reply["convertible"], false);
+        assert_eq!(reply["qualities"], json!(["original"]));
         let _out = f.host.test_tv("tv", "first");
         let direct = catalog::request_for(
             &f.host,
@@ -237,15 +338,18 @@ fn cold_phone_never_offers_missing_encoder() -> Result<()> {
         // A fresh host sees an executable but no libx264. Keep the process-wide
         // encoder cache and environment isolated from parallel tests.
         let exe = std::env::current_exe()?;
-        let status = std::process::Command::new(&exe)
-            .args([
-                "--exact",
-                "phone::tests::direct::cold_phone_never_offers_missing_encoder",
-            ])
-            .env(CLIP, f.root.path().join("tiny.mp4"))
-            .env("BLACKPEARL_FFMPEG", &exe)
-            .status()?;
-        assert!(status.success());
+        for quality in ["auto", "480p"] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "phone::tests::direct::cold_phone_never_offers_missing_encoder",
+                ])
+                .env(CLIP, f.root.path().join("tiny.mp4"))
+                .env(QUALITY, quality)
+                .env("BLACKPEARL_FFMPEG", &exe)
+                .status()?;
+            assert!(status.success());
+        }
     }
     Ok(())
 }

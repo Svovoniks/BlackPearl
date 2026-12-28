@@ -50,7 +50,7 @@ fn read(path: &str) -> Option<Probe> {
         "-of", "json", "-show_entries",
         concat!(
             "format=duration,format_name,start_time:",
-            "stream=index,codec_type,width,height,codec_name,profile,pix_fmt,channels,channel_layout,color_transfer,extradata_size:",
+            "stream=index,codec_type,width,height,codec_name,profile,pix_fmt,channels,channel_layout,color_transfer,extradata_size,start_time:",
             "stream_tags=language,title:stream_disposition=default,forced,attached_pic"
         ),
         "-i",

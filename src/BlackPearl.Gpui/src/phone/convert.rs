@@ -273,6 +273,11 @@ impl Conversion {
             reply["durationMs"] = json!(p.duration);
             (p.width, p.height)
         };
+        // A sized original must return immediately. For a probed phone stream,
+        // confirm libx264 before advertising any resolutions or retry options.
+        if !television && (wanted.is_some() || known.is_none()) && !*ENCODER {
+            return None;
+        }
         let class = height.max((width * 9 + 8) / 16);
         let mut qualities = if television {
             Vec::new()
@@ -296,9 +301,6 @@ impl Conversion {
             .iter()
             .find(|(q, h, _)| *h <= requested && qualities.contains(q))?;
         let file_kbps = len.saturating_mul(8) / duration;
-        if !television && !*ENCODER {
-            return None;
-        }
         if !television && file_kbps <= u64::from(kbps + 160) && msg["convertAnyway"] != true {
             reply["convertible"] = json!(true);
             reply["note"] = json!("The original file is already smaller than this conversion.");
@@ -345,7 +347,15 @@ impl Conversion {
         // Only negotiate originals for the paired TV's indexed player.
         // The client also checks the exact codec string against MSE.
         // Burn-in, tone mapping and explicit downscaling still require HLS.
+        let start_time = |s: &Value| {
+            s["start_time"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or_default()
+        };
+        let origin = start_time(&probe["format"]);
         let direct = can_copy
+            && start_time(video) - origin < 0.1
             && !hdr
             && draw.is_none()
             && (matches!(msg["quality"].as_str(), None | Some("auto" | "original"))
@@ -372,6 +382,9 @@ impl Conversion {
             && chosen.is_some_and(|i| {
                 let selected = &probe["streams"][audio[i].stream as usize];
                 selected["codec_name"] != "aac"
+                    // Insert leading silence on the shared clock. Otherwise MSE
+                    // can wait forever for the first overlapping media samples.
+                    || start_time(selected) - origin >= 0.1
                     || selected["profile"] != "LC"
                     || selected["channels"].as_u64().unwrap_or(0) > 2
             });
@@ -382,10 +395,7 @@ impl Conversion {
         }
         let mut input = media_tools::SegmentInput::new(
             probe["format"]["format_name"].as_str().unwrap_or_default(),
-            probe["format"]["start_time"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_default(),
+            origin,
             matches!(draw, Some(DrawSubtitle::Image(_))),
         );
         input.pad_audio_until = television.then_some(duration);

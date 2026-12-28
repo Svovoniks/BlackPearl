@@ -129,21 +129,47 @@ impl SegmentInput {
             "-i",
         ])
         .arg(path);
-        if lead > 0 || tail > 0 {
+        // A tail shorter than half an AAC frame can lie wholly between
+        // packet boundaries. Preserve the existing empty-segment behavior.
+        let pad_until = self
+            .pad_audio_until
+            .filter(|&end| audio.is_some() && end >= start_ms + 11);
+        let filtered;
+        let graph = if lead > 0 || tail > 0 {
             // The first decoded frame after a TS seek may be later than
             // the demuxer's audio start. Bound both ends on the same clock.
             let start = self.origin + start_ms as f64 / 1000.;
-            let window = format!("start={start:.6}:end={:.6}", start + 4.);
+            // The final audio samples may outlast the picture. Hold its last
+            // frame only as far as the end of this advertised TV segment.
+            let (pad, end) = if let Some(duration) = pad_until {
+                (
+                    "tpad=stop_mode=clone:stop_duration=4,",
+                    self.origin + duration.min(start_ms + 4000) as f64 / 1000.,
+                )
+            } else {
+                ("", start + 4.)
+            };
+            let window = format!("start={start:.6}:end={end:.6}");
             // Discard the lead-in before scaling. The subtitle decoder
             // still receives earlier packets and holds the active picture.
-            let filtered = graph.replacen("]scale=", &format!("]trim={window},scale="), 1);
-            cmd.args(["-filter_complex", &filtered]);
+            filtered = graph.replacen("]scale=", &format!("]{pad}trim={window},scale="), 1);
+            &filtered
+        } else {
+            graph
+        };
+        if let Some(map) = audio {
+            aac(
+                cmd,
+                &map,
+                self.origin,
+                start_ms,
+                4000,
+                pad_until,
+                Some(graph),
+            );
         } else {
             cmd.args(["-filter_complex", graph]);
-        }
-        cmd.args(["-map", "[out]"]);
-        if let Some(map) = audio {
-            aac(cmd, &map, self.origin, start_ms, 4000, self.pad_audio_until);
+            cmd.args(["-map", "[out]"]);
         }
     }
 }
@@ -183,6 +209,7 @@ pub(crate) fn sound_piece(
         // Four-second ADTS pieces start on whole or half AAC frames. Even
         // the shortest advertised tail needs to cross the half-frame boundary.
         pad_until.map(|end| end.max(start_ms + 11)),
+        None,
     );
 }
 
@@ -198,6 +225,7 @@ fn aac(
     start_ms: u64,
     length_ms: u64,
     pad_until: Option<u64>,
+    video: Option<&str>,
 ) {
     const FRAME: i128 = 1024;
     let base = (origin * 48_000.).round() as i64;
@@ -235,9 +263,28 @@ fn aac(
     } else {
         format!("noise=drop='lt(pts,{first})+gte(pts,{end})'")
     };
+    if let Some(graph) = video
+        && pad_until.is_some()
+    {
+        // With delayed audio, a separate apad graph can wait for the video
+        // graph indefinitely. Schedule both outputs in one bounded graph.
+        let combined = format!("{graph};[{map}]{filter}[aud]");
+        cmd.args([
+            "-filter_complex",
+            &combined,
+            "-map",
+            "[out]",
+            "-map",
+            "[aud]",
+        ]);
+    } else {
+        if let Some(graph) = video {
+            cmd.args(["-filter_complex", graph, "-map", "[out]"]);
+        }
+        cmd.args(["-map", map, "-af", &filter]);
+    }
     cmd.args([
-        "-map", map, "-af", &filter, "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
-        "-bsf:a", &packets,
+        "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000", "-bsf:a", &packets,
     ]);
 }
 
