@@ -134,11 +134,22 @@ impl Layout {
     }
 }
 
-impl Player {
+#[derive(Default)]
+pub(crate) struct ControlHover(Rc<Cell<bool>>);
+
+impl ControlHover {
+    pub(crate) fn clear(&self) {
+        self.0.set(false);
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.0.get()
+    }
+
     // Use each visible panel's bounds, even when one mouse move reveals it
     // under a stationary pointer. Exclude the fades and empty title-bar space.
-    fn control_area(&self) -> impl IntoElement + Styled + use<> {
-        let hovered = self.over_controls.clone();
+    pub(crate) fn area(&self) -> impl IntoElement + Styled + use<> {
+        let hovered = self.0.clone();
         gpui::canvas(
             move |bounds, window, _| {
                 if window.is_window_hovered() && bounds.contains(&window.mouse_position()) {
@@ -151,10 +162,30 @@ impl Player {
         .inset_0()
     }
 
+    pub(crate) fn idle_cursor(&self) -> impl IntoElement + use<> {
+        let hovered = self.0.clone();
+        gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |_, hitbox, window, cx| {
+                // Use the hit test that keeps working after a keyboard
+                // shortcut but still excludes dialogs covering the player.
+                if !hovered.get() && hitbox.should_handle_scroll(window) {
+                    cx.global::<CursorPlatform>()
+                        .0
+                        .hide_cursor_until_mouse_moves();
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+impl Player {
     fn bordered_control_area(&self) -> impl IntoElement + use<> {
         // Absolute children start inside the parent's border. Include the
         // painted edge of border_1 panels without extending past it.
-        self.control_area().inset(px(-1.))
+        self.over_controls.area().inset(px(-1.))
     }
 
     fn hint(&self, action: Action) -> Option<&'static str> {
@@ -467,7 +498,10 @@ impl Player {
                 }),
         );
         if !full {
-            let mut caption = row().flex_none().h(px(46.)).child(self.control_area());
+            let mut caption = row()
+                .flex_none()
+                .h(px(46.))
+                .child(self.over_controls.area());
             for (action, code) in [
                 (Action::Minimize, 0xe921),
                 (
@@ -1226,7 +1260,7 @@ impl Player {
                 .w_full()
                 .bg(rgba(0x17181ff2))
                 .occlude()
-                .child(self.control_area())
+                .child(self.over_controls.area())
                 .child(
                     row()
                         .pl(px(10.))
@@ -1565,7 +1599,7 @@ impl Player {
                 d.child(
                     self.button(Action::Play, cx)
                         .occlude()
-                        .child(self.control_area())
+                        .child(self.over_controls.area())
                         .size(px(52.))
                         .rounded_full()
                         .bg(rgb(INK))
@@ -1583,7 +1617,7 @@ impl Player {
             .child(
                 self.button(Action::Pip, cx)
                     .occlude()
-                    .child(self.control_area())
+                    .child(self.over_controls.area())
                     .absolute()
                     .top(px(6.))
                     .right(px(6.))
@@ -1596,7 +1630,7 @@ impl Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pip = self.pip == Some(window.window_handle());
-        self.over_controls.set(false);
+        self.over_controls.clear();
         let target = output_size(window);
         if pip || self.pip.is_none() {
             self.present_frame(window, cx);
@@ -1694,7 +1728,7 @@ impl Render for Player {
                     root = root.child(
                         center().absolute().top(px(75.)).w_full().child(
                             div()
-                                .child(self.control_area())
+                                .child(self.over_controls.area())
                                 .px(px(18.))
                                 .py(px(9.))
                                 .rounded(px(20.))
@@ -1788,7 +1822,7 @@ impl Render for Player {
                     this.move_pointer(layout, event, cx)
                 }))
                 .on_mouse_exit(cx.listener(|this, _, window, cx| {
-                    this.over_controls.set(false);
+                    this.over_controls.clear();
                     this.volume_hovered = None;
                     if this.pip == Some(window.window_handle()) {
                         this.controls_visible = false;
@@ -1804,23 +1838,7 @@ impl Render for Player {
             && window.is_window_hovered()
             && cx.is_cursor_visible()
         {
-            let hovered = self.over_controls.clone();
-            root = root.child(
-                gpui::canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-                    move |_, hitbox, window, cx| {
-                        // Use the hit test that keeps working after a keyboard
-                        // shortcut but still excludes dialogs covering the player.
-                        if !hovered.get() && hitbox.should_handle_scroll(window) {
-                            cx.global::<CursorPlatform>()
-                                .0
-                                .hide_cursor_until_mouse_moves();
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+            root = root.child(self.over_controls.idle_cursor());
         }
         root
     }

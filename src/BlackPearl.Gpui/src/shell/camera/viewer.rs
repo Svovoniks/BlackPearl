@@ -1,5 +1,6 @@
 use super::*;
 use crate::player::{
+    ControlHover, HIDE_CONTROLS, HIDE_CURSOR,
     native::{Command, Options, Session},
     output_size,
 };
@@ -190,6 +191,8 @@ pub(super) struct Viewer {
     error: bool,
     ended: bool,
     controls: Instant,
+    cursor_idle: bool,
+    over_controls: ControlHover,
     visible: bool,
     revision: u64,
 }
@@ -293,6 +296,7 @@ impl Viewer {
     fn reveal(&mut self) {
         self.visible = true;
         self.controls = Instant::now();
+        self.cursor_idle = false;
     }
     fn defer_advance(&mut self) {
         // Reuse the decode on resume, but pass through the file check again.
@@ -375,10 +379,20 @@ impl Viewer {
         }
         if (self.ready.is_some() || self.ended) && !self.paused {
             self.elapsed += self.sample.elapsed();
-            if self.visible && self.controls.elapsed() >= Duration::from_secs(3) {
-                self.visible = false;
-                cx.notify();
-            }
+        }
+        let idle = self.controls.elapsed();
+        if !self.cursor_idle && idle >= HIDE_CURSOR {
+            self.cursor_idle = true;
+            cx.notify();
+        }
+        if self.visible
+            && !self.paused
+            && !self.seeking
+            && idle >= HIDE_CONTROLS
+            && !self.over_controls.active()
+        {
+            self.visible = false;
+            cx.notify();
         }
         self.sample = Instant::now();
         if !self.show || self.paused {
@@ -449,6 +463,8 @@ impl Shell {
             error: false,
             ended: false,
             controls: Instant::now(),
+            cursor_idle: false,
+            over_controls: ControlHover::default(),
             visible: true,
             revision: 0,
         });
@@ -611,6 +627,12 @@ impl Shell {
         true
     }
 
+    fn finish_camera_seek(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(v) = &mut self.camera.viewer {
+            v.seeking = false;
+        }
+    }
+
     pub(super) fn camera_viewer(&self, v: &Viewer, w: &Window, cx: &Context<Self>) -> Div {
         let t = Theme::new("", false);
         let entry = &v.files[v.order[v.at]];
@@ -627,14 +649,13 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| {
-                    if let Some(v) = &mut s.camera.viewer {
-                        v.seeking = false;
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_camera_seek))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_camera_seek))
+            .on_mouse_exit(cx.listener(|s, _, _, _| {
+                if let Some(v) = &s.camera.viewer {
+                    v.over_controls.clear();
+                }
+            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 if let Some(v) = &mut s.camera.viewer {
                     if v.seeking {
@@ -691,6 +712,10 @@ impl Shell {
                 div().absolute().top_0().left_0().w_full().h(px(40.)),
             ));
         }
+        v.over_controls.clear();
+        if v.cursor_idle && !v.seeking && w.is_window_hovered() && cx.is_cursor_visible() {
+            page = page.child(v.over_controls.idle_cursor());
+        }
         if !v.visible && !v.paused && !v.error {
             return page;
         }
@@ -705,6 +730,7 @@ impl Shell {
                     .left(px(TRACK_INSET))
                     .right(px(TRACK_INSET))
                     .h(px(22.))
+                    .child(v.over_controls.area())
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -746,6 +772,7 @@ impl Shell {
             .rounded(px(16.))
             .bg(black().opacity(0.8))
             .p(px(8.))
+            .child(v.over_controls.area())
             .child(
                 button("viewer-back", t)
                     .child(icon(0xe72b, 15., white()))

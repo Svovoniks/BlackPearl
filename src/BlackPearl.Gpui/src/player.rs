@@ -1,7 +1,7 @@
 //! BlackPearl's player owns playback independently of the current page. The full
 //! player and picture-in-picture use the same entity, decoder, and playback clock.
 mod controls;
-pub(crate) use controls::time as playback_time;
+pub(crate) use controls::{ControlHover, time as playback_time};
 mod detail_tracks;
 pub(crate) use detail_tracks::DetailTracks;
 mod detection;
@@ -207,8 +207,8 @@ struct Music {
 }
 
 const COUNTDOWN: Duration = Duration::from_secs(15);
-const HIDE_CURSOR: Duration = Duration::from_secs(1);
-const HIDE_CONTROLS: Duration = Duration::from_millis(2600);
+pub(crate) const HIDE_CURSOR: Duration = Duration::from_secs(1);
+pub(crate) const HIDE_CONTROLS: Duration = Duration::from_millis(2600);
 const HIDE_VOLUME: Duration = Duration::from_millis(1500);
 
 // Two pictures can arrive between compositor refreshes. Preserve the first
@@ -321,7 +321,7 @@ pub struct Player {
     last_move: Instant,
     cursor_idle: bool,
     controls_visible: bool,
-    over_controls: Rc<Cell<bool>>,
+    over_controls: ControlHover,
     last_progress: Instant,
     reported: Option<(i64, i64, bool)>,
     viewport_height: f32,
@@ -575,7 +575,7 @@ impl Player {
         self.last_move = Instant::now();
         self.cursor_idle = false;
         self.controls_visible = true;
-        self.over_controls.set(false);
+        self.over_controls.clear();
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1086,7 +1086,7 @@ impl Player {
             (self.paused() && !self.fullscreen) || self.music.is_some() || self.state.audio_only;
         // Hover can keep the bars up, but a notice moving under a stationary
         // pointer must not bring them back and move itself out of the way.
-        let active = self.controls_visible && (self.over_controls.get() || idle < HIDE_CONTROLS);
+        let active = self.controls_visible && (self.over_controls.active() || idle < HIDE_CONTROLS);
         let visible = active || (self.pip.is_none() && (pinned || self.interacting()));
         if visible != self.controls_visible {
             if !visible {

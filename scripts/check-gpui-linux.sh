@@ -410,6 +410,52 @@ print('Picture kept advancing during a concurrent write and progress recovered.'
 PY
 launch -Stop
 
+# Seek almost to the end, then release outside the window and leave the
+# pointer there. The red clip must hold its last frame and give way to green.
+data="$GPUI_CHECK_DIR/camera"
+media="$GPUI_CHECK_DIR/roll"
+mkdir "$data" "$media"
+ffmpeg -v error -f lavfi -i color=red:size=480x270:rate=24 -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
+ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02.png"
+python3 - "$data" "$media" <<'PY'
+import json, pathlib, sqlite3, sys
+root, media = map(pathlib.Path, sys.argv[1:])
+with sqlite3.connect(root / 'library.db') as db:
+    db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')
+    db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("insert into settings values('folders',?)", (json.dumps([dict(path=str(media),kind='Camera')]),))
+PY
+launch
+focus_app
+click 90 218
+click 1190 70
+sleep 0.6
+move 640 28; capture moving 1
+sleep 1; capture idle 1
+move 1050 805; sleep 3; capture hover 1
+move 900 763; sleep 0.2
+xdotool mousedown 1
+move 1240 763; sleep 0.2
+move 1350 763
+xdotool mouseup 1
+sleep 0.5; capture hold
+sleep 2.4; capture next
+launch -Stop
+python3 - "$data" <<'PY'
+import pathlib, subprocess, sys
+def pixels(name, crop):
+    return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i',
+        str(pathlib.Path(sys.argv[1]) / (name+'.png')), '-vf', 'crop='+crop,
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+center = '2:2:640:424'
+assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
+assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
+pointer = '60:54:620:0'
+assert max(pixels('moving', pointer)) > 100, 'Missing camera cursor after motion'
+assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'
+assert max(pixels('hover', '130:40:24:788')) > 100, 'Controls disappeared over Pause'
+PY
+
 # Move a real file during Up next. The watch folder must be separate from
 # the profile so this exercises the native watcher, scan and controls update.
 for transition in advance paused cancelled removed; do
