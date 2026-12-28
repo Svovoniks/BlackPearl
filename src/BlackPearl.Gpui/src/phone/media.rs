@@ -85,10 +85,16 @@ impl Watch {
 }
 
 #[derive(Default)]
+struct Pending {
+    watches: HashMap<String, Arc<AtomicBool>>,
+    preparations: HashMap<String, Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
 pub(super) struct Resources {
     subtitles: convert::SubtitleFiles,
     pub(super) probes: convert::Probes,
-    preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    preparing: Mutex<Pending>,
     streams: Mutex<Streams>,
     art: Mutex<HashMap<String, PathBuf>>,
     images: Mutex<HashMap<String, Arc<Vec<u8>>>>,
@@ -103,12 +109,24 @@ impl Resources {
             return Watch::default();
         }
         let mut pending = self.preparing.lock().unwrap();
-        if let Some(old) = pending.remove(id) {
+        // A Play interrupts any speculative work. Browsing or closing a
+        // detail page must never interrupt a Play queued ahead of it.
+        if let Some(old) = pending.preparations.remove(id) {
+            old.store(true, Ordering::Release);
+        }
+        if !matches!(kind, "prepare-stream" | "discard-stream")
+            && let Some(old) = pending.watches.remove(id)
+        {
             old.store(true, Ordering::Release);
         }
         if matches!(kind, "watch" | "prepare-stream") {
             let token = Arc::new(AtomicBool::new(false));
-            pending.insert(id.to_owned(), token.clone());
+            let slot = if kind == "watch" {
+                &mut pending.watches
+            } else {
+                &mut pending.preparations
+            };
+            slot.insert(id.to_owned(), token.clone());
             Watch(Some(token))
         } else {
             Watch::default()
@@ -428,10 +446,11 @@ impl Resources {
                         .len()
                         .checked_sub(base)?
                         .min(MAX_READ as u64);
-                    let size = length.checked_sub(offset)?.min(count as u64) as usize;
-                    if size == 0 {
+                    if length == 0 {
                         return None;
                     }
+                    let offset = offset.min(length);
+                    let size = (length - offset).min(count as u64) as usize;
                     let mut bytes = vec![0; size];
                     file.seek(SeekFrom::Start(base + offset)).ok()?;
                     file.read_exact(&mut bytes).ok()?;

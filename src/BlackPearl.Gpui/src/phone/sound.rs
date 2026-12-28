@@ -305,6 +305,7 @@ impl Stream {
             audio,
             start as u64,
             length as u64,
+            None,
         );
         cmd.args([
             "-vn",

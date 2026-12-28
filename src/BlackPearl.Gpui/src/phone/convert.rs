@@ -296,6 +296,9 @@ impl Conversion {
             .iter()
             .find(|(q, h, _)| *h <= requested && qualities.contains(q))?;
         let file_kbps = len.saturating_mul(8) / duration;
+        if !television && !*ENCODER {
+            return None;
+        }
         if !television && file_kbps <= u64::from(kbps + 160) && msg["convertAnyway"] != true {
             reply["convertible"] = json!(true);
             reply["note"] = json!("The original file is already smaller than this conversion.");
@@ -377,7 +380,7 @@ impl Conversion {
         if (!direct && !*ENCODER) || (audio_only && media_tools::location("ffmpeg").is_none()) {
             return None;
         }
-        let input = media_tools::SegmentInput::new(
+        let mut input = media_tools::SegmentInput::new(
             probe["format"]["format_name"].as_str().unwrap_or_default(),
             probe["format"]["start_time"]
                 .as_str()
@@ -385,6 +388,7 @@ impl Conversion {
                 .unwrap_or_default(),
             matches!(draw, Some(DrawSubtitle::Image(_))),
         );
+        input.pad_audio_until = television.then_some(duration);
         let graph =
             media_tools::video_filter(Some(video["index"].as_u64()?), height, target, hdr, draw);
         let id = protocol::random_hex::<16>();
@@ -459,7 +463,14 @@ impl Conversion {
         if self.audio_only {
             // Keep the original video packets. Use the existing AAC clock,
             // including its lead-in and packet cuts, for the selected audio.
-            media_tools::sound_piece(&mut cmd, &self.path, self.audio_ordinal?, start, SEGMENT_MS);
+            media_tools::sound_piece(
+                &mut cmd,
+                &self.path,
+                self.audio_ordinal?,
+                start,
+                SEGMENT_MS,
+                self.input.pad_audio_until,
+            );
             cmd.args(["-vn", "-sn", "-dn", "-f", "adts", "pipe:1"]);
         } else {
             if let Some(dir) = &self.directory {

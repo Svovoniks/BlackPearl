@@ -42,6 +42,10 @@ fn preparation_is_private_temporary_and_cannot_record_a_viewing() -> Result<()> 
     let id = prepared["streamId"].as_str().unwrap();
     let block = format!("stream/{id}/b1");
     let media = &f.host.media;
+    let last = format!("stream/{id}/b{}", (len - 1) / 262144);
+    let tail = (len - 1) % 262144 + 1;
+    assert_eq!(media.read("tv", &last, tail, 8), Some((tail, vec![])));
+    assert_eq!(media.read("tv", &last, tail + 1, 8), Some((tail, vec![])));
     assert_eq!(
         media.read("tv", &block, 15, 128).unwrap().1,
         bytes[262144 + 15..262144 + 143]
@@ -96,6 +100,26 @@ fn preparation_is_private_temporary_and_cannot_record_a_viewing() -> Result<()> 
             )
             .is_none()
     );
+    // Messages are accepted on receipt, before the worker drains either.
+    for action in ["discard-stream", "prepare-stream"] {
+        for first in [true, false] {
+            let mut messages = [watch.clone(), json!({"type":action, "id":source})];
+            if !first {
+                messages.reverse();
+            }
+            let tokens = messages
+                .each_ref()
+                .map(|m| media.accept("tv", m["type"].as_str().unwrap()));
+            for (msg, token) in messages.iter().zip(tokens) {
+                let reply = catalog::queued(&f.host, "tv", msg, Some("first"), &token);
+                if msg["type"] == "watch" {
+                    assert_eq!(reply.unwrap()["kind"], "direct");
+                } else if !first && action == "prepare-stream" {
+                    assert!(token.replaced());
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -110,11 +134,11 @@ fn tv_copies_video_and_only_converts_the_selected_incompatible_audio() -> Result
         "-f",
         "lavfi",
         "-i",
-        "color=gray:size=320x180:rate=24:d=6",
+        "color=gray:size=320x180:rate=24:d=9",
         "-f",
         "lavfi",
         "-i",
-        "sine=d=6",
+        "sine=d=7",
         "-map",
         "0:v",
         "-map",
@@ -143,7 +167,8 @@ fn tv_copies_video_and_only_converts_the_selected_incompatible_audio() -> Result
     assert_eq!(changed["kind"], "direct");
     assert_eq!(changed["audioOnly"], true);
     let id = changed["streamId"].as_str().unwrap();
-    for index in 0..2 {
+    assert_eq!(changed["segments"], 3);
+    for index in 0..3 {
         let (_, audio) = f
             .host
             .media
@@ -157,5 +182,70 @@ fn tv_copies_video_and_only_converts_the_selected_incompatible_audio() -> Result
             .read("tv", &format!("stream/{id}/b0"), 0, 128)
             .is_some()
     );
+    let hls = ask(json!({"type":"watch", "id":"tracks.mkv", "audio":0}));
+    assert_eq!(hls["kind"], "hls");
+    let piece = format!("stream/{}/2", hls["streamId"].as_str().unwrap());
+    let (_, data) = f.host.media.read("tv", &piece, 0, 262144).unwrap();
+    std::fs::write(f.root.path().join("tail.ts"), data)?;
+    let samples = f.ffmpeg(&[
+        "-i", "tail.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+    ])?;
+    assert!(
+        (95000..105000).contains(&samples.len()),
+        "{}",
+        samples.len()
+    );
+    assert!(samples.iter().all(|s| *s == 0));
+    Ok(())
+}
+
+#[test]
+fn cold_phone_never_offers_missing_encoder() -> Result<()> {
+    const CLIP: &str = "BLACKPEARL_TEST_NO_ENCODER_CLIP";
+    let f = Fixture::new()?;
+    if let Some(path) = std::env::var_os(CLIP) {
+        f.host.db.save(&MediaItem {
+            id: "tiny".into(),
+            path: path.to_string_lossy().into_owned(),
+            title: "Tiny".into(),
+            ..Default::default()
+        })?;
+        let reply = f.ask(json!({"type":"watch","id":"tiny","quality":"480p"}));
+        assert_eq!(reply["kind"], "file");
+        assert_eq!(reply["convertible"], false);
+        let _out = f.host.test_tv("tv", "first");
+        let direct = catalog::request_for(
+            &f.host,
+            "tv",
+            &json!({"type":"watch","id":"tiny","directAvc":true}),
+            Some("first"),
+        )
+        .unwrap();
+        assert_eq!(direct["kind"], "direct");
+    } else if has_conversion_tools(&[])? {
+        f.video(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=320x180:d=2",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "tiny.mp4",
+        ])?;
+        // A fresh host sees an executable but no libx264. Keep the process-wide
+        // encoder cache and environment isolated from parallel tests.
+        let exe = std::env::current_exe()?;
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "phone::tests::direct::cold_phone_never_offers_missing_encoder",
+            ])
+            .env(CLIP, f.root.path().join("tiny.mp4"))
+            .env("BLACKPEARL_FFMPEG", &exe)
+            .status()?;
+        assert!(status.success());
+    }
     Ok(())
 }

@@ -87,6 +87,7 @@ pub(crate) fn video_filter(
 pub(crate) struct SegmentInput {
     origin: f64,
     preroll: bool,
+    pub(crate) pad_audio_until: Option<u64>,
 }
 
 impl SegmentInput {
@@ -94,6 +95,7 @@ impl SegmentInput {
         Self {
             origin: if origin.is_finite() { origin } else { 0.0 },
             preroll: bitmap || matches!(format, "mpegts" | "mpeg"),
+            pad_audio_until: None,
         }
     }
 
@@ -141,7 +143,7 @@ impl SegmentInput {
         }
         cmd.args(["-map", "[out]"]);
         if let Some(map) = audio {
-            aac(cmd, &map, self.origin, start_ms, 4000);
+            aac(cmd, &map, self.origin, start_ms, 4000, self.pad_audio_until);
         }
     }
 }
@@ -157,6 +159,7 @@ pub(crate) fn sound_piece(
     track: usize,
     start_ms: u64,
     length_ms: u64,
+    pad_until: Option<u64>,
 ) {
     let lead = start_ms.min(AAC_LEAD_MS);
     let seek = start_ms - lead;
@@ -171,7 +174,16 @@ pub(crate) fn sound_piece(
         "-i",
     ])
     .arg(path);
-    aac(cmd, &format!("0:a:{track}"), 0., start_ms, length_ms);
+    aac(
+        cmd,
+        &format!("0:a:{track}"),
+        0.,
+        start_ms,
+        length_ms,
+        // Four-second ADTS pieces start on whole or half AAC frames. Even
+        // the shortest advertised tail needs to cross the half-frame boundary.
+        pad_until.map(|end| end.max(start_ms + 11)),
+    );
 }
 
 /// Four seconds is 187.5 AAC frames. Assign whole frames to each piece on
@@ -179,20 +191,38 @@ pub(crate) fn sound_piece(
 /// for the resampler, warm the encoder with eight frames, and keep only
 /// packets belonging to this piece. Otherwise each fresh AAC encoder adds
 /// priming and trailing silence, overlapping the next piece by ~32 ms.
-fn aac(cmd: &mut Command, map: &str, origin: f64, start_ms: u64, length_ms: u64) {
+fn aac(
+    cmd: &mut Command,
+    map: &str,
+    origin: f64,
+    start_ms: u64,
+    length_ms: u64,
+    pad_until: Option<u64>,
+) {
     const FRAME: i128 = 1024;
     let base = (origin * 48_000.).round() as i64;
     let boundary = |ms: u64| i128::from(base) + (i128::from(ms) * 48 + FRAME - 1) / FRAME * FRAME;
     let first = boundary(start_ms);
-    let end = boundary(start_ms + length_ms);
+    let end = boundary((start_ms + length_ms).min(pad_until.unwrap_or(u64::MAX)));
     let warm = if start_ms == 0 {
         first
     } else {
         first - 8 * FRAME
     };
     // first_pts uses the input sample rate, so normalize it before aligning.
+    // A TV buffers audio and video separately. Keep the advertised audio
+    // timeline even after the last sample. An entirely silent piece has no
+    // input timestamps, so anchor the padded samples to the same AAC clock.
+    let pad = if pad_until.is_some() {
+        format!(
+            ",apad=whole_len={},asetpts=N/SR/TB+({warm})",
+            end + 3 * FRAME - warm
+        )
+    } else {
+        String::new()
+    };
     let filter = format!(
-        "aresample=48000,aresample=48000:first_pts={warm},atrim=end_pts={}",
+        "aresample=48000,aresample=48000:first_pts={warm}{pad},atrim=end_pts={}",
         end + 3 * FRAME
     );
     // FFmpeg's noise bitstream filter with only a drop expression discards
