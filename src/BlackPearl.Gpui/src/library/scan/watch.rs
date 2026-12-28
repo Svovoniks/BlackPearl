@@ -192,7 +192,7 @@ impl Roots {
         let online: HashMap<_, _> = plan
             .folders
             .iter()
-            .filter(|f| !import::foreign(&f.path))
+            .filter(|f| !f.camera() && !import::foreign(&f.path))
             .filter_map(|f| {
                 let path = Path::new(&f.path);
                 root_id(path).map(|id| (path.to_owned(), id))
@@ -289,7 +289,8 @@ impl Plan {
             let Some(root) = self.owner(path) else {
                 return false;
             };
-            if self.excluded(path)
+            if root.camera()
+                || self.excluded(path)
                 || (within(profile, Path::new(&root.path)) && within(path, profile))
             {
                 return false;

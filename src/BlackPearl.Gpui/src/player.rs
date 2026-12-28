@@ -1,13 +1,14 @@
 //! BlackPearl's player owns playback independently of the current page. The full
 //! player and picture-in-picture use the same entity, decoder, and playback clock.
 mod controls;
+pub(crate) use controls::time as playback_time;
 mod detail_tracks;
 pub(crate) use detail_tracks::DetailTracks;
 mod detection;
 mod keyboard;
 mod languages;
 mod media;
-mod native;
+pub(crate) mod native;
 #[cfg(test)]
 pub(crate) use native::{Options as TestOptions, Session as TestSession};
 mod pip;
@@ -468,6 +469,7 @@ impl Player {
         self.state.paused = false;
         self.last_progress = Instant::now();
         let options = native::Options {
+            paused: false,
             path,
             start_ms,
             volume: self.effective_volume(),
@@ -1409,7 +1411,7 @@ impl Player {
 }
 
 // Limit the software framebuffer while preserving the viewport's aspect ratio.
-fn output_size(window: &Window) -> (u32, u32) {
+pub(crate) fn output_size(window: &Window) -> (u32, u32) {
     let viewport = window.viewport_size();
     let w = f32::from(viewport.width).max(1.);
     let h = f32::from(viewport.height).max(1.);

@@ -220,6 +220,7 @@ pub enum Command {
 }
 
 pub struct Options {
+    pub paused: bool,
     pub path: PathBuf,
     pub start_ms: i64,
     pub volume: u8,
@@ -404,9 +405,16 @@ impl Client {
             ("ytdl", "no"),
             ("terminal", "no"),
             ("vo", "libmpv"),
+            // On Linux auto-copy probes Vulkan even when VA-API is ultimately
+            // selected. Repeated probes can crash the Vulkan loader while
+            // GPUI is drawing. Keep copy-back decoding and software fallback.
+            #[cfg(target_os = "linux")]
+            ("hwdec", "vaapi-copy,nvdec-copy,vdpau-copy"),
+            #[cfg(not(target_os = "linux"))]
             ("hwdec", "auto-copy"),
             ("audio-display", "no"),
             ("keep-open", "yes"),
+            ("pause", yes(o.paused)),
             ("osd-level", "0"),
             (
                 "sub-auto",
@@ -860,6 +868,38 @@ mod tests {
         assert_eq!(seconds(1), "0.001");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_video_preloads_do_not_probe_vulkan_while_gpui_is_rendering() {
+        if open_library().is_err() {
+            return;
+        }
+        // Exercise the same options as a paused camera preload. The silent
+        // test player forces software decoding and would mask this regression.
+        let client = Client::init(&Options {
+            path: "clip.mp4".into(),
+            paused: true,
+            start_ms: 0,
+            volume: 0,
+            muted: true,
+            width: 640,
+            height: 360,
+            audio_languages: String::new(),
+            subtitle_languages: String::new(),
+            subtitles: false,
+            silent: false,
+        })
+        .unwrap();
+        let decoders = client.property("hwdec");
+        assert!(
+            decoders.split(',').all(|decoder| matches!(
+                decoder,
+                "vaapi-copy" | "nvdec-copy" | "vdpau-copy" | "no"
+            )),
+            "unexpected Linux decoder selection: {decoders}"
+        );
+    }
+
     fn test_session() -> (Session, Receiver<Command>) {
         let (tx, rx) = mpsc::channel();
         let (wake, _) = mpsc::sync_channel(1);
@@ -1028,6 +1068,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let s = Session::start(Options {
+            paused: false,
             path: file,
             start_ms: 500,
             volume: 0,

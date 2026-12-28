@@ -56,7 +56,7 @@ fn fade(angle: f32) -> gpui::Background {
         linear_color_stop(rgba(0x0b0b0e00), 1.),
     )
 }
-fn time(ms: i64) -> String {
+pub(crate) fn time(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if h > 0 {

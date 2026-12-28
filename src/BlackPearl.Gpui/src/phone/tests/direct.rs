@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn camera_preparation_uses_the_tv_listing_and_rechecks_the_file_on_play() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let _out = f.host.test_tv("tv", "first");
+    let ask =
+        |msg: Value| catalog::request_for(&f.host, "tv", &msg, Some("first")).unwrap_or_default();
+    let name = "holiday.mp4";
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24:d=2",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-preset",
+        "ultrafast",
+        name,
+    ])?;
+    let album = tempfile::tempdir()?;
+    std::fs::copy(f.root.path().join(name), album.path().join(name))?;
+    f.host.db.set_folders(&[crate::library::LibraryFolder {
+        path: album.path().to_str().unwrap().into(),
+        kind: "Camera".into(),
+    }])?;
+    let roots = ask(json!({"type":"camera"}));
+    let files = ask(json!({"type":"camera","folders":[roots["entries"][0]["id"]]}));
+    let id = files["entries"][0]["id"].as_str().unwrap();
+    let request = json!({"type":"prepare-stream","id":id,"directAvc":true});
+    assert_eq!(f.ask(request.clone())["type"], "error");
+    let prepared = ask(request.clone());
+    assert_eq!(prepared["kind"], "direct", "{prepared}");
+    let token = prepared["streamId"].as_str().unwrap();
+    let play = |token: &str| ask(json!({"type":"watch","id":id,"directAvc":true,"prepared":token}));
+    assert_eq!(play(token)["streamId"], token);
+    let next = ask(request.clone());
+    std::fs::write(album.path().join(".nomedia"), [])?;
+    assert_eq!(play(next["streamId"].as_str().unwrap())["type"], "error");
+    assert_eq!(ask(request)["type"], "error");
+    Ok(())
+}
+
+#[test]
 fn preparation_is_private_temporary_and_cannot_record_a_viewing() -> Result<()> {
     if !has_conversion_tools(&[])? {
         return Ok(());

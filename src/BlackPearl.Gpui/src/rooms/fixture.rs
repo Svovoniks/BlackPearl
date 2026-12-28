@@ -378,6 +378,7 @@ async fn two_clients_listen_together_with_album_tags() {
         assert!(takeover_warning(false, &state));
         assert!(!takeover_warning(true, &state));
         let session = TestSession::start(TestOptions {
+            paused: false,
             path: source.into(),
             start_ms: 0,
             volume: 0,

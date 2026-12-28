@@ -14,6 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+pub(crate) mod camera;
 mod export;
 mod grouping;
 mod headers;
@@ -58,6 +59,15 @@ pub struct LibraryFolder {
     pub path: String,
     #[serde(default = "mixed")]
     pub kind: String,
+}
+
+impl LibraryFolder {
+    pub fn camera(&self) -> bool {
+        self.kind == "Camera"
+    }
+    pub fn video_library(&self) -> bool {
+        !self.camera() && self.kind != "Music"
+    }
 }
 
 fn mixed() -> String {

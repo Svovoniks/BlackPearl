@@ -158,7 +158,30 @@ fn handle(
             )));
         }
     }
-    let mut items = host.db.all()?;
+    if kind == "camera" {
+        if tv_session.is_none() {
+            return Ok(Some(missing()));
+        }
+        return Ok(Some(
+            host.media
+                .cameras
+                .browse(&host.db, phone, msg)
+                .unwrap_or_else(|_| {
+                    error("gone", "This folder is unavailable. Check it on the PC.")
+                }),
+        ));
+    }
+    let mut items = if let Some(id) = msg["id"].as_str().filter(|id| id.starts_with("cam-")) {
+        if tv_session.is_none() || !matches!(kind, "watch" | "prepare-stream") {
+            return Ok(Some(missing()));
+        }
+        let Some(video) = host.media.cameras.video(&host.db, phone, id) else {
+            return Ok(Some(missing()));
+        };
+        vec![video]
+    } else {
+        host.db.all()?
+    };
     let db = if kind == "browse" && !msg["queue"].is_string() && !msg["episodesOf"].is_string() {
         if msg["home"] == true || msg["unwatched"] == true {
             // Home needs the viewing history of disconnected copies too.

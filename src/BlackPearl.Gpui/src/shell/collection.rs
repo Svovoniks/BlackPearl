@@ -72,6 +72,13 @@ impl Shell {
                             s.pending_progress.finish(&mut items);
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
+                            let has_camera = folders.iter().any(|f| f.camera());
+                            if has_camera != s.camera.enabled {
+                                s.camera.enabled = has_camera;
+                                if !has_camera && s.page == Page::Camera {
+                                    s.navigate(Page::Browse(BrowsePage::Home), window, cx);
+                                }
+                            }
                             let welcome = folders.is_empty()
                                 && items.is_empty()
                                 && matches!(rooms.trim(), "" | "[]" | "null");
@@ -118,7 +125,13 @@ impl Shell {
                             s.queues
                                 .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
                             s.refresh_playing_item(cx);
-                            if (!welcome && s.page == Page::Welcome)
+                            if initial
+                                && has_camera
+                                && folders.iter().all(|f| f.camera())
+                                && s.page == Page::Welcome
+                            {
+                                s.navigate(Page::Camera, window, cx);
+                            } else if (!welcome && s.page == Page::Welcome)
                                 || (s.page == Page::Browse(BrowsePage::Music) && !s.music)
                             {
                                 s.navigate(Page::Browse(BrowsePage::Home), window, cx);

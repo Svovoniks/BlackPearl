@@ -2620,3 +2620,106 @@ fn late_movie_sidecar_disambiguates_half_episode_but_keeps_numbered_runs() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn camera_browses_one_level_and_respects_folder_boundaries() -> Result<()> {
+    use camera::Kind;
+    let f = Fixture::new()?;
+    let db = &f.library;
+    f.file("Film.mp4", "")?;
+    f.file("Roll/b.MOV", "")?;
+    db.scan()?;
+    assert_eq!(db.all()?.len(), 2);
+    f.file("Roll/A.JPG", "")?;
+    f.file("Roll/notes.txt", "")?;
+    f.file("Roll/Trips/One.webp", "")?;
+    f.file("Roll/Hidden/.nomedia", "")?;
+    f.file("Roll/Hidden/Two.jpg", "")?;
+    f.file("Roll/Skip/Three.mp4", "")?;
+    f.file("Roll/Shows/Series S01E01.mkv", "")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.path("Roll/Trips"), f.path("Roll/Link"))?;
+    db.set_folders(&[
+        f.root("", "Mixed"),
+        f.root("Roll", "Camera"),
+        f.root("Roll/Shows", "Show"),
+    ])?;
+    db.set_exclusions(&[f.path("Roll/Skip").to_string_lossy().into_owned()])?;
+    db.scan()?;
+    let movies = db.all()?;
+    assert_eq!(movies.len(), 2);
+    assert!(
+        movies
+            .iter()
+            .all(|m| !m.path.ends_with("b.MOV") && !m.path.ends_with("Three.mp4"))
+    );
+    let roots = db.camera_entries(None)?;
+    assert_eq!(roots.len(), 1);
+    let contents = db.camera_entries(Some(&roots[0]))?;
+    assert_eq!(
+        contents
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("Trips", Kind::Folder),
+            ("A.JPG", Kind::Photo),
+            ("b.MOV", Kind::Video)
+        ]
+    );
+    let nested = db.camera_entries(Some(&contents[0]))?;
+    assert_eq!(nested[0].name, "One.webp");
+    f.file("Roll/Trips/Inland/Walk/One.webp", "")?;
+    f.file("Roll/Trips/Inland/Two.mp4", "")?;
+    let slides = db.camera_slides(&roots)?;
+    let overlapping =
+        db.camera_slides(&[contents[0].clone(), roots[0].clone(), roots[0].clone()])?;
+    assert_eq!(
+        slides.iter().map(|e| &e.path).collect::<Vec<_>>(),
+        overlapping.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        slides.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["A.JPG", "b.MOV", "One.webp", "One.webp", "Two.mp4"]
+    );
+    nested[0].validate(db)?;
+    f.file("Roll/Trips/.nomedia", "")?;
+    assert!(nested[0].validate(db).is_err());
+    assert_eq!(db.camera_slides(&roots)?.len(), 2);
+    db.set_folders(&[f.root("", "Mixed")])?;
+    assert!(contents[1].validate(db).is_err());
+    assert!(db.camera_entries(None)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn camera_frames_keep_orientation_and_bgra_channels_while_tv_receives_jpeg() -> Result<()> {
+    if crate::media_tools::location("ffmpeg").is_none() {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let photo = image::RgbImage::from_fn(640, 480, |x, y| {
+        if y < 240 {
+            image::Rgb([255, 0, 0])
+        } else if x < 320 {
+            image::Rgb([0, 255, 0])
+        } else {
+            image::Rgb([0, 0, 255])
+        }
+    });
+    photo.save(f.path("colors.png"))?;
+    f.library.set_folders(&[f.root("", "Camera")])?;
+    let roots = f.library.camera_entries(None)?;
+    let files = f.library.camera_entries(Some(&roots[0]))?;
+    let source = &files[0];
+    let full = source.desktop_picture(true)?;
+    assert_eq!(full.dimensions(), (640, 480));
+    assert_eq!(full.get_pixel(0, 0).0, [0, 0, 255, 255]);
+    assert_eq!(full.get_pixel(0, 479).0, [0, 255, 0, 255]);
+    assert_eq!(full.get_pixel(639, 479).0, [255, 0, 0, 255]);
+    let small = source.desktop_picture(false)?;
+    assert_eq!(small.dimensions(), (420, 315));
+    let tv = source.picture(true)?;
+    assert_eq!(image::guess_format(&tv)?, image::ImageFormat::Jpeg);
+    Ok(())
+}

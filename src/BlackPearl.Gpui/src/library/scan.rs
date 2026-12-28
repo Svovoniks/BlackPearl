@@ -16,15 +16,15 @@ pub(crate) enum ScanMode {
 }
 
 #[derive(PartialEq)]
-struct Plan {
-    folders: Vec<LibraryFolder>,
+pub(super) struct Plan {
+    pub(super) folders: Vec<LibraryFolder>,
     excluded: Vec<String>,
     mixed_music: bool,
     legacy_names: bool,
 }
 
 impl Plan {
-    fn read(db: &Connection) -> Result<Self> {
+    pub(super) fn read(db: &Connection) -> Result<Self> {
         let mut folders: Vec<LibraryFolder> = store::get_json(db, "folders")?;
         for folder in &mut folders {
             ensure!(
@@ -49,13 +49,13 @@ impl Plan {
         })
     }
 
-    fn owner(&self, path: &Path) -> Option<&LibraryFolder> {
+    pub(super) fn owner(&self, path: &Path) -> Option<&LibraryFolder> {
         self.folders
             .iter()
             .find(|r| within(path, Path::new(&r.path)))
     }
 
-    fn excluded(&self, path: &Path) -> bool {
+    pub(super) fn excluded(&self, path: &Path) -> bool {
         self.excluded
             .iter()
             .any(|x| !x.is_empty() && within(path, Path::new(x)))
@@ -68,7 +68,7 @@ impl Plan {
         if names::audio(path) {
             root.kind == "Music" || (root.kind == "Mixed" && self.mixed_music)
         } else {
-            root.kind != "Music" && names::video(path)
+            root.video_library() && names::video(path)
         }
     }
 }
@@ -148,7 +148,7 @@ impl Library {
         let mut listed = HashSet::new();
         let mut offline_video = false;
         let mut unreadable = Vec::new();
-        for folder in &plan.folders {
+        for folder in plan.folders.iter().filter(|folder| !folder.camera()) {
             let root = Path::new(&folder.path);
             if !roots.insert(path_key(&folder.path)) {
                 continue;
@@ -158,7 +158,7 @@ impl Library {
                 .then(|| watch::root_id(root))
                 .flatten();
             if identity.is_none() {
-                offline_video |= folder.kind != "Music";
+                offline_video |= folder.video_library();
                 if mode == ScanMode::Automatic {
                     unreadable.push(root.to_owned());
                 }
@@ -191,7 +191,7 @@ impl Library {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        offline_video |= folder.kind != "Music";
+                        offline_video |= folder.video_library();
                         unreadable.push(error.path().unwrap_or(root).to_owned());
                         scan.report.warnings.push(error.to_string());
                         continue;
@@ -221,7 +221,7 @@ impl Library {
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        offline_video |= folder.kind != "Music";
+                        offline_video |= folder.video_library();
                         if let Some(previous) = old {
                             scan.seen.insert(previous.id.clone());
                         }
@@ -297,7 +297,7 @@ impl Library {
                 scan.report.scanned += 1;
             }
             if watch::root_id(root) != identity {
-                offline_video |= folder.kind != "Music";
+                offline_video |= folder.video_library();
                 unreadable.push(root.to_owned());
                 scan.report
                     .warnings

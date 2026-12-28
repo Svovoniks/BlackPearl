@@ -104,6 +104,7 @@ fn make_video(path: &Path, sub: &Path) -> Result<Value> {
 
 fn decoded(path: &Path) -> Result<native::Playback> {
     let session = native::Session::start(native::Options {
+        paused: false,
         path: path.into(),
         start_ms: 0,
         volume: 0,
