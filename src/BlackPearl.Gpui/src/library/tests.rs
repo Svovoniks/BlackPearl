@@ -752,7 +752,9 @@ fn opened_copy_and_cached_player_languages_use_stable_id() -> Result<()> {
     db.set_setting(&format!("trackLanguage:{key}:a2"), "es")?;
     db.save_progress(&item.id, 17_000, 44_000, false)?;
     let copy = f.file("new/Harbor S01E04.mkv", "1234")?;
-    let opened = db.resolve_opened(&copy)?;
+    let Opened::Media(opened) = db.resolve_opened(&copy)? else {
+        panic!("expected a movie");
+    };
     assert_eq!(opened.id, item.id);
     assert_eq!(opened.path, copy.to_string_lossy());
     assert_eq!(opened.position_ms, 17_000);
@@ -2721,5 +2723,46 @@ fn camera_frames_keep_orientation_and_bgra_channels_while_tv_receives_jpeg() -> 
     assert_eq!(small.dimensions(), (420, 315));
     let tv = source.picture(true)?;
     assert_eq!(image::guess_format(&tv)?, image::ImageFormat::Jpeg);
+    Ok(())
+}
+
+#[test]
+fn camera_transport_streams_skip_text_files() -> Result<()> {
+    let f = Fixture::new()?;
+    f.file("Roll/messages.ts", "<TS version='2.1'></TS>")?;
+    let mut stream = [0; 940];
+    for n in 0..5 {
+        stream[n * 188] = 0x47;
+    }
+    f.file("Roll/Recording.TS", stream)?;
+    let db = &f.library;
+    db.set_folders(&[f.root("Roll", "Camera")])?;
+    let roots = db.camera_entries(None)?;
+    let files = db.camera_slides(&roots)?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "Recording.TS");
+    Ok(())
+}
+
+#[test]
+fn camera_open_file_does_not_match_an_unrelated_film() -> Result<()> {
+    let f = Fixture::new()?;
+    let movie = f.file("Harbor.2024.mp4", "film")?;
+    let clip = f.file("Roll/Harbor.2024.mp4", "clip")?;
+    let db = &f.library;
+    db.set_folders(&[f.root("", "Mixed"), f.root("Roll", "Camera")])?;
+    db.scan()?;
+    let item = db.all()?.remove(0);
+    assert_eq!(Path::new(&item.path), movie);
+    for data in ["clip", "longer clip"] {
+        fs::write(&clip, data)?;
+        let Opened::Camera(entry) = db.resolve_opened(&clip)? else {
+            panic!("matched a camera clip to a movie");
+        };
+        assert_ne!(entry.id, item.id);
+        assert_eq!(entry.kind, camera::Kind::Video);
+        assert_eq!(entry.path, clip);
+        entry.validate(db)?;
+    }
     Ok(())
 }

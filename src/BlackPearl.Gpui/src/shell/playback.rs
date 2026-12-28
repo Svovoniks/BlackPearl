@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     browse::catalog::{playback_candidates, playback_order},
-    library::store::PlaybackProgress,
+    library::{Opened, store::PlaybackProgress},
     player::{Autoplay, EndActions, QueueData, QueueRequest, QueueRow},
     queues::{self, QueueSelection},
 };
@@ -32,7 +32,7 @@ impl Destination {
 // A saved queue follows the active session, like Next in the player.
 enum Selection {
     Local(String, bool),
-    Opened(Box<MediaItem>),
+    Opened(Opened),
     Together(String),
     PlayAll(Vec<String>),
     Queue(String, Vec<String>, usize),
@@ -592,7 +592,7 @@ impl Shell {
             let item = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 match item {
-                    Ok(m) => s.request_play(Selection::Opened(Box::new(m)), window, cx),
+                    Ok(m) => s.request_play(Selection::Opened(m), window, cx),
                     Err(e) => s.status = format!("Could not open the file. {e}"),
                 }
                 cx.notify();
@@ -688,7 +688,14 @@ impl Shell {
         let (id, restart, list) = match selection {
             Selection::Local(id, restart) => (id, restart, None),
             Selection::Together(id) => (id, false, None),
-            Selection::Opened(item) => {
+            Selection::Opened(Opened::Camera(entry)) => {
+                if self.rooms.read(cx).connected() || self.rooms.read(cx).joining() {
+                    self.rooms.update(cx, |r, cx| r.leave(cx));
+                }
+                self.open_camera_file(entry, window, cx);
+                return;
+            }
+            Selection::Opened(Opened::Media(item)) => {
                 // Only replace a saved path after consent to leave the room.
                 let id = item.id.clone();
                 if let Some(row) = self.items.iter_mut().find(|row| row.id == id) {
@@ -1475,7 +1482,7 @@ mod tests {
         for action in [
             Selection::Local(id.clone(), false),
             Selection::Local(id.clone(), true),
-            Selection::Opened(Box::new(episode(&id, 1))),
+            Selection::Opened(super::Opened::Media(Box::new(episode(&id, 1)))),
             Selection::PlayAll(vec![id.clone()]),
         ] {
             assert_eq!(action.destination(true), Destination::Local);

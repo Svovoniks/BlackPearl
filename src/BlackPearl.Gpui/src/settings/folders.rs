@@ -7,6 +7,7 @@ pub(super) struct Folders {
     counts: Vec<usize>,
     skipped: Vec<String>,
     pub scanning: bool,
+    saving: bool,
     pub loaded: bool,
     pending: Option<Task<()>>,
     pub manual: Option<ManualPicker>,
@@ -136,21 +137,45 @@ impl Settings {
         selected: usize,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(!self.folders.scanning, "Wait for the scan to finish.");
         ensure!(
-            self.library.folders()? == self.folders.rows,
-            "Library folders changed. Reopen Folders to reload."
+            !self.folders.scanning && !self.folders.saving,
+            "Wait for the folder update to finish."
         );
-        self.library.set_folders(&rows)?;
-        self.folders.rows = rows;
-        self.folders.selected = selected;
-        self.folders.counts.clear();
-        self.load_folders(cx);
-        cx.emit(SettingsEvent::Rescan);
+        // Moving folders into My Camera can withdraw many rows. Do the
+        // transaction off the UI thread, before starting the cancellable scan.
+        let db = self.library.clone();
+        let previous = self.folders.rows.clone();
+        self.folders.saving = true;
+        cx.notify();
+        let save = cx.background_executor().spawn(async move {
+            db.replace_folders(&previous, &rows)?;
+            Ok::<_, anyhow::Error>(rows)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = save.await;
+            let _ = view.update(cx, |s, cx| {
+                s.folders.saving = false;
+                match result {
+                    Ok(rows) => {
+                        s.folders.rows = rows;
+                        s.folders.selected = selected;
+                        s.folders.counts.clear();
+                        s.load_folders(cx);
+                        cx.emit(SettingsEvent::Rescan);
+                    }
+                    Err(e) => s.message(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         Ok(())
     }
     fn save_skipped(&mut self, paths: Vec<String>, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.folders.scanning, "Wait for the scan to finish.");
+        ensure!(
+            !self.folders.scanning && !self.folders.saving,
+            "Wait for the scan to finish."
+        );
         self.save("exclusions", serde_json::to_string(&paths)?, cx)?;
         self.folders.skipped = paths;
         Ok(())
@@ -363,7 +388,7 @@ impl Settings {
                         } else {
                             "Add folder"
                         },
-                        !busy && !self.folders.scanning,
+                        !busy && !self.folders.scanning && !self.folders.saving,
                         cx,
                         |s, _, cx| s.confirm_path(cx),
                     ))
@@ -405,7 +430,7 @@ impl Settings {
             .child(self.glyph(
                 ("restore", index),
                 0xe711,
-                !self.folders.scanning,
+                !self.folders.scanning && !self.folders.saving,
                 cx,
                 move |s, _, cx| {
                     let mut skipped = s.folders.skipped.clone();
@@ -434,11 +459,11 @@ impl Settings {
         if let Some(manual) = &folders.manual {
             return self.manual_picker(manual, cx);
         }
-        let enabled = !folders.scanning;
+        let enabled = !folders.scanning && !folders.saving;
         let roots: Vec<_> = folders.rows.iter().map(|f| normal(&f.path)).collect();
         let head=row().w_full().flex_wrap().mb(px(14.)).gap(px(4.))
             .child(self.hint("BlackPearl scans these folders and their subfolders. Your files stay where they are.").text_size(px(14.)).flex_1().min_w(px(160.)))
-            .when(!enabled,|d|d.child(self.button("cancel-scan","Cancel scan",true,cx,|_,_,cx|{cx.emit(SettingsEvent::CancelScan);Ok(())})))
+            .when(folders.scanning,|d|d.child(self.button("cancel-scan","Cancel scan",true,cx,|_,_,cx|{cx.emit(SettingsEvent::CancelScan);Ok(())})))
             .child(self.action("scan-library",enabled&&!folders.rows.is_empty(),cx,|_,_,cx|{cx.emit(SettingsEvent::Rescan);Ok(())})
                 .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.muted).child(icon(0xe72c,12.,t.muted)).child("Scan library"))
             .child(self.action("add-camera",enabled,cx,|s,w,cx|{s.pick_folders("Camera",None,w,cx);Ok(())})

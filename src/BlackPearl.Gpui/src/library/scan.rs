@@ -94,6 +94,11 @@ pub(super) fn ticks(time: SystemTime) -> i64 {
     621_355_968_000_000_000_i64.saturating_add(offset)
 }
 
+pub(crate) enum Opened {
+    Media(Box<MediaItem>),
+    Camera(camera::Entry),
+}
+
 struct Found {
     parsed: MediaItem,
     added_at: Option<i64>,
@@ -463,8 +468,18 @@ impl Library {
         Ok(scan.report)
     }
 
-    pub fn resolve_opened(&self, path: &Path) -> Result<MediaItem> {
+    pub fn resolve_opened(&self, path: &Path) -> Result<Opened> {
         let path = std::path::absolute(path)?;
+        // The file picker and OS file associations both use this route.
+        // Camera clips must never borrow a film's ID or write its progress.
+        let plan = Plan::read(&self.connect()?)?;
+        if plan.owner(&path).is_some_and(LibraryFolder::camera) {
+            return Ok(Opened::Camera(camera::Entry::opened(self, path, &plan)?));
+        }
+        Ok(Opened::Media(Box::new(self.match_opened(path)?)))
+    }
+
+    fn match_opened(&self, path: PathBuf) -> Result<MediaItem> {
         let text = path
             .to_str()
             .context("This file name cannot be stored as UTF-8")?;

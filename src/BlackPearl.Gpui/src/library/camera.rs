@@ -21,6 +21,35 @@ pub struct Entry {
     pub id: String,
 }
 
+fn file_kind(path: &Path) -> Option<Kind> {
+    let ext = names::extension(path);
+    if ext == "ts" && names::transport_stream(path) == Some(false) {
+        return None;
+    }
+    if names::video(path) || matches!(ext.as_str(), "mts" | "3gp" | "3g2") {
+        Some(Kind::Video)
+    } else if matches!(
+        ext.as_str(),
+        "jpg"
+            | "jpeg"
+            | "jpe"
+            | "jfif"
+            | "png"
+            | "bmp"
+            | "webp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+    ) {
+        Some(Kind::Photo)
+    } else {
+        None
+    }
+}
+
 impl Entry {
     fn new(path: PathBuf, kind: Kind, modified: i64) -> Self {
         let name = path
@@ -36,6 +65,18 @@ impl Entry {
             modified,
             id,
         }
+    }
+
+    pub(super) fn opened(library: &Library, path: PathBuf, plan: &Plan) -> Result<Self> {
+        let kind = file_kind(&path).context("Unsupported camera file")?;
+        let stamp = modified(&fs::metadata(&path)?);
+        let entry = Self::new(path, kind, stamp);
+        entry.validate_in(library, plan)?;
+        Ok(entry)
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        Some(Self::new(self.path.parent()?.to_owned(), Kind::Folder, 0))
     }
 
     pub fn validate(&self, library: &Library) -> Result<()> {
@@ -200,27 +241,8 @@ impl Library {
                 Kind::Folder
             } else if !meta.is_file() {
                 continue;
-            } else if names::video(&path)
-                || matches!(names::extension(&path).as_str(), "mts" | "3gp" | "3g2")
-            {
-                Kind::Video
-            } else if matches!(
-                names::extension(&path).as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "jpe"
-                    | "jfif"
-                    | "png"
-                    | "bmp"
-                    | "webp"
-                    | "gif"
-                    | "tif"
-                    | "tiff"
-                    | "heic"
-                    | "heif"
-                    | "avif"
-            ) {
-                Kind::Photo
+            } else if let Some(kind) = file_kind(&path) {
+                kind
             } else {
                 continue;
             };

@@ -33,7 +33,7 @@ mod repair;
 pub(crate) use repair::wikipedia_lead_year;
 mod retention;
 mod scan;
-pub(crate) use scan::{FolderWatch, ScanMode, within};
+pub(crate) use scan::{FolderWatch, Opened, ScanMode, within};
 pub(crate) mod store;
 mod tracks;
 mod unc;

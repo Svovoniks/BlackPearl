@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn camera_change_survives_cancelled_scan_without_publishing_clips_to_phones() -> Result<()> {
+    use crate::library::{LibraryFolder, ScanMode};
+    let f = Fixture::new()?;
+    let db = &f.host.db;
+    let album = tempfile::tempdir()?;
+    let nested = album.path().join("Movies");
+    std::fs::create_dir(&nested)?;
+    std::fs::write(album.path().join("Holiday.mp4"), [1, 2, 3])?;
+    std::fs::write(nested.join("Feature.mp4"), [4, 5, 6])?;
+    let mut folders = [
+        LibraryFolder {
+            path: album.path().to_str().unwrap().into(),
+            kind: "Mixed".into(),
+        },
+        LibraryFolder {
+            path: nested.to_str().unwrap().into(),
+            kind: "Movie".into(),
+        },
+    ];
+    db.set_folders(&folders)?;
+    db.scan()?;
+    let old = db
+        .all()?
+        .into_iter()
+        .find(|m| m.path.ends_with("Holiday.mp4"))
+        .unwrap();
+    assert_eq!(f.ask(json!({"type":"browse"}))["total"], 2);
+    folders[0].kind = "Camera".into();
+    db.set_folders(&folders)?;
+    assert!(
+        db.scan_with_progress(ScanMode::Manual, |_, _| false)
+            .is_err()
+    );
+    let regular = db.all()?;
+    assert_eq!(regular.len(), 1);
+    assert!(regular[0].path.ends_with("Feature.mp4"));
+    assert_eq!(db.camera_slides(&db.camera_entries(None)?)?.len(), 1);
+    assert_eq!(f.ask(json!({"type":"browse"}))["total"], 1);
+    assert_eq!(f.ask(json!({"type":"watch","id":old.id}))["type"], "error");
+    Ok(())
+}
+
+#[test]
 fn camera_preparation_uses_the_tv_listing_and_rechecks_the_file_on_play() -> Result<()> {
     if !has_conversion_tools(&[])? {
         return Ok(());

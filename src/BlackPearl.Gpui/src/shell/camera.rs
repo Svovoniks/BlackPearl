@@ -4,7 +4,7 @@ mod viewer;
 use super::*;
 use crate::library::camera::{Entry, Kind};
 use crate::theme::keyboard_focus;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use viewer::Viewer;
 
 const SECONDS: [u64; 7] = [2, 3, 5, 8, 10, 15, 30];
@@ -51,6 +51,30 @@ impl Preferences {
 }
 type Preview = Option<Arc<RenderImage>>;
 
+fn retain_thumbnails(
+    thumbnails: &mut HashMap<usize, Preview>,
+    visible: std::ops::Range<usize>,
+    cols: usize,
+    mut release: impl FnMut(Arc<RenderImage>),
+) {
+    // GPUI also requests just the first row to measure the grid. Keep
+    // that row and the real viewport, even when both exceed the usual cap.
+    if visible.start == 0 && visible.end <= cols {
+        return;
+    }
+    if thumbnails.len() > 128.max(visible.len() + cols) {
+        thumbnails.retain(|i, image| {
+            if *i < cols || visible.contains(i) {
+                return true;
+            }
+            if let Some(old) = image.take() {
+                release(old);
+            }
+            false
+        });
+    }
+}
+
 pub(super) struct Camera {
     pub enabled: bool,
     trail: Vec<(Entry, UniformListScrollHandle)>,
@@ -62,7 +86,7 @@ pub(super) struct Camera {
     preparing: Option<Task<()>>,
     menu: Option<options::Menu>,
     thumbnails: HashMap<usize, Preview>,
-    decoding: usize,
+    decoding: HashSet<(u64, usize)>,
     loading: bool,
     error: bool,
     revision: u64,
@@ -90,7 +114,7 @@ impl Camera {
             preparing: None,
             menu: None,
             thumbnails: HashMap::new(),
-            decoding: 0,
+            decoding: HashSet::new(),
             loading: false,
             error: false,
             revision: 0,
@@ -223,6 +247,26 @@ impl Shell {
             self.navigate(Page::Browse(BrowsePage::Home), w, cx);
         }
     }
+    pub(super) fn open_camera_file(
+        &mut self,
+        entry: Entry,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_camera_viewer(w, cx);
+        self.camera.trail.clear();
+        self.camera.selected.clear();
+        self.camera.selecting = false;
+        self.camera.grid = UniformListScrollHandle::new();
+        if let Some(parent) = entry.parent() {
+            self.camera
+                .trail
+                .push((parent, UniformListScrollHandle::new()));
+        }
+        self.navigate(Page::Camera, w, cx);
+        self.start_camera(Arc::from([entry]), Some(0), w, cx);
+    }
+
     fn camera_open(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.camera.entries.get(i) else {
             return;
@@ -242,12 +286,14 @@ impl Shell {
     }
     fn camera_thumb(&mut self, i: usize, cx: &mut Context<Self>) {
         let c = &mut self.camera;
-        if c.decoding >= 3 || c.thumbnails.contains_key(&i) || c.entries[i].kind == Kind::Folder {
+        let rev = c.revision;
+        if c.decoding.len() >= 3
+            || c.thumbnails.contains_key(&i)
+            || c.entries[i].kind == Kind::Folder
+            || !c.decoding.insert((rev, i))
+        {
             return;
         }
-        c.decoding += 1;
-        c.thumbnails.insert(i, None);
-        let rev = c.revision;
         let entry = c.entries[i].clone();
         let work = cx
             .background_executor()
@@ -256,7 +302,7 @@ impl Shell {
             let image = work.await;
             let _ = this.update(cx, |s, cx| {
                 let c = &mut s.camera;
-                c.decoding -= 1;
+                c.decoding.remove(&(rev, i));
                 if c.revision == rev {
                     c.thumbnails.insert(i, image);
                 }
@@ -600,17 +646,9 @@ impl Shell {
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                     let start = range.start * cols;
                     let end = (range.end * cols).min(s.camera.entries.len());
-                    if s.camera.thumbnails.len() > 128 {
-                        s.camera.thumbnails.retain(|i, image| {
-                            if (start..end).contains(i) {
-                                return true;
-                            }
-                            if let Some(old) = image.take() {
-                                cx.drop_image(old, None);
-                            }
-                            false
-                        });
-                    }
+                    retain_thumbnails(&mut s.camera.thumbnails, start..end, cols, |old| {
+                        cx.drop_image(old, None);
+                    });
                     range
                         .map(|r| {
                             div().w_full().flex().h(px(174.)).children(
@@ -643,6 +681,25 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{Entry, Kind, PathBuf, Preferences};
+    #[test]
+    fn camera_grid_stops_decoding_after_a_large_viewport_is_filled() {
+        let mut ready = super::HashMap::new();
+        let mut decodes = 0;
+        for _ in 0..100 {
+            // UniformList measures the first row before rendering the viewport.
+            for visible in [0..16, 32..192] {
+                super::retain_thumbnails(&mut ready, visible.clone(), 16, |_| {});
+                for i in visible {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = ready.entry(i) {
+                        decodes += 1;
+                        slot.insert(None);
+                    }
+                }
+            }
+        }
+        assert_eq!(decodes, 176);
+    }
+
     #[test]
     fn slideshow_includes_videos_and_excludes_directories() {
         let entries = [
