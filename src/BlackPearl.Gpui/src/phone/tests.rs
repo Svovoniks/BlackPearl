@@ -1029,6 +1029,41 @@ fn only_active_resource_is_readable_and_frames_match_wire() -> Result<()> {
 }
 
 #[test]
+fn takeover_uses_zero_even_when_the_first_desktop_save_was_busy() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    db.save_progress("film", 31_000, 120_000, false)?;
+    let item = db.all()?.remove(0);
+    let mut desktop = store::PlaybackProgress::begin(db, Some(&item));
+    let writer = db.connect()?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    desktop.playing(db, &item, 0, 120_000, |save| save())?;
+    writer.execute_batch("ROLLBACK")?;
+    assert_eq!(db.setting("position:film")?.as_deref(), Some("31000"));
+
+    // The stream reply goes out before the shell receives TakeOver and
+    // flushes the desktop position. Only a valid live position takes priority.
+    for (position, expected) in [(None, 31_000), (Some(-1), 31_000), (Some(0), 0)] {
+        let mut state = json!({"media":true,"mediaId":"film","playing":true});
+        if let Some(ms) = position {
+            state["positionMs"] = json!(ms);
+        }
+        f.host.state.send_replace(state);
+        let stream =
+            f.ask(json!({"type":"watch","id":"film","takeOver":true,"quality":"original"}));
+        assert_eq!(stream["positionMs"], expected, "{position:?}");
+        assert!(matches!(
+            f.events.try_recv(),
+            Ok(PhoneEvent::TakeOver { id }) if id == "film"
+        ));
+    }
+    desktop.save(db, &item, 0, 120_000, false, false)?;
+    assert_eq!(db.all()?[0].position_ms, 0);
+    Ok(())
+}
+
+#[test]
 fn takeover_keeps_the_desktop_viewing_even_after_marking_watched() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;

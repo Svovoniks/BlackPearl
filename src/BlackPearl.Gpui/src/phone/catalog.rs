@@ -837,9 +837,11 @@ impl Listing<'_> {
                 && self.host.event(PhoneEvent::TakeOver { id: m.id.clone() })
             {
                 desktop_rewatch = state["desktopRewatch"].as_bool();
+                // A restart at zero can still have an older resume point
+                // on disk until the shell handles TakeOver and flushes.
                 position = state["positionMs"]
                     .as_i64()
-                    .filter(|n| *n > 0)
+                    .filter(|n| *n >= 0)
                     .unwrap_or(position);
             }
         }
