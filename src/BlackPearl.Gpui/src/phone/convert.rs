@@ -14,7 +14,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Seek},
     process::{Command, Stdio},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 const QUALITIES: [(&str, u32, u32); 3] = [
@@ -77,7 +77,7 @@ fn run_until(
     Some(bytes)
 }
 
-static ENCODER: LazyLock<bool> = LazyLock::new(|| {
+fn has_encoder() -> bool {
     run(
         tool("ffmpeg").args(["-hide_banner", "-encoders"]),
         3,
@@ -89,6 +89,23 @@ static ENCODER: LazyLock<bool> = LazyLock::new(|| {
             .split_whitespace()
             .any(|token| token == "libx264")
     })
+}
+
+// Shared by all phones and TV conversions. Starting the check must not hold
+// the serial request worker hostage to a slow FFmpeg installation.
+static ENCODER: LazyLock<Arc<OnceLock<bool>>> = LazyLock::new(|| {
+    let result = Arc::new(OnceLock::new());
+    let worker = result.clone();
+    if std::thread::Builder::new()
+        .name("phone-encoder".into())
+        .spawn(move || {
+            let _ = worker.set(has_encoder());
+        })
+        .is_err()
+    {
+        let _ = result.set(false);
+    }
+    result
 });
 
 struct Track {
@@ -256,6 +273,7 @@ impl Conversion {
             // Allow for both bounded subprocesses on first use.
             (Some(_), _) => Duration::from_secs(7),
         };
+        let deadline = Instant::now() + wait;
         let info = host.media.probes.get(&m.path, file, wait, watch);
         let (width, height) = if wanted.is_none()
             && let Some((w, h)) = known
@@ -275,7 +293,7 @@ impl Conversion {
         };
         // A sized original must return immediately. For a probed phone stream,
         // confirm libx264 before advertising any resolutions or retry options.
-        if !television && (wanted.is_some() || known.is_none()) && !*ENCODER {
+        if !television && !wait.is_zero() && !probe::encoder_ready(&ENCODER, deadline, watch) {
             return None;
         }
         let class = height.max((width * 9 + 8) / 16);
@@ -390,7 +408,9 @@ impl Conversion {
             });
         // Compatible tracks need only ffprobe. Check the video encoder
         // only for routes that actually encode video.
-        if (!direct && !*ENCODER) || (audio_only && media_tools::location("ffmpeg").is_none()) {
+        if (!direct && !probe::encoder_ready(&ENCODER, deadline, watch))
+            || (audio_only && media_tools::location("ffmpeg").is_none())
+        {
             return None;
         }
         let mut input = media_tools::SegmentInput::new(
@@ -446,19 +466,12 @@ impl Conversion {
         Some(conversion)
     }
 
-    pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
-        if self.id != id
-            || self.stopped.load(Ordering::Acquire)
-            || index >= self.segments
-            || (self.direct && !self.audio_only)
-        {
-            return None;
-        }
-        let key = index;
-        let mut cache = self.cache.lock().unwrap();
-        if let Some((_, data)) = cache.iter().find(|(k, _)| *k == key) {
-            return Some(data.clone());
-        }
+    fn encode_piece(
+        &self,
+        index: u64,
+        input: &media_tools::SegmentInput,
+        seconds: u64,
+    ) -> Option<Vec<u8>> {
         let mut cmd = tool("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -487,7 +500,7 @@ impl Conversion {
                 cmd.current_dir(dir.path());
             }
             cmd.args(["-filter_complex_threads", "2"]);
-            self.input.append(
+            input.append(
                 &mut cmd,
                 &self.path,
                 &self.graph,
@@ -528,9 +541,40 @@ impl Conversion {
                 "pipe:1",
             ]);
         }
-        let mut data = run_until(&mut cmd, 20, 16 * 1024 * 1024, || {
+        run_until(&mut cmd, seconds, 16 * 1024 * 1024, || {
             self.stopped.load(Ordering::Acquire)
-        })?;
+        })
+    }
+
+    pub fn piece(&self, id: &str, index: u64) -> Option<Arc<Vec<u8>>> {
+        if self.id != id
+            || self.stopped.load(Ordering::Acquire)
+            || index >= self.segments
+            || (self.direct && !self.audio_only)
+        {
+            return None;
+        }
+        let key = index;
+        let mut cache = self.cache.lock().unwrap();
+        if let Some((_, data)) = cache.iter().find(|(k, _)| *k == key) {
+            return Some(data.clone());
+        }
+        let started = Instant::now();
+        let mut result = self.encode_piece(index, &self.input, 20);
+        if index > 0
+            && !self.direct
+            && self.audio.is_some()
+            && result.as_ref().is_none_or(Vec::is_empty)
+            && let Some(earlier) = self.input.earlier_tv_input()
+        {
+            let remaining = Duration::from_secs(20)
+                .saturating_sub(started.elapsed())
+                .as_secs();
+            if remaining > 0 {
+                result = self.encode_piece(index, &earlier, remaining).or(result);
+            }
+        }
+        let mut data = result?;
         if data.is_empty() {
             if self.direct {
                 return None;

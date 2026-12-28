@@ -210,13 +210,13 @@ fn delayed_tv_audio_keeps_the_first_video_piece_playable() -> Result<()> {
         "-f",
         "lavfi",
         "-i",
-        "testsrc2=size=320x180:rate=24:d=8",
+        "testsrc2=size=320x180:rate=24:d=7.5",
         "-itsoffset",
         "1.5",
         "-f",
         "lavfi",
         "-i",
-        "sine=d=8",
+        "sine=d=7.5",
         "-c:v",
         "libx264",
         "-threads",
@@ -243,7 +243,27 @@ fn delayed_tv_audio_keeps_the_first_video_piece_playable() -> Result<()> {
         .media
         .read("tv", &tail, 0, 262144)
         .expect("TV audio tail");
-    assert!(last.len() > 376);
+    // Piece 2 begins half a second after the last picture, beyond the
+    // normal 350 ms audio lead. Both outputs must be decodable.
+    std::fs::write(f.root.path().join("last.ts"), last)?;
+    let pixels = f.ffmpeg(&[
+        "-i",
+        "last.ts",
+        "-map",
+        "0:v:0",
+        "-vf",
+        "scale=16:16",
+        "-pix_fmt",
+        "gray",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ])?;
+    assert!(pixels.len() >= 20 * 16 * 16);
+    let audio = f.ffmpeg(&[
+        "-i", "last.ts", "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+    ])?;
+    assert!(audio.len() >= 90000 && audio.iter().any(|s| *s != 0));
     let piece = format!("stream/{}/0", stream["streamId"].as_str().unwrap());
     let (_, data) = f
         .host
@@ -303,14 +323,30 @@ fn cold_phone_never_offers_missing_encoder() -> Result<()> {
     const QUALITY: &str = "BLACKPEARL_TEST_NO_ENCODER_QUALITY";
     let f = Fixture::new()?;
     if let Some(path) = std::env::var_os(CLIP) {
+        let quality = std::env::var(QUALITY)?;
+        let sized = quality == "sized";
         f.host.db.save(&MediaItem {
             id: "tiny".into(),
             path: path.to_string_lossy().into_owned(),
             title: "Tiny".into(),
+            file_video_width: sized.then_some(1920),
+            file_video_height: sized.then_some(800),
             ..Default::default()
         })?;
-        let quality = std::env::var(QUALITY)?;
-        let reply = f.ask(json!({"type":"watch","id":"tiny","quality":quality, "network":"home"}));
+        let request = json!({"type":"watch","id":"tiny","quality":if sized {"auto"} else {quality.as_str()}, "network":"home"});
+        if sized {
+            let first = f.ask(request.clone());
+            assert_eq!(first["width"], 1920);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while f.ask(request.clone())["qualities"] != json!(["original"]) {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Known-size originals never picked up the encoder verdict"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let reply = f.ask(request);
         assert_eq!(reply["kind"], "file");
         assert_eq!(reply["convertible"], false);
         assert_eq!(reply["qualities"], json!(["original"]));
@@ -338,7 +374,7 @@ fn cold_phone_never_offers_missing_encoder() -> Result<()> {
         // A fresh host sees an executable but no libx264. Keep the process-wide
         // encoder cache and environment isolated from parallel tests.
         let exe = std::env::current_exe()?;
-        for quality in ["auto", "480p"] {
+        for quality in ["sized", "auto", "480p"] {
             let status = std::process::Command::new(&exe)
                 .args([
                     "--exact",

@@ -1,7 +1,7 @@
 //! One probe per local file revision. Only the raw stream information is
 //! shared. A watch still chooses tracks and conversion settings for itself.
 use super::*;
-use std::{fs::Metadata, sync::OnceLock, time::SystemTime};
+use std::{fs::Metadata, time::SystemTime};
 
 const MAX_FILES: usize = 16;
 const MAX_RUNNING: usize = 4;
@@ -32,14 +32,31 @@ pub(super) struct Probe {
     pub duration: u64,
 }
 
-// A direct stream never needs a video encoder. For other routes, avoid
-// listing encoders until the host actually requests a conversion.
+// Start listing encoders in parallel with the probe even for a sized phone
+// original. Its first response is immediate, later ones use the cached result.
+// A TV which can play the original need not start FFmpeg at all.
 pub(super) fn available(can_copy: bool) -> bool {
-    (can_copy
-        || LazyLock::get(&ENCODER)
-            .copied()
-            .unwrap_or_else(|| media_tools::location("ffmpeg").is_some()))
-        && media_tools::location("ffprobe").is_some()
+    media_tools::location("ffprobe").is_some()
+        && (can_copy
+            || (media_tools::location("ffmpeg").is_some() && ENCODER.get() != Some(&false)))
+}
+
+pub(super) fn encoder_ready(
+    result: &OnceLock<bool>,
+    deadline: Instant,
+    watch: &media::Watch,
+) -> bool {
+    while !watch.replaced() {
+        if let Some(&available) = result.get() {
+            return available;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL.min(remaining));
+    }
+    false
 }
 
 fn read(path: &str) -> Option<Probe> {
@@ -159,6 +176,29 @@ impl Probes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_encoder_shares_the_probe_deadline_and_a_replacement_ends_the_wait() {
+        let pending = OnceLock::new();
+        let media = media::Resources::default();
+        let watch = media.accept("phone", "watch");
+        // A file probe that used the whole budget leaves no time for FFmpeg.
+        let deadline = Instant::now();
+        assert!(!encoder_ready(&pending, deadline, &watch));
+        let (tx, rx) = ui::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ready =
+                    encoder_ready(&pending, Instant::now() + Duration::from_secs(5), &watch);
+                tx.send(ready).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+            media.accept("phone", "watch");
+            assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        });
+        pending.set(true).unwrap();
+        assert!(encoder_ready(&pending, deadline, &media::Watch::default()));
+    }
 
     fn sample(_: &str) -> Option<Probe> {
         Some(Probe {

@@ -83,7 +83,7 @@ pub(crate) fn video_filter(
 /// *past* the preceding keyframe, and a bitmap cue can start in a previous
 /// piece. Decode a bounded lead-in in those cases and trim on the original
 /// timeline. A seek late in a movie must not reread it from the beginning.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SegmentInput {
     origin: f64,
     preroll: bool,
@@ -91,6 +91,16 @@ pub(crate) struct SegmentInput {
 }
 
 impl SegmentInput {
+    // If a TV piece starts entirely after the picture ended, the usual
+    // audio lead-in can have no frame for tpad to clone. Retry from the
+    // same bounded preroll we use for non-indexed inputs.
+    pub fn earlier_tv_input(&self) -> Option<Self> {
+        (!self.preroll && self.pad_audio_until.is_some()).then_some(Self {
+            preroll: true,
+            ..*self
+        })
+    }
+
     pub fn new(format: &str, origin: f64, bitmap: bool) -> Self {
         Self {
             origin: if origin.is_finite() { origin } else { 0.0 },
@@ -143,7 +153,9 @@ impl SegmentInput {
             // frame only as far as the end of this advertised TV segment.
             let (pad, end) = if let Some(duration) = pad_until {
                 (
-                    "tpad=stop_mode=clone:stop_duration=4,",
+                    // Cover up to 12 seconds of preroll plus this piece. The
+                    // following trim still limits the output to the time window.
+                    "tpad=stop_mode=clone:stop_duration=16,",
                     self.origin + duration.min(start_ms + 4000) as f64 / 1000.,
                 )
             } else {
