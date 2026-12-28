@@ -450,11 +450,34 @@ fn playing_coalesces_saves_and_retries_a_busy_library_at_the_latest_position() -
     desktop.playing(db, &film, 13_500, 120_000, |save| save())?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("13500"));
     let checkpoint = desktop.playing(db, &film, 14_000, 120_000, |_| panic!("too soon"))?;
-    assert_eq!(checkpoint.unwrap().position_ms, 13_500);
+    let mut catalog = film.clone();
+    checkpoint.unwrap().apply(&mut catalog);
+    assert_eq!(catalog.position_ms, 13_500);
 
     assert!(desktop.report(14_500, true));
     desktop.save(db, &film, 14_500, 120_000, true, false)?;
     assert_eq!(db.setting("position:film")?.as_deref(), Some("14500"));
+    Ok(())
+}
+
+#[test]
+fn a_catalog_reload_can_overtake_the_completed_playing_write() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let film = MediaItem {
+        id: "film".into(),
+        path: "film.mp4".into(),
+        kind: "Movie".into(),
+        ..Default::default()
+    };
+    db.save(&film)?;
+    let mut desktop = store::PlaybackProgress::default();
+    desktop.playing(db, &film, 31_100, 120_000, |save| save())?;
+    db.mark_watched("film", true)?;
+    let mut refreshed = db.all()?.remove(0);
+    let update = desktop.playing(db, &film, 31_625, 120_000, |_| panic!("too soon"))?;
+    update.unwrap().apply(&mut refreshed);
+    assert_eq!(refreshed, db.all()?.remove(0));
     Ok(())
 }
 

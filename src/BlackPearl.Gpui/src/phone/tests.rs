@@ -1192,6 +1192,88 @@ fn unpaused_exit_cannot_replay_a_superseded_sample() -> Result<()> {
 }
 
 #[test]
+fn unchanged_pause_delivers_the_checkpoint_for_the_next_handoff() -> Result<()> {
+    let f = Fixture::new()?;
+    f.save("film", None, "")?;
+    let db = &f.host.db;
+    db.save_progress("film", 31_000, 120_000, false)?;
+    let mut catalog = db.all()?.remove(0);
+    for (start, pause) in [(67_000, 67_000), (85_000, 85_200)] {
+        let mut desktop = store::PlaybackProgress::default();
+        let original = catalog.clone();
+        desktop.playing(db, &original, start, 120_000, |save| save())?;
+        assert!(desktop.report(pause, true));
+        // A low frame rate can give the first playing and paused samples
+        // exactly the same timestamp. Deliver the committed point once.
+        if let Some(update) = desktop.save(db, &original, pause, 120_000, true, false)? {
+            update.apply(&mut catalog);
+        }
+        assert!(
+            desktop
+                .save(db, &original, pause, 120_000, true, false)?
+                .is_none()
+        );
+        let saved = db.all()?.remove(0);
+        assert_eq!(catalog.position_ms, pause);
+        assert_eq!(saved.position_ms, pause);
+        assert_eq!(catalog.last_played, saved.last_played);
+    }
+    Ok(())
+}
+
+#[test]
+fn newer_phone_progress_survives_late_desktop_delivery_and_handoff() -> Result<()> {
+    for delivery in ["stop", "pause", "playing"] {
+        // Include positions below ten seconds, where neither save changes
+        // last_played, and a phone that returns to the original position.
+        // Neither timestamps nor value comparison alone resolve that case.
+        for (start, sample, phone) in [
+            (31_000, 31_100, 67_000),
+            (1_000, 1_100, 6_000),
+            (1_000, 1_100, 1_000),
+        ] {
+            let f = Fixture::new()?;
+            f.save("film", None, "")?;
+            let db = &f.host.db;
+            db.save_progress("film", start, 120_000, false)?;
+            let original = db.all()?.remove(0);
+            let mut catalog = original.clone();
+            let mut desktop = store::PlaybackProgress::default();
+            desktop.playing(db, &original, sample, 120_000, |save| save())?;
+            assert_eq!(db.all()?.remove(0).position_ms, sample);
+            f.host
+                .state
+                .send_replace(json!({"media":true,"mediaId":"film","playing":false}));
+            f.ask(json!({"type":"progress","id":"film","positionMs":phone,"durationMs":120000}));
+            let PhoneEvent::Progress(update) = f.events.try_recv()? else {
+                panic!("expected phone progress")
+            };
+            assert!(update.apply(&mut catalog));
+            desktop.phone_saved(update.order);
+            assert_eq!(catalog.position_ms, phone);
+            let late = match delivery {
+                "playing" => {
+                    desktop.playing(db, &original, sample, 120_000, |_| panic!("duplicate save"))?
+                }
+                "pause" => desktop.save(db, &original, sample, 120_000, true, false)?,
+                _ => desktop.save(db, &original, sample, 120_000, false, false)?,
+            };
+            if let Some(update) = late {
+                update.apply(&mut catalog);
+            }
+            assert_eq!(catalog.position_ms, phone, "{delivery}");
+            let mut next = store::PlaybackProgress::default();
+            next.playing(db, &catalog, 85_000, 120_000, |save| save())?;
+            assert!(next.report(85_225, true));
+            next.save(db, &catalog, 85_225, 120_000, true, false)?;
+            next.save(db, &catalog, 85_225, 120_000, true, false)?;
+            assert_eq!(db.all()?.remove(0).position_ms, 85_225);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_progress_racing_the_final_paused_sample_wins() -> Result<()> {
     let f = Fixture::new()?;
     f.save("film", None, "")?;

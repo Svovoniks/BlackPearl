@@ -60,13 +60,62 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+// The desktop worker and phone host take their sequence numbers while
+// holding SQLite's writer lock. Delivery to this process's UI can be out
+// of order even when two writes leave identical resume values.
+pub(crate) fn progress_order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ORDER: AtomicU64 = AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResumePoint {
-    pub watched: bool,
-    pub position_ms: i64,
-    pub last_played: i64,
+struct ResumePoint {
+    watched: bool,
+    position_ms: i64,
+    last_played: i64,
     // First-view checkpoint hidden by a manual watch mark during this pause.
     before_mark: Option<i64>,
+}
+
+impl From<&MediaItem> for ResumePoint {
+    fn from(item: &MediaItem) -> Self {
+        Self {
+            watched: item.watched,
+            position_ms: item.position_ms,
+            last_played: item.last_played,
+            before_mark: None,
+        }
+    }
+}
+
+// A background commit can be delivered after the shell has already applied
+// a newer phone event. Compare the whole checkpoint, including short plays
+// that don't advance last_played. Synchronous saves already run on the UI.
+pub(crate) struct ProgressUpdate {
+    point: ResumePoint,
+    expected: Option<ResumePoint>,
+}
+
+impl ProgressUpdate {
+    pub fn apply(self, item: &mut MediaItem) {
+        if self
+            .expected
+            .is_some_and(|old| old != ResumePoint::from(&*item))
+        {
+            return;
+        }
+        item.position_ms = self.point.position_ms;
+        item.watched = self.point.watched;
+        item.last_played = self.point.last_played;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OnMatch {
+    Write,
+    Skip,
+    Confirm,
 }
 
 enum ProgressWrite {
@@ -105,12 +154,12 @@ fn progress_write(
     db: &Connection,
     id: &str,
     position_ms: i64,
-    expected: Option<(ResumePoint, bool)>,
+    expected: Option<(ResumePoint, OnMatch)>,
 ) -> Result<ProgressWrite> {
     let Some(mut point) = read_progress(db, id)? else {
         return Ok(ProgressWrite::Skip(None));
     };
-    if let Some((old, unchanged)) = expected {
+    if let Some((old, on_match)) = expected {
         // Undoing a Details mark reveals zero, undoing a card or phone
         // mark reveals the previous place. A newer phone save takes priority.
         let toggled = old.watched != point.watched
@@ -125,8 +174,14 @@ fn progress_write(
                 // Accept the restored checkpoint without updating played time.
                 return Ok(ProgressWrite::Skip(Some(point)));
             }
-        } else if old != point || unchanged {
+        } else if old != point {
             return Ok(ProgressWrite::Skip(None));
+        } else {
+            match on_match {
+                OnMatch::Write => {}
+                OnMatch::Skip => return Ok(ProgressWrite::Skip(None)),
+                OnMatch::Confirm => return Ok(ProgressWrite::Skip(Some(point))),
+            }
         }
     }
     Ok(ProgressWrite::Save(point))
@@ -144,10 +199,11 @@ pub(crate) struct PlaybackProgress {
     // sample, but never for a pause from the superseded desktop session.
     observed: Option<ResumePoint>,
     pending: Option<PendingSave>,
+    latest_phone_write: u64,
 }
 
 enum PlayingSave {
-    Saved(ResumePoint),
+    Saved(ResumePoint, u64),
     Superseded(ResumePoint),
 }
 
@@ -182,17 +238,16 @@ impl PlaybackProgress {
             })
     }
 
+    pub fn phone_saved(&mut self, order: u64) {
+        self.latest_phone_write = self.latest_phone_write.max(order);
+    }
+
     pub fn seek(&mut self) {
         self.seeking = true;
     }
 
     fn checkpoint(&self, item: &MediaItem) -> ResumePoint {
-        self.checkpoint.unwrap_or(ResumePoint {
-            watched: item.watched,
-            position_ms: item.position_ms,
-            last_played: item.last_played,
-            before_mark: None,
-        })
+        self.checkpoint.unwrap_or_else(|| item.into())
     }
 
     // Only the periodic playing sample may be deferred. Keep at most one
@@ -204,7 +259,7 @@ impl PlaybackProgress {
         position_ms: i64,
         duration_ms: i64,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
-    ) -> Result<Option<ResumePoint>> {
+    ) -> Result<Option<ProgressUpdate>> {
         if self.seeking {
             return self.save(library, item, position_ms, duration_ms, false, false);
         }
@@ -238,6 +293,7 @@ impl PlaybackProgress {
                 if point != expected {
                     return Ok(Some(PlayingSave::Superseded(point)));
                 }
+                let order = progress_order();
                 let saved = Library::commit_progress(
                     tx,
                     &id,
@@ -247,14 +303,14 @@ impl PlaybackProgress {
                     watched,
                     point,
                 )?;
-                Ok(Some(PlayingSave::Saved(saved)))
+                Ok(Some(PlayingSave::Saved(saved, order)))
             };
             let _ = tx.try_send(save());
         }));
         Ok(saved)
     }
 
-    fn finish_pending(&mut self, wait: bool) -> Result<Option<ResumePoint>> {
+    fn finish_pending(&mut self, wait: bool) -> Result<Option<ProgressUpdate>> {
         let Some(pending) = self.pending.take() else {
             return Ok(None);
         };
@@ -277,11 +333,14 @@ impl PlaybackProgress {
             return Ok(None);
         }
         match result? {
-            Some(PlayingSave::Saved(point)) => {
+            Some(PlayingSave::Saved(point, order)) => {
                 self.last_save = Some((pending.started, pending.position_ms));
                 self.checkpoint = Some(point);
                 self.observed = None;
-                Ok(Some(point))
+                Ok((order > self.latest_phone_write).then_some(ProgressUpdate {
+                    point,
+                    expected: Some(pending.expected),
+                }))
             }
             Some(PlayingSave::Superseded(point)) => {
                 // Consume the rejected position just like a superseded pause.
@@ -303,7 +362,7 @@ impl PlaybackProgress {
         duration_ms: i64,
         paused: bool,
         ended: bool,
-    ) -> Result<Option<ResumePoint>> {
+    ) -> Result<Option<ProgressUpdate>> {
         // Flush in order on pause, seek, navigation, completion or close. A
         // failed periodic write must not suppress this newer, explicit save.
         // A busy worker may never have acquired the writer. If the flush
@@ -323,9 +382,19 @@ impl PlaybackProgress {
         let expected = if ended || self.seeking {
             None
         } else if paused {
-            Some((self.checkpoint(item), unchanged))
+            // An unchanged pause needs no write, but it may be the first
+            // opportunity to publish the worker's result. Only do that if
+            // the read-only snapshot still confirms the committed point.
+            let on_match = if !unchanged {
+                OnMatch::Write
+            } else if matches!(previous, Ok(Some(_))) {
+                OnMatch::Confirm
+            } else {
+                OnMatch::Skip
+            };
+            Some((self.checkpoint(item), on_match))
         } else {
-            retry.map(|point| (point, false))
+            retry.map(|point| (point, OnMatch::Write))
         };
         let saved = Library::write_progress(
             &mut library.connect()?,
@@ -345,7 +414,10 @@ impl PlaybackProgress {
             self.checkpoint = saved;
             self.observed = None;
         }
-        Ok(saved)
+        Ok(saved.map(|point| ProgressUpdate {
+            point,
+            expected: None,
+        }))
     }
 }
 
@@ -513,7 +585,7 @@ impl Library {
         duration_ms: i64,
         ended: bool,
         watched_at_start: bool,
-        expected: Option<(ResumePoint, bool)>,
+        expected: Option<(ResumePoint, OnMatch)>,
     ) -> Result<Option<ResumePoint>> {
         if position_ms < 0 && !ended {
             return Ok(None);

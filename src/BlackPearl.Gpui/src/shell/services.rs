@@ -133,8 +133,15 @@ impl Shell {
                 PhoneEvent::Rescan => self.folder_watch.request_scan(),
                 PhoneEvent::Progress(progress) => {
                     self.pending_progress.record(&progress);
-                    if let Some(item) = self.items.iter_mut().find(|m| m.id == progress.id) {
-                        progress.apply(item);
+                    if let Some(item) = self.items.iter_mut().find(|m| m.id == progress.id)
+                        && progress.apply(item)
+                        && self
+                            .playback
+                            .current
+                            .as_ref()
+                            .is_some_and(|m| m.id == progress.id)
+                    {
+                        self.playback.progress.phone_saved(progress.order);
                     }
                     self.browse
                         .update(cx, |b, cx| b.update_progress(&progress, cx));

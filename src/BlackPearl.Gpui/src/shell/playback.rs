@@ -1101,17 +1101,15 @@ impl Shell {
 
     fn saved_progress(
         &mut self,
-        result: anyhow::Result<Option<crate::library::store::ResumePoint>>,
+        result: anyhow::Result<Option<crate::library::store::ProgressUpdate>>,
     ) {
         match result {
-            Ok(Some(point)) => {
+            Ok(Some(update)) => {
                 let Some(current) = &self.playback.current else {
                     return;
                 };
                 if let Some(m) = self.items.iter_mut().find(|m| m.id == current.id) {
-                    m.position_ms = point.position_ms;
-                    m.watched = point.watched;
-                    m.last_played = point.last_played;
+                    update.apply(m);
                 }
             }
             Ok(None) => {}

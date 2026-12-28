@@ -313,6 +313,7 @@ fn progress(host: &Host, phone: &str, msg: &Value, tv_session: Option<&str>) -> 
         None
     };
     let progress = PhoneProgress {
+        order: store::progress_order(),
         id: id.to_owned(),
         watched,
         rewatch_finished: rewatch.as_deref() == Some("0"),
