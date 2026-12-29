@@ -496,6 +496,12 @@ updates the program under `~/.local/opt/BlackPearl`. All three installation
 methods check GitHub 15 seconds after launch and every six hours when automatic
 checks are enabled. Development and custom-profile launches disable self-updates.
 
+At the same 15-second startup mark, the installed app cleans up its profile's
+`updates` folder even if automatic checks are off. It removes only installers
+for its own installation method and version or earlier. Newer downloads stay
+available if installation was cancelled. Locked files are retried on the next
+launch.
+
 The stable Linux executable at `/usr/lib/blackpearl/blackpearl` requests only
 `blackpearl_VERSION_amd64.deb`. After the user clicks **Update**, BlackPearl
 verifies the download in the profile's `updates` directory and opens it with

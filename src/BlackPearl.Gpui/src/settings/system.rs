@@ -227,13 +227,21 @@ impl Settings {
     pub(super) fn schedule_updates(&mut self, cx: &Context<Self>) {
         // A local development build doesn't check automatically or install release artifacts.
         self.updates.installation = updates::installation();
-        if self.updates.installation.is_none() {
+        let (Some(installation), Some(root)) = (self.updates.installation, self.root.clone())
+        else {
             return;
-        }
+        };
         self.updates.timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(15))
                 .await;
+            // Give the Windows installer time to exit after relaunch. Local
+            // cleanup also runs when automatic release checks are turned off.
+            cx.background_executor()
+                .spawn(
+                    async move { updates::cleanup_installers(&root, installation, crate::VERSION) },
+                )
+                .detach();
             loop {
                 if view
                     .update(cx, |s, cx| {
