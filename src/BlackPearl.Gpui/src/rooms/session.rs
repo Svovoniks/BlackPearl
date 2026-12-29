@@ -615,6 +615,9 @@ impl Session {
                 }
             }
             Command::Share(offered) => {
+                if offered.as_ref().is_some_and(|o| !o.current()) {
+                    return Ok(());
+                }
                 self.catalog.offers = offered;
                 self.catalog.release();
                 self.publish_catalog().await;
@@ -1175,7 +1178,7 @@ impl Session {
             return;
         }
         let mut snapshot = self.host.state.clone();
-        snapshot.library_browsing = self.catalog.offers.is_some();
+        snapshot.library_browsing = self.catalog.shared();
         snapshot.library_activity = self.catalog.activity();
         snapshot.guest_pointers = true;
         self.sequence += 1;

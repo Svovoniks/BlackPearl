@@ -16,15 +16,20 @@ pub(crate) enum ScanMode {
 }
 
 #[derive(PartialEq)]
-struct Plan {
-    folders: Vec<LibraryFolder>,
+pub(super) struct Plan {
+    pub(super) folders: Vec<LibraryFolder>,
     excluded: Vec<String>,
     mixed_music: bool,
     legacy_names: bool,
 }
 
+// Both the scanner and live folder changes use the deepest configured root.
+pub(super) fn owner<'a>(folders: &'a [LibraryFolder], path: &Path) -> Option<&'a LibraryFolder> {
+    folders.iter().find(|r| within(path, Path::new(&r.path)))
+}
+
 impl Plan {
-    fn read(db: &Connection) -> Result<Self> {
+    pub(super) fn read(db: &Connection) -> Result<Self> {
         let mut folders: Vec<LibraryFolder> = store::get_json(db, "folders")?;
         for folder in &mut folders {
             ensure!(
@@ -49,13 +54,44 @@ impl Plan {
         })
     }
 
-    fn owner(&self, path: &Path) -> Option<&LibraryFolder> {
-        self.folders
-            .iter()
-            .find(|r| within(path, Path::new(&r.path)))
+    pub(super) fn owner(&self, path: &Path) -> Option<&LibraryFolder> {
+        owner(&self.folders, path)
     }
 
-    fn excluded(&self, path: &Path) -> bool {
+    // Resolve aliases before the filename/size and title fallbacks can attach
+    // a camera file to a movie. Keep direct gallery paths intact so validation
+    // still rejects links within the gallery.
+    fn camera_path(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let camera = |p: &Path| self.owner(p).is_some_and(LibraryFolder::camera);
+        if camera(path)
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Ok(Some(path.to_owned()));
+        }
+        if !self.folders.iter().any(LibraryFolder::camera) {
+            return Ok(None);
+        }
+        let target = path.canonicalize()?;
+        for folder in self.folders.iter().filter(|f| f.camera()) {
+            let root = Path::new(&folder.path);
+            // Compare like forms (including Windows verbatim paths), then
+            // reapply ownership and exclusions using the configured spelling.
+            let Ok(resolved) = root.canonicalize() else {
+                continue;
+            };
+            if let Ok(relative) = target.strip_prefix(resolved) {
+                let candidate = root.join(relative);
+                if camera(&candidate) {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn excluded(&self, path: &Path) -> bool {
         self.excluded
             .iter()
             .any(|x| !x.is_empty() && within(path, Path::new(x)))
@@ -68,7 +104,7 @@ impl Plan {
         if names::audio(path) {
             root.kind == "Music" || (root.kind == "Mixed" && self.mixed_music)
         } else {
-            root.kind != "Music" && names::video(path)
+            root.video_library() && names::video(path)
         }
     }
 }
@@ -92,6 +128,11 @@ pub(super) fn ticks(time: SystemTime) -> i64 {
         Err(e) => -((e.duration().as_nanos() / 100) as i64),
     };
     621_355_968_000_000_000_i64.saturating_add(offset)
+}
+
+pub(crate) enum Opened {
+    Media(Box<MediaItem>),
+    Camera(camera::Entry),
 }
 
 struct Found {
@@ -148,7 +189,7 @@ impl Library {
         let mut listed = HashSet::new();
         let mut offline_video = false;
         let mut unreadable = Vec::new();
-        for folder in &plan.folders {
+        for folder in plan.folders.iter().filter(|folder| !folder.camera()) {
             let root = Path::new(&folder.path);
             if !roots.insert(path_key(&folder.path)) {
                 continue;
@@ -158,7 +199,7 @@ impl Library {
                 .then(|| watch::root_id(root))
                 .flatten();
             if identity.is_none() {
-                offline_video |= folder.kind != "Music";
+                offline_video |= folder.video_library();
                 if mode == ScanMode::Automatic {
                     unreadable.push(root.to_owned());
                 }
@@ -191,7 +232,7 @@ impl Library {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        offline_video |= folder.kind != "Music";
+                        offline_video |= folder.video_library();
                         unreadable.push(error.path().unwrap_or(root).to_owned());
                         scan.report.warnings.push(error.to_string());
                         continue;
@@ -221,7 +262,7 @@ impl Library {
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        offline_video |= folder.kind != "Music";
+                        offline_video |= folder.video_library();
                         if let Some(previous) = old {
                             scan.seen.insert(previous.id.clone());
                         }
@@ -297,7 +338,7 @@ impl Library {
                 scan.report.scanned += 1;
             }
             if watch::root_id(root) != identity {
-                offline_video |= folder.kind != "Music";
+                offline_video |= folder.video_library();
                 unreadable.push(root.to_owned());
                 scan.report
                     .warnings
@@ -463,8 +504,18 @@ impl Library {
         Ok(scan.report)
     }
 
-    pub fn resolve_opened(&self, path: &Path) -> Result<MediaItem> {
+    pub fn resolve_opened(&self, path: &Path) -> Result<Opened> {
         let path = std::path::absolute(path)?;
+        // The file picker and OS file associations both use this route.
+        // Camera clips must never borrow a film's ID or write its progress.
+        let plan = Plan::read(&self.connect()?)?;
+        if let Some(path) = plan.camera_path(&path)? {
+            return Ok(Opened::Camera(camera::Entry::opened(self, path, &plan)?));
+        }
+        Ok(Opened::Media(Box::new(self.match_opened(path)?)))
+    }
+
+    fn match_opened(&self, path: PathBuf) -> Result<MediaItem> {
         let text = path
             .to_str()
             .context("This file name cannot be stored as UTF-8")?;

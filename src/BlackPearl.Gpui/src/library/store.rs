@@ -498,6 +498,7 @@ impl Library {
         std::fs::create_dir_all(root).with_context(|| format!("Creating {}", root.display()))?;
         let library = Self {
             root: std::path::absolute(root)?,
+            camera_folders: tokio::sync::watch::Sender::new(camera::Folders::default()),
             retention_checked: Default::default(),
             tmdb_relay: Default::default(),
         };
@@ -505,6 +506,11 @@ impl Library {
         db.execute_batch(SCHEMA)?;
         library.restore_wanted_cards(&mut db)?;
         library.configure_relay(&db)?;
+        if let Ok(folders) = get_json(&db, "folders") {
+            library
+                .camera_folders
+                .send_replace(camera::Folders::new(folders));
+        }
         Ok(library)
     }
 
@@ -540,8 +546,59 @@ impl Library {
     pub fn folders(&self) -> Result<Vec<LibraryFolder>> {
         get_json(&self.connect()?, "folders")
     }
+    #[cfg(test)]
     pub fn set_folders(&self, folders: &[LibraryFolder]) -> Result<()> {
-        self.set_setting("folders", &serde_json::to_string(folders)?)
+        self.replace_folders(&self.folders()?, folders).map(|_| ())
+    }
+
+    pub fn replace_folders(
+        &self,
+        previous: &[LibraryFolder],
+        folders: &[LibraryFolder],
+    ) -> Result<bool> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            get_json::<Vec<LibraryFolder>>(&tx, "folders")? == previous,
+            "Library folders changed. Reopen Folders to reload."
+        );
+        put(&tx, "folders", &serde_json::to_string(folders)?)?;
+        if folders.iter().any(LibraryFolder::camera) {
+            // Publish camera ownership and withdraw existing catalog entries
+            // together. A later filesystem scan may fail or be cancelled.
+            let plan = scan::Plan::read(&tx)?;
+            let mut removed = Vec::new();
+            {
+                let mut query = tx.prepare(
+                    "SELECT id, path FROM media
+                     WHERE NOT coalesce(json_extract(json, '$.isVirtual'), 0)",
+                )?;
+                let mut rows = query.query([])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(1)?;
+                    if plan
+                        .owner(Path::new(&path))
+                        .is_some_and(LibraryFolder::camera)
+                    {
+                        removed.push(row.get::<_, String>(0)?);
+                    }
+                }
+            }
+            if !removed.is_empty() {
+                for id in removed {
+                    remove(&tx, &id, false)?;
+                }
+                clean_hierarchy(&tx)?;
+            }
+        }
+        tx.commit()?;
+        let changed =
+            previous != folders && previous.iter().chain(folders).any(LibraryFolder::camera);
+        if changed {
+            self.camera_folders
+                .send_replace(camera::Folders::new(folders.to_vec()));
+        }
+        Ok(changed)
     }
     #[cfg(test)]
     pub fn set_exclusions(&self, exclusions: &[String]) -> Result<()> {

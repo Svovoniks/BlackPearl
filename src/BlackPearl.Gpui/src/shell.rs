@@ -1,5 +1,6 @@
 //! Main-window navigation. Keep each page alive across navigation so its
 //! scroll position, in-flight requests and room connections survive playback.
+mod camera;
 mod chrome;
 mod collection;
 mod dev;
@@ -35,6 +36,7 @@ use std::{
 enum Page {
     Welcome,
     Browse(BrowsePage),
+    Camera,
     Queues,
     Rooms,
     Settings,
@@ -49,6 +51,7 @@ impl Page {
             Self::Browse(BrowsePage::Search) => "Search",
             Self::Browse(BrowsePage::Library) => "Library",
             Self::Browse(BrowsePage::Music) => "Music",
+            Self::Camera => "My Camera",
             Self::Queues => "Queues",
             Self::Rooms => "Watch rooms",
             Self::Settings => "Settings",
@@ -68,6 +71,7 @@ pub struct Shell {
     rail: chrome::Rail,
     welcome_scroll: ScrollHandle,
     music: bool,
+    camera: camera::Camera,
     library_status: String,
     browse: Entity<Browse>,
     queues: Entity<Queues>,
@@ -233,6 +237,7 @@ impl Shell {
         })
         .detach();
         let mut shell = Self {
+            camera: camera::Camera::new(&library),
             library,
             theme,
             focus,
@@ -291,6 +296,7 @@ impl Shell {
         self.phone
             .close_window(self.settings.read(cx).starting_installer());
         self.cancel_scan();
+        self.flush_camera_options();
         self.save_playback(false, cx);
         self.playback = Default::default();
         self.settings.update(cx, |s, cx| s.on_leave(cx));
@@ -311,6 +317,7 @@ impl Shell {
                     }
                     self.save_playback(false, cx);
                 }
+                Page::Camera => self.close_camera_viewer(window, cx),
                 Page::Settings => self.settings.update(cx, |s, cx| s.on_leave(cx)),
                 Page::Rooms if to == Page::Queues => {
                     self.rooms.update(cx, |r, cx| r.on_open_queues(cx))
@@ -329,6 +336,7 @@ impl Shell {
         }
         window.focus(&self.focus, cx);
         match to {
+            Page::Camera => self.load_camera(cx),
             Page::Browse(page) => self.browse.update(cx, |b, cx| b.navigate(page, window, cx)),
             Page::Queues => self.queues.update(cx, |q, cx| q.refresh(cx)),
             Page::Player => self.player.update(cx, |p, cx| p.focus(window, cx)),
@@ -371,6 +379,7 @@ impl Shell {
             return;
         }
         match self.page {
+            Page::Camera => self.camera_back(window, cx),
             Page::Player => self.return_from_player(window, cx),
             Page::Rooms if self.rooms.read(cx).guest_title().is_some() => {
                 self.rooms.update(cx, |r, cx| r.guest_back(cx));
@@ -431,6 +440,7 @@ impl Shell {
                 self.lookup.update(cx, |l, cx| l.set_theme(t, cx));
             }
             SettingsEvent::Status(s) => self.status = s.clone(),
+            SettingsEvent::CameraFoldersChanged => self.camera_folders_changed(window, cx),
             SettingsEvent::Rescan => {
                 self.folder_watch.settings_changed();
                 self.rescan(window, cx);

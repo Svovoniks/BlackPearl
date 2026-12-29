@@ -7,23 +7,26 @@ pub(super) struct Folders {
     counts: Vec<usize>,
     skipped: Vec<String>,
     pub scanning: bool,
+    saving: bool,
     pub loaded: bool,
     pending: Option<Task<()>>,
     pub manual: Option<ManualPicker>,
 }
 
 pub(super) struct ManualPicker {
+    kind: &'static str,
     parent: Option<String>,
     input: Entity<TextInput>,
     checking: Option<Task<()>>,
 }
 
-const KINDS: [(&str, &str); 5] = [
+const KINDS: [(&str, &str); 6] = [
     ("Anime", "Anime"),
     ("Show", "Shows"),
     ("Movie", "Movies"),
     ("Mixed", "Mixed"),
     ("Music", "Music"),
+    ("Camera", "My Camera"),
 ];
 fn name(path: &str) -> String {
     Path::new(path)
@@ -134,21 +137,48 @@ impl Settings {
         selected: usize,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(!self.folders.scanning, "Wait for the scan to finish.");
         ensure!(
-            self.library.folders()? == self.folders.rows,
-            "Library folders changed. Reopen Folders to reload."
+            !self.folders.scanning && !self.folders.saving,
+            "Wait for the folder update to finish."
         );
-        self.library.set_folders(&rows)?;
-        self.folders.rows = rows;
-        self.folders.selected = selected;
-        self.folders.counts.clear();
-        self.load_folders(cx);
-        cx.emit(SettingsEvent::Rescan);
+        // Moving folders into My Camera can withdraw many rows. Do the
+        // transaction off the UI thread, before starting the cancellable scan.
+        let db = self.library.clone();
+        let previous = self.folders.rows.clone();
+        self.folders.saving = true;
+        cx.notify();
+        let save = cx.background_executor().spawn(async move {
+            let camera_changed = db.replace_folders(&previous, &rows)?;
+            Ok::<_, anyhow::Error>((rows, camera_changed))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = save.await;
+            let _ = view.update(cx, |s, cx| {
+                s.folders.saving = false;
+                match result {
+                    Ok((rows, camera_changed)) => {
+                        if camera_changed {
+                            cx.emit(SettingsEvent::CameraFoldersChanged);
+                        }
+                        s.folders.rows = rows;
+                        s.folders.selected = selected;
+                        s.folders.counts.clear();
+                        s.load_folders(cx);
+                        cx.emit(SettingsEvent::Rescan);
+                    }
+                    Err(e) => s.message(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         Ok(())
     }
     fn save_skipped(&mut self, paths: Vec<String>, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.folders.scanning, "Wait for the scan to finish.");
+        ensure!(
+            !self.folders.scanning && !self.folders.saving,
+            "Wait for the scan to finish."
+        );
         self.save("exclusions", serde_json::to_string(&paths)?, cx)?;
         self.folders.skipped = paths;
         Ok(())
@@ -156,6 +186,7 @@ impl Settings {
     fn add_paths(
         &mut self,
         paths: Vec<PathBuf>,
+        kind: &'static str,
         parent: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -177,7 +208,7 @@ impl Settings {
             } else if !rows.iter().any(|f| normal(&f.path) == normal(path)) {
                 rows.push(LibraryFolder {
                     path: path.to_owned(),
-                    kind: "Mixed".to_owned(),
+                    kind: kind.to_owned(),
                 });
             }
         }
@@ -193,11 +224,23 @@ impl Settings {
         }
         Ok(())
     }
-    fn pick_folders(&mut self, parent: Option<String>, window: &Window, cx: &mut Context<Self>) {
+    fn pick_folders(
+        &mut self,
+        kind: &'static str,
+        parent: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let prompt = parent
             .as_ref()
             .map(|p| format!("Choose subfolders of {} to skip", name(p)))
-            .unwrap_or_else(|| "Choose a movie, show, anime or music folder".to_owned());
+            .unwrap_or_else(|| {
+                if kind == "Camera" {
+                    "Choose a photo and video folder to share with paired TVs".to_owned()
+                } else {
+                    "Choose a movie, show, anime or music folder".to_owned()
+                }
+            });
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -209,12 +252,12 @@ impl Settings {
             let _ = view.update_in(cx, |s, window, cx| {
                 match result {
                     Ok(Ok(Some(paths))) => {
-                        if let Err(e) = s.add_paths(paths, parent, cx) {
+                        if let Err(e) = s.add_paths(paths, kind, parent, cx) {
                             s.message(e, cx);
                         }
                     }
                     Ok(Ok(None)) => return, // the user cancelled the native chooser
-                    _ if s.section == Section::Folders => s.enter_path(parent, window, cx),
+                    _ if s.section == Section::Folders => s.enter_path(kind, parent, window, cx),
                     _ => return,
                 }
                 cx.notify();
@@ -225,7 +268,13 @@ impl Settings {
 
     // Some Linux window managers have no desktop file chooser portal. Keep
     // folder setup usable there without requiring another external program.
-    fn enter_path(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter_path(
+        &mut self,
+        kind: &'static str,
+        parent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = cx.new(|cx| TextInput::new("Full folder path", self.theme, cx));
         cx.subscribe(&input, |s, _, ev: &InputEvent, cx| {
             match ev {
@@ -250,6 +299,7 @@ impl Settings {
         .detach();
         input.update(cx, |input, cx| input.focus(window, cx));
         self.folders.manual = Some(ManualPicker {
+            kind,
             parent,
             input,
             checking: None,
@@ -276,6 +326,7 @@ impl Settings {
             );
         }
         let parent = manual.parent.clone();
+        let kind = manual.kind;
         let check = cx.background_executor().spawn(async move {
             ensure!(
                 path.is_dir(),
@@ -286,7 +337,7 @@ impl Settings {
         manual.checking = Some(cx.spawn(async move |view, cx| {
             let result = check.await;
             let _ = view.update(cx, |s, cx| {
-                match result.and_then(|path| s.add_paths(vec![path], parent, cx)) {
+                match result.and_then(|path| s.add_paths(vec![path], kind, parent, cx)) {
                     Ok(()) => {
                         s.folders.manual = None;
                         s.error = None;
@@ -310,6 +361,8 @@ impl Settings {
             format!(
                 "The system folder picker couldn't open. Enter the full path of a subfolder inside {parent}."
             )
+        } else if manual.kind == "Camera" {
+            "Enter the full path of a photo and video folder. Paired TVs can browse it.".to_owned()
         } else {
             "The system folder picker couldn't open. Enter the full path of the folder to scan."
                 .to_owned()
@@ -318,6 +371,8 @@ impl Settings {
         self.card()
             .child(title(if skip {
                 "Skip a subfolder"
+            } else if manual.kind == "Camera" {
+                "Add camera folder"
             } else {
                 "Add folder"
             }))
@@ -336,7 +391,7 @@ impl Settings {
                         } else {
                             "Add folder"
                         },
-                        !busy && !self.folders.scanning,
+                        !busy && !self.folders.scanning && !self.folders.saving,
                         cx,
                         |s, _, cx| s.confirm_path(cx),
                     ))
@@ -378,7 +433,7 @@ impl Settings {
             .child(self.glyph(
                 ("restore", index),
                 0xe711,
-                !self.folders.scanning,
+                !self.folders.scanning && !self.folders.saving,
                 cx,
                 move |s, _, cx| {
                     let mut skipped = s.folders.skipped.clone();
@@ -388,6 +443,9 @@ impl Settings {
             ))
     }
     fn count(&self, i: usize) -> String {
+        if self.folders.rows[i].camera() {
+            return "Photos and videos".into();
+        }
         let Some(n) = self.folders.counts.get(i) else {
             return "…".into();
         };
@@ -404,14 +462,17 @@ impl Settings {
         if let Some(manual) = &folders.manual {
             return self.manual_picker(manual, cx);
         }
-        let enabled = !folders.scanning;
+        let enabled = !folders.scanning && !folders.saving;
         let roots: Vec<_> = folders.rows.iter().map(|f| normal(&f.path)).collect();
         let head=row().w_full().flex_wrap().mb(px(14.)).gap(px(4.))
             .child(self.hint("BlackPearl scans these folders and their subfolders. Your files stay where they are.").text_size(px(14.)).flex_1().min_w(px(160.)))
-            .when(!enabled,|d|d.child(self.button("cancel-scan","Cancel scan",true,cx,|_,_,cx|{cx.emit(SettingsEvent::CancelScan);Ok(())})))
+            .when(folders.scanning,|d|d.child(self.button("cancel-scan","Cancel scan",true,cx,|_,_,cx|{cx.emit(SettingsEvent::CancelScan);Ok(())})))
             .child(self.action("scan-library",enabled&&!folders.rows.is_empty(),cx,|_,_,cx|{cx.emit(SettingsEvent::Rescan);Ok(())})
                 .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.muted).child(icon(0xe72c,12.,t.muted)).child("Scan library"))
-            .child(self.action("add-folder",enabled,cx,|s,w,cx|{s.pick_folders(None,w,cx);Ok(())})
+            .child(self.action("add-camera",enabled,cx,|s,w,cx|{s.pick_folders("Camera",None,w,cx);Ok(())})
+                .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.accent)
+                .font_weight(FontWeight::SEMIBOLD).child(icon(0xe722,15.,t.accent)).child("Add camera folder"))
+            .child(self.action("add-folder",enabled,cx,|s,w,cx|{s.pick_folders("Mixed",None,w,cx);Ok(())})
                 .flex().items_center().gap(px(8.)).h(px(34.)).px(px(11.)).rounded(px(12.)).hover(|d|d.bg(t.hover)).text_color(t.accent)
                 .font_weight(FontWeight::SEMIBOLD).child(icon(0xe710,12.,t.accent)).child("Add folder"));
         let mut list = col().p(px(8.)).min_h(px(136.)).flex_grow(1.);
@@ -447,8 +508,15 @@ impl Settings {
                 .when(i == folders.selected, |d| d.bg(t.accent_soft))
                 .when(i != folders.selected, |d| d.hover(|d| d.bg(t.hover)))
                 .child(
-                    self.badge(if kind == "Music" { 0xe8d6 } else { 0xe8b7 }, 32.)
-                        .bg(t.elevated),
+                    self.badge(
+                        match kind {
+                            "Music" => 0xe8d6,
+                            "My Camera" => 0xe722,
+                            _ => 0xe8b7,
+                        },
+                        32.,
+                    )
+                    .bg(t.elevated),
                 )
                 .child(
                     col()
@@ -554,7 +622,7 @@ impl Settings {
                 .child(label_text("Category").mt(px(18.)).mb(px(8.)))
                 .child(kinds)
                 .child(
-                    self.hint("A new category applies straight away and rescans your library.")
+                    self.hint(if folder.camera() { "Browse original folders here and on paired TVs. No movie matching or room sharing." } else { "A new category applies straight away and rescans your library." })
                         .text_size(px(12.)),
                 )
                 .child(
@@ -590,7 +658,7 @@ impl Settings {
                         enabled,
                         cx,
                         move |s, w, cx| {
-                            s.pick_folders(Some(path.clone()), w, cx);
+                            s.pick_folders("Mixed", Some(path.clone()), w, cx);
                             Ok(())
                         },
                     ))

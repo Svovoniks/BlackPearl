@@ -382,10 +382,11 @@ impl Session {
                 "pcId":self.host.id,"canStart":self.host.can_start,
                 "features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","versions","tv-targets-v1","shuffle","tracks","acquire","add-title","sound","ping","media-links"]});
             if self.television {
-                welcome["features"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("tv-stream-v1"));
+                welcome["features"].as_array_mut().unwrap().extend([
+                    json!("tv-stream-v1"),
+                    json!("camera-v1"),
+                    json!("camera-folders-v1"),
+                ]);
             }
             if self.host.background {
                 welcome["features"]
@@ -479,13 +480,13 @@ impl Session {
                 }
             }
             "media-link" => self.media_link(&msg, ice).await?,
-            "prepare-stream" | "discard-stream" if !self.television => {
+            "camera" | "prepare-stream" | "discard-stream" if !self.television => {
                 self.send(denied(&msg)).await?
             }
-            "prepare-stream" | "discard-stream" | "browse" | "versions" | "choose-version"
-            | "queues" | "watch" | "play" | "progress" | "mark-watched" | "hide-continue"
-            | "stream-stop" | "acquire-options" | "acquire-browse" | "acquire-start"
-            | "title-search" | "title-details" | "title-add" => {
+            "camera" | "prepare-stream" | "discard-stream" | "browse" | "versions"
+            | "choose-version" | "queues" | "watch" | "play" | "progress" | "mark-watched"
+            | "hide-continue" | "stream-stop" | "acquire-options" | "acquire-browse"
+            | "acquire-start" | "title-search" | "title-details" | "title-add" => {
                 if let Ok(permit) = requests.try_reserve() {
                     let phone = phone.unwrap();
                     // Cancel on receipt. The serial worker can still be waiting

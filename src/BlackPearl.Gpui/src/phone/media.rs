@@ -92,6 +92,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct Resources {
+    pub(super) cameras: camera::Cameras,
     subtitles: convert::SubtitleFiles,
     pub(super) probes: convert::Probes,
     preparing: Mutex<Pending>,
@@ -143,6 +144,7 @@ impl Resources {
         }
     }
     pub fn disconnected(&self, id: &str) {
+        self.cameras.clear(id);
         self.accept(id, "stream-stop");
         self.discard(id);
         if let Some(stream) = self.streams.lock().unwrap().active.get_mut(id) {
@@ -156,6 +158,7 @@ impl Resources {
         self.streams.lock().unwrap().expire_at(now);
     }
     pub fn stop(&self, id: &str) {
+        self.cameras.clear(id);
         self.accept(id, "stream-stop");
         self.end_stream(id);
     }
@@ -608,6 +611,13 @@ impl Host {
     ) -> Option<(u64, Vec<u8>)> {
         if !(1..=MAX_READ).contains(&count) || offset > i64::MAX as u64 {
             return None;
+        }
+        if let Some(request) = resource.strip_prefix("camera/") {
+            return self.is_tv(phone).then(|| {
+                self.media
+                    .cameras
+                    .read(&self.db, phone, request, offset, count)
+            })?;
         }
         if let Some(request) = resource.strip_prefix("art/")
             && let Some((token, width)) = request.split_once('/')

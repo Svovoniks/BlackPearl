@@ -105,7 +105,7 @@ fn root(folders: &[LibraryFolder], kind: &str, movie: bool) -> Result<PathBuf> {
     order
         .iter()
         .find_map(|k| folders.iter().find(|f| f.kind == *k))
-        .or_else(|| folders.iter().find(|f| f.kind != "Music"))
+        .or_else(|| folders.iter().find(|f| f.video_library()))
         .map(|f| PathBuf::from(&f.path))
         .context(
             "Add a library folder in Settings > Folders first, so downloads have somewhere to go.",
@@ -309,7 +309,7 @@ impl Request {
             };
         let libraries = folders
             .iter()
-            .filter(|f| f.kind != "Music")
+            .filter(|f| f.video_library())
             .map(|f| LibraryFolder {
                 path: f.path.clone(),
                 kind: match f.kind.as_str() {

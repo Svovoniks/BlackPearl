@@ -51,6 +51,7 @@ pub enum SettingsEvent {
     CheckTvUpdate(String),
     ForgetDevice(String),
     ThemeChanged,
+    CameraFoldersChanged,
     Rescan,
     CancelScan,
     RefreshMetadata(usize),

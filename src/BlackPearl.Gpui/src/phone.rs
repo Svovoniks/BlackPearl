@@ -2,6 +2,7 @@
 //! The UI exchanges snapshots and player actions with a dedicated worker. No
 //! runtime, listener, identity or connections exist until the user opts in.
 pub(crate) mod background;
+mod camera;
 mod catalog;
 mod convert;
 #[cfg(any(windows, test))]

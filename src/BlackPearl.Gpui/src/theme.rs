@@ -354,6 +354,7 @@ pub fn icon(code: u32, size: f32, color: Hsla) -> Div {
         }
         0xe896 => "M12 2v13m-5-5 5 5 5-5M4 14v6h16v-6",
         0xe80f => "M2 11 12 2l10 9M5 9v12h5v-7h4v7h5V9",
+        0xe722 => "M2 7h5l2-3h6l2 3h5v13H2zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
         0xe721 => "M17 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2 5 7 7",
         0xe8f1 => "M2 2h8v8H2zM14 2h8v8h-8zM2 14h8v8H2zM14 14h8v8h-8z",
         0xe8fd => "M3 5h18M3 11h12M3 17h9M17 14v8l6-4z",

@@ -68,7 +68,7 @@ pub(super) fn indexable(value: &str) -> bool {
 
 fn configured<'a>(path: &str, roots: &'a [LibraryFolder]) -> Option<&'a str> {
     let parts = components(path)?;
-    roots.iter().filter(|r| r.kind != "Music").find_map(|root| {
+    roots.iter().filter(|r| r.video_library()).find_map(|root| {
         let name = root.path.trim_end_matches(['\\', '/']);
         let prefix = components(name)?;
         (prefix.len() < parts.len()

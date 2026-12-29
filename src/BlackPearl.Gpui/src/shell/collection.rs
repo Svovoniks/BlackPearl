@@ -72,6 +72,13 @@ impl Shell {
                             s.pending_progress.finish(&mut items);
                             s.music = items.iter().any(MediaItem::is_music)
                                 || folders.iter().any(|f| f.kind == "Music");
+                            let has_camera = folders.iter().any(|f| f.camera());
+                            if has_camera != s.camera.enabled {
+                                s.camera.enabled = has_camera;
+                                if !has_camera && s.page == Page::Camera {
+                                    s.navigate(Page::Browse(BrowsePage::Home), window, cx);
+                                }
+                            }
                             let welcome = folders.is_empty()
                                 && items.is_empty()
                                 && matches!(rooms.trim(), "" | "[]" | "null");
@@ -118,7 +125,13 @@ impl Shell {
                             s.queues
                                 .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
                             s.refresh_playing_item(cx);
-                            if (!welcome && s.page == Page::Welcome)
+                            if initial
+                                && has_camera
+                                && folders.iter().all(|f| f.camera())
+                                && s.page == Page::Welcome
+                            {
+                                s.navigate(Page::Camera, window, cx);
+                            } else if (!welcome && s.page == Page::Welcome)
                                 || (s.page == Page::Browse(BrowsePage::Music) && !s.music)
                             {
                                 s.navigate(Page::Browse(BrowsePage::Home), window, cx);
@@ -258,6 +271,43 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    pub(super) fn camera_folders_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The database transaction has committed. Invalidate any earlier load
+        // and withdraw its rows from every live catalog before the scan starts.
+        self.load_revision += 1;
+        self.loading_collection = false;
+        self.language_progress = None;
+        self.pending_progress.finish(&mut self.items);
+        self.rooms.update(cx, |r, cx| r.refresh_shared_library(cx));
+        {
+            let folders = self.library.camera_folders.borrow();
+            self.camera.enabled = folders.enabled();
+            folders.withdraw(&mut self.items);
+            self.browse
+                .update(cx, |b, cx| b.withdraw_camera_items(&folders, cx));
+            if self
+                .playback
+                .current
+                .as_ref()
+                .is_some_and(|m| folders.contains(m))
+            {
+                self.playback.current = None;
+            }
+        }
+        self.queues
+            .update(cx, |q, cx| q.set_items(self.items.clone(), cx));
+        self.publish_queues(cx);
+        self.update_controls(cx);
+        if self.page == Page::Camera {
+            if self.camera.enabled {
+                self.load_camera(cx);
+            } else {
+                self.navigate(Page::Browse(BrowsePage::Home), window, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn cancel_scan(&self) {

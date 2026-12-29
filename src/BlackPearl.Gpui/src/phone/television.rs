@@ -471,8 +471,8 @@ impl Televisions {
         match msg["type"].as_str() {
             Some("watch" | "prepare-stream") => msg.get("takeOver").is_none_or(|t| t == false),
             Some(
-                "browse" | "queues" | "progress" | "stream-stop" | "discard-stream" | "tv-state"
-                | "tv-result" | "tv-ready",
+                "camera" | "browse" | "queues" | "progress" | "stream-stop" | "discard-stream"
+                | "tv-state" | "tv-result" | "tv-ready",
             ) => true,
             Some("mark-watched" | "hide-continue") => d.control_tv,
             _ => false,
@@ -529,6 +529,9 @@ impl Host {
     }
 
     pub(super) fn allow_resource(&self, id: &str, resource: &str) -> bool {
+        if resource.starts_with("camera/") {
+            return self.is_tv(id);
+        }
         !self.is_tv(id)
             || ["art/", "stream/", "subtitle/"]
                 .iter()
@@ -1090,6 +1093,95 @@ mod tests {
             host.greet_device("pair", &code, "Screen", true, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_requires_a_current_tv_and_only_returns_selected_folder_contents() -> Result<()> {
+        let (_root, _phone, host) = fixture()?;
+        let _tv = host.test_tv("tv", "active");
+        let data = tempfile::tempdir()?;
+        let dir = data.path().join("Photos");
+        std::fs::create_dir_all(dir.join("Trip"))?;
+        std::fs::write(dir.join("clip.mov"), "")?;
+        std::fs::write(dir.join("picture.jpg"), "")?;
+        // The same Trip is both a subfolder and a separate camera root.
+        // A slideshow of Photos must still include it exactly once.
+        host.db
+            .set_folders(&[dir.clone(), dir.join("Trip")].map(|root| {
+                crate::library::LibraryFolder {
+                    path: root.to_str().unwrap().into(),
+                    kind: "Camera".into(),
+                }
+            }))?;
+        let request = |msg: Value| catalog::request_for(&host, "tv", &msg, Some("active")).unwrap();
+        let msg = json!({"type":"camera"});
+        assert_eq!(
+            catalog::request(&host, "phone", &msg).unwrap()["type"],
+            "error"
+        );
+        assert_eq!(
+            catalog::request_for(&host, "tv", &msg, Some("expired")).unwrap()["type"],
+            "error"
+        );
+        let roots = request(msg);
+        assert_eq!(roots["entries"][0]["title"], "Photos");
+        assert!(
+            !roots
+                .to_string()
+                .contains(data.path().file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(
+            request(json!({"type":"camera","folder":"unknown"}))["type"],
+            "error"
+        );
+        let folder = &roots["entries"][0]["id"];
+        let page = request(json!({"type":"camera","folder":folder}));
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["entries"][0]["level"], "folder");
+        assert_eq!(page["entries"][1]["level"], "video");
+        assert_eq!(page["entries"][2]["level"], "photo");
+        assert_eq!(
+            request(json!({"type":"camera","folder":folder,"offset":2}))["entries"][0],
+            page["entries"][2]
+        );
+        let id = page["entries"][1]["id"].as_str().unwrap();
+        assert!(host.media.cameras.video(&host.db, "phone", id).is_none());
+        assert!(host.media.cameras.video(&host.db, "tv", id).is_some());
+        assert!(!host.allow_resource("phone", "camera/token/photo"));
+        assert!(host.allow_resource("tv", "camera/token/photo"));
+        let trip = &page["entries"][0]["id"];
+        std::fs::write(dir.join("Trip/another.mov"), "")?;
+        request(json!({"type":"camera","folder":trip, "keep":[folder]}));
+        std::fs::create_dir_all(dir.join("Trip/Day 1/Evening"))?;
+        std::fs::write(dir.join("Trip/Day 1/Evening/sunset.jpg"), "")?;
+        let selected = request(json!({"type":"camera","folders":[trip]}));
+        assert_eq!(selected["total"], 2);
+        assert_eq!(selected["entries"][1]["title"], "sunset.jpg");
+        let recursive = request(json!({"type":"camera","folders":[folder]}));
+        assert_eq!(recursive["total"], 4);
+        let multi = json!({"type":"camera","folders":[trip,folder,trip]});
+        let slides = request(multi.clone());
+        assert_eq!(slides, recursive);
+        assert_eq!(slides["entries"][0]["title"], "another.mov");
+        assert_eq!(slides["entries"][1]["id"], id);
+        assert!(host.media.cameras.video(&host.db, "tv", id).is_some());
+        assert_eq!(
+            request(json!({"type":"camera","folders":[trip,folder,trip],"offset":2}))["entries"][0]
+                ["title"],
+            "picture.jpg"
+        );
+        assert_eq!(
+            request(json!({"type":"camera","folders":[id]}))["type"],
+            "error"
+        );
+        assert_eq!(
+            request(json!({"type":"camera","folders":["unknown"]}))["type"],
+            "error"
+        );
+        host.db.set_folders(&[])?;
+        assert_eq!(request(multi)["type"], "error");
+        assert!(host.media.cameras.video(&host.db, "tv", id).is_none());
         Ok(())
     }
 

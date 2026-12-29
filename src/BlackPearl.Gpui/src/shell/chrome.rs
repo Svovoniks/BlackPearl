@@ -73,6 +73,9 @@ impl Rail {
             pearl: pearl(theme),
         }
     }
+    pub(super) fn width(&self, window: &Window) -> f32 {
+        212. - 148. * self.folding.value(window)
+    }
     pub fn set_theme(&mut self, t: Theme) {
         self.pearl = pearl(t);
     }
@@ -99,6 +102,9 @@ impl Shell {
         ];
         if self.music {
             entries.push((Page::Browse(BrowsePage::Music), 0xe8d6));
+        }
+        if self.camera.enabled {
+            entries.push((Page::Camera, 0xe722));
         }
         entries.extend([(Page::Queues, 0xe8fd), (Page::Rooms, 0xe716)]);
         entries
@@ -525,6 +531,7 @@ impl Shell {
 
     fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
+            Page::Camera => self.camera_content(window, cx),
             Page::Welcome => self.welcome(window, cx).into_any_element(),
             Page::Browse(_) => self.browse.clone().into_any_element(),
             Page::Rooms => self.rooms.clone().into_any_element(),
@@ -569,7 +576,7 @@ impl Shell {
 
     fn layout(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        if self.page == Page::Player {
+        if self.page == Page::Player || (self.page == Page::Camera && self.camera.viewing()) {
             return div().size_full().child(self.content(window, cx));
         }
         let fold = self.rail.folding.value(window);
@@ -647,6 +654,12 @@ impl Shell {
                 if self.scan.is_none() && self.page == Page::Browse(BrowsePage::Search) =>
             {
                 format!("Reading audio and subtitle languages · {done} of {total} videos")
+            }
+            _ if self.page == Page::Camera
+                && self.scan.is_none()
+                && self.status == self.library_status =>
+            {
+                self.camera.summary()
             }
             _ => self.status.clone(),
         };
@@ -830,6 +843,13 @@ impl Render for Shell {
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if s.confirmation.is_some() {
                     s.confirmation_key(e, w, cx);
+                    return;
+                }
+                // Consume dropdown Enter/Space before GPUI arms the focused
+                // trigger for another click on key release.
+                if s.page == Page::Camera && s.camera_key(&e.keystroke, w, cx) {
+                    w.prevent_default();
+                    cx.stop_propagation();
                     return;
                 }
                 if e.keystroke.key == "v"
