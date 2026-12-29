@@ -411,11 +411,13 @@ PY
 launch -Stop
 
 # Seek almost to the end, then release outside the window and leave the
-# pointer there. The red clip must hold its last frame and give way to green.
+# pointer there. The moving clip's red center must give way to the green
+# photo only after the last frame hold.
 data="$GPUI_CHECK_DIR/camera"
 media="$GPUI_CHECK_DIR/roll"
 mkdir "$data" "$media"
-ffmpeg -v error -f lavfi -i color=red:size=480x270:rate=24 -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 \
+    -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
 ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02.png"
 python3 - "$data" "$media" <<'PY'
 import json, pathlib, sqlite3, sys
@@ -440,6 +442,25 @@ move 1350 763
 xdotool mouseup 1
 sleep 0.5; capture hold
 sleep 2.4; capture next
+# Return from the photo. Let mpv reach the end with the button down,
+# then scrub back to 16 seconds before releasing, first paused, then playing.
+camera_drag_back() {
+    move 900 763
+    xdotool mousedown 1
+    move 1247 763; sleep 1.4
+    move 1060 763
+    xdotool mouseup 1
+}
+xdotool key Left; sleep 0.8
+xdotool key space
+camera_drag_back
+capture paused
+sleep 0.75; capture still
+xdotool key space; sleep 0.3
+camera_drag_back
+capture playing
+sleep 0.75; capture later
+sleep 4; capture advanced
 launch -Stop
 python3 - "$data" <<'PY'
 import pathlib, subprocess, sys
@@ -450,6 +471,10 @@ def pixels(name, crop):
 center = '2:2:640:424'
 assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
 assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
+picture = '960:480:160:160'
+assert pixels('paused', picture) == pixels('still', picture), 'Dragging resumed a paused video'
+assert pixels('playing', picture) != pixels('later', picture), 'Dragging back from the end froze playback'
+assert pixels('advanced', center)[1] > 220, 'Slideshow did not advance after dragging back'
 pointer = '60:54:620:0'
 assert max(pixels('moving', pointer)) > 100, 'Missing camera cursor after motion'
 assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'

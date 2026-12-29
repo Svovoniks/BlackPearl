@@ -314,8 +314,9 @@ impl Viewer {
         if let Some(video) = &self.video {
             self.position = position.clamp(0, self.duration - 1);
             video.send(Command::Seek(self.position));
-            if self.ended && !self.paused {
-                // mpv pauses at end of file even while the slideshow is running.
+            // mpv can pause at EOF mid-drag, when tick deliberately ignores
+            // the end event. Resume on seek unless the user paused playback.
+            if !self.paused {
                 video.send(Command::Pause(false));
             }
             self.ended = false;
