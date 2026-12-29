@@ -13,6 +13,7 @@ struct Folder {
     selected: HashMap<String, Entry>,
     playlist: Option<(Vec<String>, Listing)>,
     pictures: VecDeque<(String, Arc<Vec<u8>>)>,
+    thumbnails: hashlink::LinkedHashMap<String, Arc<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -134,12 +135,15 @@ impl Cameras {
                 }
             }
             let current = Listing::new(db.camera_entries(trail.last())?);
-            self.0.lock().unwrap().insert(
+            let mut map = self.0.lock().unwrap();
+            let thumbnails = map.remove(device).map(|f| f.thumbnails).unwrap_or_default();
+            map.insert(
                 device.to_owned(),
                 Folder {
                     trail,
                     current,
                     selected,
+                    thumbnails,
                     ..Default::default()
                 },
             );
@@ -187,22 +191,34 @@ impl Cameras {
             _ => return None,
         };
         entry.validate(db).ok()?;
-        let cached = self
-            .0
-            .lock()
-            .unwrap()
-            .get(device)?
-            .pictures
-            .iter()
-            .find(|(key, _)| key == request)
-            .map(|(_, bytes)| bytes.clone());
+        let cached = {
+            let mut map = self.0.lock().unwrap();
+            let folder = map.get_mut(device)?;
+            if full {
+                folder
+                    .pictures
+                    .iter()
+                    .find(|(key, _)| key == request)
+                    .map(|(_, bytes)| bytes.clone())
+            } else {
+                folder.thumbnails.to_back(id).map(|bytes| bytes.clone())
+            }
+        };
         let bytes = if let Some(bytes) = cached {
             bytes
         } else {
-            let bytes = Arc::new(entry.picture(full).ok()?);
-            // Foreground and speculative reads can interleave. Keep a few
-            // multi-part JPEGs so each 256 KiB read doesn't re-run FFmpeg.
-            if bytes.len() > 262144 {
+            let bytes = Arc::new(entry.picture(db, full).ok()?);
+            if !full {
+                // Only reuse within this device session, after validating the
+                // current listing and file above. IDs include modification time.
+                let mut map = self.0.lock().unwrap();
+                let cache = &mut map.get_mut(device)?.thumbnails;
+                cache.insert(id.to_owned(), bytes.clone());
+                if cache.len() > 128 {
+                    cache.pop_front();
+                }
+            } else if bytes.len() > 262144 {
+                // Keep multi-part photos so each 256 KiB read can reuse the JPEG.
                 let mut map = self.0.lock().unwrap();
                 let pictures = &mut map.get_mut(device)?.pictures;
                 pictures.retain(|(key, _)| key != request);
@@ -216,5 +232,56 @@ impl Cameras {
             bytes.len() as u64,
             bytes[start..(start + count).min(bytes.len())].to_vec(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::LibraryFolder;
+
+    #[test]
+    fn camera_cached_thumbnails_still_require_current_files_and_folder_access() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Library::open(&temp.path().join("profile"))?;
+        let album = temp.path().join("Album");
+        std::fs::create_dir(&album)?;
+        let file = album.join("sample.png");
+        image::RgbImage::new(60, 40).save(&file)?;
+        db.set_folders(&[LibraryFolder {
+            path: album.to_string_lossy().into_owned(),
+            kind: "Camera".into(),
+        }])?;
+        let cameras = Cameras::default();
+        let open = || -> Result<String> {
+            let roots = cameras.browse(&db, "tv", &json!({}))?;
+            let folder = &roots["entries"][0]["id"];
+            let page = cameras.browse(&db, "tv", &json!({"folder":folder}))?;
+            Ok(page["entries"][0]["id"].as_str().unwrap().into())
+        };
+        let cached = |id: &str| cameras.0.lock().unwrap()["tv"].thumbnails.get(id).cloned();
+        let read = |id: &str| cameras.read(&db, "tv", &format!("{id}/thumb"), 0, 262144);
+        let id = open()?;
+        let (_, bytes) = read(&id).unwrap();
+        let preview = cached(&id).unwrap();
+        cameras.browse(&db, "tv", &json!({}))?;
+        assert!(read(&id).is_none());
+        assert_eq!(open()?, id);
+        assert_eq!(read(&id).unwrap().1, bytes);
+        assert!(Arc::ptr_eq(&preview, &cached(&id).unwrap()));
+
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86400))?;
+        assert!(read(&id).is_none());
+        let next = open()?;
+        assert_ne!(id, next);
+        assert!(read(&next).is_some());
+        db.set_folders(&[])?;
+        assert!(read(&next).is_none());
+        cameras.clear("tv");
+        assert!(cameras.0.lock().unwrap().is_empty());
+        Ok(())
     }
 }

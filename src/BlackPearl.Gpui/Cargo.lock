@@ -737,16 +737,19 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui_platform",
+ "hashlink",
  "hmac 0.12.1",
  "if-addrs",
  "image",
  "isolang",
+ "jpeg-decoder",
  "libloading",
  "lofty",
  "notify",
  "opus",
  "pem",
  "percent-encoding",
+ "qoi",
  "qrcode",
  "quick-xml 0.38.4",
  "rand 0.9.5",
@@ -3556,6 +3559,12 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
