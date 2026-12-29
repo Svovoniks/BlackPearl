@@ -165,22 +165,58 @@ fn parse_version(text: &str) -> Option<[u32; 3]> {
     }
     numbers.next().is_none().then_some(result)
 }
-fn package(version: &str, installation: Installation) -> String {
+
+fn package_parts(installation: Installation) -> (&'static str, &'static str) {
     if installation == Installation::Debian {
-        return format!("blackpearl_{version}_amd64.deb");
+        return ("blackpearl_", "_amd64.deb");
     }
-    let target = if cfg!(windows) {
-        "win-x64.exe"
+    let suffix = if cfg!(windows) {
+        "-win-x64.exe"
     } else {
-        "linux-x64.run"
+        "-linux-x64.run"
     };
-    let name = if cfg!(feature = "stable-desktop") {
-        "BlackPearl"
+    let prefix = if cfg!(feature = "stable-desktop") {
+        "BlackPearl-Setup-"
     } else {
-        "BlackPearl-GPUI"
+        "BlackPearl-GPUI-Setup-"
     };
-    format!("{name}-Setup-{version}-{target}")
+    (prefix, suffix)
 }
+
+fn package(version: &str, installation: Installation) -> String {
+    let (prefix, suffix) = package_parts(installation);
+    format!("{prefix}{version}{suffix}")
+}
+
+// Opening the system installer doesn't confirm installation. Keep any download
+// newer than the running app, including one the user still needs to install.
+pub(crate) fn cleanup_installers(root: &Path, installation: Installation, installed: &str) {
+    let Some(installed) = parse_version(installed) else {
+        return;
+    };
+    let dir = root.join("updates");
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let (prefix, suffix) = package_parts(installation);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(version) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix)?.strip_suffix(suffix))
+            .and_then(parse_version)
+            && version <= installed
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            // A locked installer can be retried next time the app starts.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn offer(release: Release, installed: &str, installation: Installation) -> Result<Option<Update>> {
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag);
@@ -490,6 +526,64 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(path)?.permissions().mode() & 0o111, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_removes_only_completed_updates_for_this_installation() -> Result<()> {
+        for (installation, other) in [(Debian, Direct), (Direct, Debian)] {
+            let root = tempfile::tempdir()?;
+            let update = offer(release_for(installation), "0.9.9", installation)?.unwrap();
+            let staged = update.stage(root.path(), &b"fixture"[..], |_| true)?;
+            let dir = root.path().join("updates");
+            let old = dir.join(package("0.9.8", installation));
+            fs::write(&old, b"old")?;
+            let keep = [
+                package("0.10.1", installation),
+                package("0.9.8", other),
+                package("0.09.8", installation),
+                package("0.9.8-beta", installation),
+                format!("{}.part", update.name),
+                "ready".into(),
+                "install.log".into(),
+            ];
+            for name in &keep {
+                fs::write(dir.join(name), b"keep")?;
+            }
+
+            cleanup_installers(root.path(), installation, "0.9.9");
+            assert!(!old.try_exists()?);
+            assert_eq!(fs::read(&staged.path)?, b"fixture");
+            cleanup_installers(root.path(), installation, "0.10.0");
+            assert!(!staged.path.try_exists()?);
+            for name in keep {
+                assert_eq!(fs::read(dir.join(&name))?, b"keep", "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_skips_linked_directories_and_packages() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let dir = root.path().join("updates");
+        let name = package("0.10.0", Debian);
+        let file = outside.path().join(&name);
+        fs::write(&file, b"keep")?;
+        symlink(outside.path(), &dir)?;
+        cleanup_installers(root.path(), Debian, "0.10.0");
+        assert!(file.is_file());
+
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        symlink(&file, dir.join(&name))?;
+        cleanup_installers(root.path(), Debian, "0.10.0");
+        assert!(dir.join(name).is_symlink());
+        assert_eq!(fs::read(file)?, b"keep");
         Ok(())
     }
 
