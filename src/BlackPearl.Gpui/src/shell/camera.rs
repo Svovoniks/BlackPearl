@@ -265,6 +265,40 @@ impl Camera {
             self.selected.push(folder);
         }
     }
+    fn plan_tiles(&mut self, visible: Range<usize>) {
+        self.tiles.plan(visible, self.entries.len());
+        self.tiles.pending.retain(|&i| {
+            let entry = &self.entries[i];
+            entry.kind != Kind::Folder
+                && self.thumbnails.to_back(&entry.id).is_none()
+                && !self.decoding.contains(&entry.id)
+        });
+    }
+    fn finish_tile(
+        &mut self,
+        rev: u64,
+        i: usize,
+        id: String,
+        image: Preview,
+        release: impl FnMut(Arc<RenderImage>),
+    ) -> bool {
+        self.decoding.remove(&id);
+        // Repaint only tiles that can be seen. A sort may have
+        // moved an in-flight tile, or a refresh may need a retry.
+        let repaint = self.revision != rev
+            || self.tiles.visible.contains(&i)
+            || self.entries.get(i).is_none_or(|entry| entry.id != id);
+        if self.revision != rev {
+            // A refresh may have skipped the same ID while it was decoding.
+            self.tiles = TileQueue::default();
+        } else {
+            // Keep failures in the same bounded cache until refresh or eviction.
+            // Otherwise every scroll step can start FFmpeg again for a bad file.
+            self.thumbnails.insert(id, image);
+            trim_thumbnails(&mut self.thumbnails, self.tiles.working_set.len(), release);
+        }
+        repaint
+    }
     pub(super) fn pause_warming(&mut self) {
         self.tiles.idle = None;
     }
@@ -431,21 +465,7 @@ impl Shell {
                 let (id, image) = work.await;
                 let _ = this.update(cx, |s, cx| {
                     let c = &mut s.camera;
-                    c.decoding.remove(&id);
-                    // Repaint only tiles that can be seen. A sort may have
-                    // moved an in-flight tile, or a refresh may need a retry.
-                    let repaint = c.revision != rev
-                        || c.tiles.visible.contains(&i)
-                        || c.entries.get(i).is_none_or(|entry| entry.id != id);
-                    if c.revision != rev {
-                        // A refresh may have skipped the same ID while it was decoding.
-                        c.tiles = TileQueue::default();
-                    } else if image.is_some() || repaint {
-                        c.thumbnails.insert(id, image);
-                        trim_thumbnails(&mut c.thumbnails, c.tiles.working_set.len(), |old| {
-                            cx.drop_image(old, None)
-                        });
-                    }
+                    let repaint = c.finish_tile(rev, i, id, image, |old| cx.drop_image(old, None));
                     if s.page == Page::Camera && !c.viewing() {
                         s.load_camera_tiles(cx);
                         if repaint {
@@ -815,13 +835,7 @@ impl Shell {
                             c.pause_warming();
                         }
                         if c.tiles.visible != (start..end) {
-                            c.tiles.plan(start..end, c.entries.len());
-                            c.tiles.pending.retain(|&i| {
-                                let entry = &c.entries[i];
-                                entry.kind != Kind::Folder
-                                    && c.thumbnails.to_back(&entry.id).is_none()
-                                    && !c.decoding.contains(&entry.id)
-                            });
+                            c.plan_tiles(start..end);
                             trim_thumbnails(&mut c.thumbnails, c.tiles.working_set.len(), |old| {
                                 cx.drop_image(old, None)
                             });
@@ -888,6 +902,35 @@ mod tests {
         assert_eq!(queue.working_set, 270..520);
         queue.plan(0..3, 3);
         assert_eq!(queue.working_set, 0..3);
+    }
+
+    #[test]
+    fn camera_prefetch_remembers_failed_tiles_across_overlapping_views() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = super::Library::open(dir.path())?;
+        let mut c = super::Camera::new(&db);
+        c.entries = (0..130)
+            .map(|i| Entry {
+                name: i.to_string(),
+                id: i.to_string(),
+                path: PathBuf::new(),
+                kind: Kind::Video,
+                modified: 1,
+            })
+            .collect();
+        c.plan_tiles(0..20);
+        assert!(c.tiles.pending.contains(&33));
+        assert!(!c.finish_tile(c.revision, 33, "33".into(), None, |_| {}));
+        for row in 1..=6 {
+            let top = row * 5;
+            c.plan_tiles(top..top + 20);
+            assert!(!c.tiles.pending.contains(&33), "retried on row {row}");
+        }
+        // Refresh removes failed entries so newly available files can load.
+        c.thumbnails.retain(|_, image| image.is_some());
+        c.plan_tiles(30..50);
+        assert!(c.tiles.pending.contains(&33));
+        Ok(())
     }
 
     #[test]
