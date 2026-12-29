@@ -573,7 +573,9 @@ pub(super) fn attach(
                 count: count as usize,
                 canceled,
             };
-            let queue = if resource.starts_with("camera/") && resource.ends_with("/thumb") {
+            let queue = if resource.starts_with("camera/")
+                && (resource.ends_with("/thumb") || resource.ends_with("/warm"))
+            {
                 &thumb_send
             } else {
                 &send

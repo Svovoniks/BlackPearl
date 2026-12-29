@@ -59,6 +59,10 @@ Open **My Camera** in the sidebar to browse folders and thumbnails. Use **Sort**
 
 Select a file to view it, or choose **Slideshow** to play the photos and videos in the open folder and all its subfolders. From the top level, **Slideshow** includes every camera folder. To combine albums, choose **Select folders**, check folders and press **Slideshow**. **Add this folder** includes the open folder. Choose **Done** to keep browsing and add more folders elsewhere. The slideshow includes all subfolders of each selected folder and orders the combined files together. Choosing both a parent and its subfolder plays each file once. Use **Clear all** to return to the open folder. Use Refresh after adding files.
 
+The grid loads visible thumbnails first, then prepares nearby rows for scrolling. Drag the scrollbar on the right to jump through a large folder, or click the track to move one page.
+
+Once the nearby rows are ready and the grid has been still for 1.2 seconds, the PC starts saving thumbnails for the rest of the open folder, one file at a time. Scrolling, opening a photo or starting playback pauses this work. Leaving the folder stops it. This pass skips subfolders and stops when the cache is full so it never evicts existing previews.
+
 The desktop and paired TVs share a thumbnail cache on the PC. BlackPearl keeps recent previews in memory and saves lossless photo and video thumbnails in the library’s `camera-thumbnails` folder. The disk cache survives restarts and evicts older previews as it approaches 512 MiB. A changed file size or modification time triggers a new preview on refresh. Removing a camera folder or changing its category clears the shared disk cache. You can also delete `camera-thumbnails` while BlackPearl is closed. Full-size photos stay in their original folders.
 
 BlackPearl generates common JPEG, PNG and WebP previews directly and uses FFmpeg for other previews and full-size photos. Support for phone formats such as HEIC depends on the installed decoder.

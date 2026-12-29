@@ -6,6 +6,7 @@ use std::fs;
 
 mod cache;
 pub(super) use cache::Cache;
+pub(crate) use cache::Warm;
 
 const THUMB_WIDTH: u32 = 420;
 const THUMB_HEIGHT: u32 = 320;
@@ -170,14 +171,18 @@ impl Entry {
     }
 
     fn grid_thumbnail(&self, library: &Library) -> Result<image::RgbaImage> {
-        library.camera_cache.get_or_create(library, self, || {
-            if let Some(photo) = self.thumbnail() {
-                return Ok(photo.into_rgba8());
-            }
-            let mut pixels = self.frame(false)?;
-            swap_red_blue(&mut pixels);
-            Ok(pixels)
-        })
+        library
+            .camera_cache
+            .get_or_create(library, self, || self.make_thumbnail())
+    }
+
+    fn make_thumbnail(&self) -> Result<image::RgbaImage> {
+        if let Some(photo) = self.thumbnail() {
+            return Ok(photo.into_rgba8());
+        }
+        let mut pixels = self.frame(false)?;
+        swap_red_blue(&mut pixels);
+        Ok(pixels)
     }
 
     // Most camera files need neither a child process nor a full-size bitmap.

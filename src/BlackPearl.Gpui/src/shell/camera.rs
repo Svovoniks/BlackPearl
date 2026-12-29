@@ -2,10 +2,12 @@
 mod options;
 mod viewer;
 use super::*;
-use crate::library::camera::{Entry, Kind};
+use crate::library::camera::{Entry, Kind, Warm};
 use crate::theme::keyboard_focus;
 use hashlink::LinkedHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::atomic::AtomicUsize;
 use viewer::Viewer;
 
 const SECONDS: [u64; 7] = [2, 3, 5, 8, 10, 15, 30];
@@ -85,14 +87,108 @@ type Preview = Option<Arc<RenderImage>>;
 // moves it to the back so a scroll or a return visit only replaces cold tiles.
 type Thumbnails = LinkedHashMap<String, Preview>;
 
+const ROW_HEIGHT: f32 = 174.;
+const TILE_WORKERS: usize = 6;
+const PREFETCH_WORKERS: usize = 3;
+
+#[derive(Default)]
+struct TileQueue {
+    visible: Range<usize>,
+    working_set: Range<usize>,
+    up: bool,
+    pending: VecDeque<usize>,
+    offset: Pixels,
+    idle: Option<Task<()>>,
+    next_file: Arc<AtomicUsize>,
+}
+
+impl TileQueue {
+    // Cover two more screens in the direction of travel and one on the
+    // other side. Cap speculative work even on a very large monitor.
+    fn plan(&mut self, visible: Range<usize>, count: usize) {
+        if visible.start != self.visible.start {
+            self.up = visible.start < self.visible.start;
+        }
+        self.idle = None;
+        self.visible = visible.clone();
+        let screen = visible.len().min(30);
+        let (before, after) = if self.up { (2, 1) } else { (1, 2) };
+        let start = visible.start.saturating_sub(before * screen);
+        let end = (visible.end + after * screen).min(count);
+        let above = (start..visible.start).rev();
+        let below = visible.end..end;
+        self.pending.clear();
+        self.pending.extend(visible);
+        if self.up {
+            self.pending.extend(above.chain(below));
+        } else {
+            self.pending.extend(below.chain(above));
+        }
+        self.working_set = start..end;
+    }
+
+    // Dropping the task cancels the timer or stops at the next yield. Only
+    // the current decode can finish after a scroll. Resume at the same file.
+    fn warm_album(&mut self, entries: &Arc<[Entry]>, db: &Library, cx: &Context<Shell>) {
+        if self.idle.is_some()
+            || self.working_set.len() == entries.len()
+            || self.next_file.load(Ordering::Relaxed) >= entries.len()
+        {
+            return;
+        }
+        let cursor = self.next_file.clone();
+        let files = entries.clone();
+        let near = self.working_set.clone();
+        let db = db.clone();
+        let executor = cx.background_executor().clone();
+        self.idle = Some(
+            cx.background_executor()
+                .spawn_with_priority(Priority::Low, async move {
+                    executor.timer(Duration::from_millis(1200)).await;
+                    let first = files.partition_point(|e| e.kind == Kind::Folder);
+                    cursor.fetch_max(first, Ordering::Relaxed);
+                    loop {
+                        let i = cursor.load(Ordering::Relaxed);
+                        let Some(file) = files.get(i) else { break };
+                        if near.contains(&i) {
+                            cursor.fetch_max(near.end, Ordering::Relaxed);
+                            continue;
+                        }
+                        let delay = match file.warm_thumbnail(&db) {
+                            Warm::Stop => {
+                                cursor.store(files.len(), Ordering::Relaxed);
+                                break;
+                            }
+                            Warm::Retry => 100,
+                            Warm::Next => {
+                                cursor.fetch_max(i + 1, Ordering::Relaxed);
+                                15
+                            }
+                        };
+                        executor.timer(Duration::from_millis(delay)).await;
+                    }
+                }),
+        );
+    }
+
+    fn next(&mut self, busy: usize) -> Option<usize> {
+        // Reserve half the workers for a scroll or jump to a new position.
+        if busy >= TILE_WORKERS
+            || (busy >= PREFETCH_WORKERS && !self.visible.contains(self.pending.front()?))
+        {
+            return None;
+        }
+        self.pending.pop_front()
+    }
+}
+
 fn trim_thumbnails(
     thumbnails: &mut Thumbnails,
-    visible: usize,
-    cols: usize,
+    working_set: usize,
     mut release: impl FnMut(Arc<RenderImage>),
 ) {
-    // Allow space for the measurement row and one prefetched row too.
-    while thumbnails.len() > 128.max(visible + 2 * cols) {
+    // A few decodes from the previous viewport may still complete.
+    while thumbnails.len() > 128.max(working_set + TILE_WORKERS) {
         if let Some((_, Some(old))) = thumbnails.pop_front() {
             release(old);
         }
@@ -111,7 +207,7 @@ pub(super) struct Camera {
     menu: Option<options::Menu>,
     thumbnails: Thumbnails,
     decoding: HashSet<String>,
-    pending_tiles: VecDeque<usize>,
+    tiles: TileQueue,
     loading: bool,
     error: bool,
     revision: u64,
@@ -142,7 +238,7 @@ impl Camera {
             menu: None,
             thumbnails: Thumbnails::new(),
             decoding: HashSet::new(),
-            pending_tiles: VecDeque::new(),
+            tiles: TileQueue::default(),
             loading: false,
             error: false,
             revision: 0,
@@ -168,6 +264,43 @@ impl Camera {
         } else {
             self.selected.push(folder);
         }
+    }
+    fn plan_tiles(&mut self, visible: Range<usize>) {
+        self.tiles.plan(visible, self.entries.len());
+        self.tiles.pending.retain(|&i| {
+            let entry = &self.entries[i];
+            entry.kind != Kind::Folder
+                && self.thumbnails.to_back(&entry.id).is_none()
+                && !self.decoding.contains(&entry.id)
+        });
+    }
+    fn finish_tile(
+        &mut self,
+        rev: u64,
+        i: usize,
+        id: String,
+        image: Preview,
+        release: impl FnMut(Arc<RenderImage>),
+    ) -> bool {
+        self.decoding.remove(&id);
+        // Repaint only tiles that can be seen. A sort may have
+        // moved an in-flight tile, or a refresh may need a retry.
+        let repaint = self.revision != rev
+            || self.tiles.visible.contains(&i)
+            || self.entries.get(i).is_none_or(|entry| entry.id != id);
+        if self.revision != rev {
+            // A refresh may have skipped the same ID while it was decoding.
+            self.tiles = TileQueue::default();
+        } else {
+            // Keep failures in the same bounded cache until refresh or eviction.
+            // Otherwise every scroll step can start FFmpeg again for a bad file.
+            self.thumbnails.insert(id, image);
+            trim_thumbnails(&mut self.thumbnails, self.tiles.working_set.len(), release);
+        }
+        repaint
+    }
+    pub(super) fn pause_warming(&mut self) {
+        self.tiles.idle = None;
     }
     pub fn viewing(&self) -> bool {
         self.viewer.is_some()
@@ -204,15 +337,14 @@ impl Shell {
         c.revision += 1;
         let rev = c.revision;
         c.entries = Arc::default();
-        c.pending_tiles.clear();
+        c.tiles = TileQueue::default();
         c.preparing = None;
         c.menu = None;
         c.notice = "";
         c.summary.clear();
         // Retry failed reads on refresh, but reuse any unchanged previews.
         c.thumbnails.retain(|_, image| image.is_some());
-        // A directory with one row never triggers a multi-row viewport pass.
-        trim_thumbnails(&mut c.thumbnails, 0, 0, |old| cx.drop_image(old, None));
+        trim_thumbnails(&mut c.thumbnails, 0, |old| cx.drop_image(old, None));
         c.loading = true;
         c.error = false;
         let db = self.library.clone();
@@ -320,9 +452,7 @@ impl Shell {
     // immediately, always from the latest viewport, without waiting for paint.
     fn load_camera_tiles(&mut self, cx: &mut Context<Self>) {
         let c = &mut self.camera;
-        while c.decoding.len() < 6
-            && let Some(i) = c.pending_tiles.pop_front()
-        {
+        while let Some(i) = c.tiles.next(c.decoding.len()) {
             let entry = c.entries[i].clone();
             c.decoding.insert(entry.id.clone());
             let rev = c.revision;
@@ -335,17 +465,19 @@ impl Shell {
                 let (id, image) = work.await;
                 let _ = this.update(cx, |s, cx| {
                     let c = &mut s.camera;
-                    c.decoding.remove(&id);
-                    if c.revision == rev {
-                        c.thumbnails.insert(id, image);
-                    }
+                    let repaint = c.finish_tile(rev, i, id, image, |old| cx.drop_image(old, None));
                     if s.page == Page::Camera && !c.viewing() {
                         s.load_camera_tiles(cx);
-                        cx.notify();
+                        if repaint {
+                            cx.notify();
+                        }
                     }
                 });
             })
             .detach();
+        }
+        if c.decoding.is_empty() && c.preparing.is_none() && !c.tiles.visible.is_empty() {
+            c.tiles.warm_album(&c.entries, &self.library, cx);
         }
     }
     fn camera_tile(&mut self, i: usize, cols: usize, cx: &mut Context<Self>) -> Div {
@@ -456,6 +588,7 @@ impl Shell {
         let job = cx
             .background_executor()
             .spawn(async move { db.camera_slides(&folders) });
+        c.pause_warming();
         c.preparing = Some(cx.spawn_in(w, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |s, w, cx| {
@@ -686,43 +819,32 @@ impl Shell {
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                     let start = range.start * cols;
                     let end = (range.end * cols).min(s.camera.entries.len());
-                    // UniformList also measures row zero when far down the album.
-                    // Don't let that request jump ahead of the visible photos.
-                    let measuring = range == (0..1)
-                        && s.camera.grid.0.borrow().base_handle.offset().y <= px(-174.);
+                    // UniformList measures row zero separately before laying
+                    // out the real viewport. Never let that probe reset a queue.
+                    let c = &mut s.camera;
+                    let measuring = range == (0..1) && c.entries.len() > cols && {
+                        let grid = c.grid.0.borrow();
+                        grid.last_item_size
+                            .is_none_or(|size| size.item.height > px(ROW_HEIGHT))
+                            || grid.base_handle.offset().y <= px(-ROW_HEIGHT)
+                    };
                     if !measuring {
-                        let viewport = range.len() > 1 || start != 0;
-                        let c = &mut s.camera;
-                        let limit = if viewport {
-                            (end + cols).min(c.entries.len())
-                        } else {
-                            end
-                        };
-                        c.pending_tiles.clear();
-                        for i in start..limit {
-                            let entry = &c.entries[i];
-                            if entry.kind != Kind::Folder
-                                && c.thumbnails.to_back(&entry.id).is_none()
-                                && !c.decoding.contains(&entry.id)
-                            {
-                                c.pending_tiles.push_back(i);
-                            }
+                        let offset = c.grid.0.borrow().base_handle.offset().y;
+                        if c.tiles.offset != offset {
+                            c.tiles.offset = offset;
+                            c.pause_warming();
+                        }
+                        if c.tiles.visible != (start..end) {
+                            c.plan_tiles(start..end);
+                            trim_thumbnails(&mut c.thumbnails, c.tiles.working_set.len(), |old| {
+                                cx.drop_image(old, None)
+                            });
                         }
                         s.load_camera_tiles(cx);
-                        if viewport {
-                            trim_thumbnails(
-                                &mut s.camera.thumbnails,
-                                end.saturating_sub(start),
-                                cols,
-                                |old| {
-                                    cx.drop_image(old, None);
-                                },
-                            );
-                        }
                     }
                     range
                         .map(|r| {
-                            div().w_full().flex().h(px(174.)).children(
+                            div().w_full().flex().h(px(ROW_HEIGHT)).children(
                                 (r * cols..((r + 1) * cols).min(end))
                                     .map(|i| s.camera_tile(i, cols, cx)),
                             )
@@ -738,8 +860,10 @@ impl Shell {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(grid)
-                    .child(crate::scrollbar::slim("camera-scroll", &handle, t)),
+                    // Put the track in the shell margin, clear of the last column.
+                    .mr(px(-24.))
+                    .child(div().h_full().mr(px(24.)).child(grid))
+                    .child(crate::scrollbar::gallery("camera-scroll", &handle, t)),
             );
         }
         if let Some(menu) = &c.menu {
@@ -753,6 +877,63 @@ impl Shell {
 mod tests {
     use super::{Entry, Kind, PathBuf, Preferences};
     #[test]
+    fn camera_prefetch_follows_scrolling_and_replaces_stale_work() {
+        let mut queue = super::TileQueue::default();
+        queue.plan(0..20, 300);
+        assert_eq!(queue.working_set, 0..60);
+        assert_eq!(queue.next(5), Some(0));
+        assert_eq!(queue.next(6), None);
+        queue.plan(100..120, 300);
+        assert_eq!(
+            queue.pending.drain(..20).collect::<Vec<_>>(),
+            (100..120).collect::<Vec<_>>()
+        );
+        assert_eq!(queue.next(3), None);
+        assert_eq!(queue.next(2), Some(120));
+        queue.plan(80..100, 300);
+        assert_eq!(queue.working_set, 40..120);
+        assert_eq!(queue.pending[20], 79);
+        queue.plan(80..100, 300);
+        assert_eq!(queue.working_set, 40..120);
+        queue.plan(280..300, 300);
+        assert_eq!(queue.working_set, 260..300);
+        assert_eq!(queue.pending[20], 279);
+        queue.plan(300..460, 100000);
+        assert_eq!(queue.working_set, 270..520);
+        queue.plan(0..3, 3);
+        assert_eq!(queue.working_set, 0..3);
+    }
+
+    #[test]
+    fn camera_prefetch_remembers_failed_tiles_across_overlapping_views() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = super::Library::open(dir.path())?;
+        let mut c = super::Camera::new(&db);
+        c.entries = (0..130)
+            .map(|i| Entry {
+                name: i.to_string(),
+                id: i.to_string(),
+                path: PathBuf::new(),
+                kind: Kind::Video,
+                modified: 1,
+            })
+            .collect();
+        c.plan_tiles(0..20);
+        assert!(c.tiles.pending.contains(&33));
+        assert!(!c.finish_tile(c.revision, 33, "33".into(), None, |_| {}));
+        for row in 1..=6 {
+            let top = row * 5;
+            c.plan_tiles(top..top + 20);
+            assert!(!c.tiles.pending.contains(&33), "retried on row {row}");
+        }
+        // Refresh removes failed entries so newly available files can load.
+        c.thumbnails.retain(|_, image| image.is_some());
+        c.plan_tiles(30..50);
+        assert!(c.tiles.pending.contains(&33));
+        Ok(())
+    }
+
+    #[test]
     fn camera_grid_stops_decoding_after_a_large_viewport_is_filled() {
         let mut ready = super::Thumbnails::new();
         let mut decodes = 0;
@@ -764,11 +945,11 @@ mod tests {
                     ready.insert(id, None);
                 }
             }
-            super::trim_thumbnails(&mut ready, 160, 16, |_| {});
+            super::trim_thumbnails(&mut ready, 176, |_| {});
         }
         assert_eq!(decodes, 176);
         ready.to_back("file-0");
-        super::trim_thumbnails(&mut ready, 30, 6, |_| {});
+        super::trim_thumbnails(&mut ready, 42, |_| {});
         assert_eq!(ready.len(), 128);
         assert!(ready.contains_key("file-0"));
         assert!(!ready.contains_key("file-1"));

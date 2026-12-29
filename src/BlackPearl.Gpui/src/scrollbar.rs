@@ -18,6 +18,7 @@ enum Style {
     Standard,
     Rail,
     Slim,
+    Gallery,
 }
 
 pub fn vertical<I: Into<ElementId>>(
@@ -44,6 +45,14 @@ pub fn slim<I: Into<ElementId>>(
     bar(id.into(), handle.clone(), theme, Style::Slim)
 }
 
+pub fn gallery<I: Into<ElementId>>(
+    id: I,
+    handle: &ScrollHandle,
+    theme: Theme,
+) -> impl IntoElement + use<I> {
+    bar(id.into(), handle.clone(), theme, Style::Gallery)
+}
+
 #[derive(Clone, Copy)]
 struct Track {
     viewport: Pixels,
@@ -54,11 +63,21 @@ struct Track {
 }
 
 impl Track {
-    fn new(height: Pixels, viewport: Pixels, max: Pixels, offset: Pixels) -> Option<Self> {
+    fn new(
+        height: Pixels,
+        viewport: Pixels,
+        max: Pixels,
+        offset: Pixels,
+        style: Style,
+    ) -> Option<Self> {
         if max <= px(0.) || viewport <= px(0.) || height <= px(8.) {
             return None;
         }
-        let thumb = (height * (viewport / (viewport + max))).max(px(8.));
+        let minimum = match style {
+            Style::Gallery => px(38.).min(height * 0.5).max(px(8.)),
+            _ => px(8.),
+        };
+        let thumb = (height * (viewport / (viewport + max))).max(minimum);
         let travel = height - thumb;
         let start = travel * (-offset / max).clamp(0., 1.);
         Some(Self {
@@ -93,6 +112,7 @@ fn bar(id: ElementId, handle: ScrollHandle, theme: Theme, style: Style) -> impl 
         Style::Standard => WIDTH,
         Style::Rail => 12.,
         Style::Slim => 10.,
+        Style::Gallery => 20.,
     };
     canvas(
         move |bounds, window, _| {
@@ -101,6 +121,7 @@ fn bar(id: ElementId, handle: ScrollHandle, theme: Theme, style: Style) -> impl 
                 handle.bounds().size.height,
                 handle.max_offset().y,
                 handle.offset().y,
+                style,
             )?;
             // Keep the grabbed fraction across a resize, including a change in thumb length.
             let grab = window.with_global_id(id, |id, window| {
@@ -120,6 +141,25 @@ fn bar(id: ElementId, handle: ScrollHandle, theme: Theme, style: Style) -> impl 
             let hovered = hit.is_hovered(window) && track.contains(window.mouse_position().y - top);
             let active = grab.get().is_some();
             let (inset, grip, color) = match style {
+                Style::Gallery => {
+                    let track = Bounds::new(
+                        point(bounds.left() + px(6.), top),
+                        size(px(8.), bounds.size.height),
+                    );
+                    window.paint_quad(
+                        fill(window.pixel_snap_bounds(track), theme.muted.opacity(0.15))
+                            .corner_radii(px(4.)),
+                    );
+                    (
+                        0.,
+                        if hovered || active { 12. } else { 8. },
+                        if hovered || active {
+                            theme.accent
+                        } else {
+                            theme.muted.opacity(0.85)
+                        },
+                    )
+                }
                 Style::Slim => (
                     2.,
                     if hovered || active { 6. } else { 4. },
@@ -257,20 +297,28 @@ mod tests {
 
     #[test]
     fn no_thumb_or_hitbox_for_empty_or_fitting_views() {
-        assert!(Track::new(px(0.), px(0.), px(40.), px(0.)).is_none());
-        assert!(Track::new(px(500.), px(500.), px(0.), px(-240.)).is_none());
+        assert!(Track::new(px(0.), px(0.), px(40.), px(0.), Style::Slim).is_none());
+        assert!(Track::new(px(500.), px(500.), px(0.), px(-240.), Style::Gallery).is_none());
+    }
+
+    #[test]
+    fn gallery_grip_stays_draggable_in_large_albums() {
+        let track = Track::new(px(500.), px(500.), px(1_000_000.), px(0.), Style::Gallery).unwrap();
+        assert_eq!(track.thumb, px(38.));
+        assert_eq!(track.drag(px(481.), 0.5), -track.max);
+        assert_eq!(track.drag(px(19.), 0.5), px(0.));
     }
 
     #[test]
     fn proportional_thumb_pages_and_clamps_in_both_directions() {
-        let track = Track::new(px(600.), px(600.), px(600.), px(-300.)).unwrap();
+        let track = Track::new(px(600.), px(600.), px(600.), px(-300.), Style::Standard).unwrap();
         assert_eq!(track.thumb, px(300.));
         assert!(track.contains(px(150.)));
         assert!(track.contains(px(449.)));
         assert!(!track.contains(px(450.)));
         assert_eq!(track.page(px(100.), px(-300.)), px(0.));
         assert_eq!(track.page(px(500.), px(-300.)), px(-600.));
-        let long = Track::new(px(200.), px(200.), px(800.), px(-400.)).unwrap();
+        let long = Track::new(px(200.), px(200.), px(800.), px(-400.), Style::Standard).unwrap();
         assert_eq!(long.page(px(20.), px(-400.)), px(-200.));
         assert_eq!(long.page(px(170.), px(-400.)), px(-600.));
     }
@@ -278,7 +326,8 @@ mod tests {
     #[test]
     fn drag_keeps_grab_point_and_reaches_both_ends_after_resize() {
         for (height, max) in [(500., 1500.), (250., 1750.), (80., 100_000.)] {
-            let track = Track::new(px(height), px(height), px(max), px(-max / 2.)).unwrap();
+            let track =
+                Track::new(px(height), px(height), px(max), px(-max / 2.), Style::Rail).unwrap();
             assert!(track.thumb >= px(8.));
             let grab = 0.75;
             let initial = track.start + track.thumb * grab;

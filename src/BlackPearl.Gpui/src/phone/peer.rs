@@ -386,6 +386,7 @@ impl Session {
                     json!("tv-stream-v1"),
                     json!("camera-v1"),
                     json!("camera-folders-v1"),
+                    json!("camera-warm-v1"),
                 ]);
             }
             if self.host.background {
