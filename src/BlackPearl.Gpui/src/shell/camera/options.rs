@@ -10,11 +10,14 @@ pub(super) struct Menu {
 
 const LABELS: [&str; 5] = ["Photos", "Transition", "Order", "Repeat", "Video sound"];
 
+const SORT: usize = LABELS.len();
+
 fn values(field: usize) -> Vec<String> {
     match field {
         0 => return SECONDS.iter().map(|s| format!("{s} s")).collect(),
         1 => TRANSITIONS.as_slice(),
         2 => ORDERS.as_slice(),
+        SORT => GRID_SORTS.as_slice(),
         _ => &["Off", "On"],
     }
     .iter()
@@ -38,6 +41,7 @@ impl Preferences {
             self.order,
             self.repeat as usize,
             (!self.muted) as usize,
+            self.grid_sort,
         ][field]
     }
 }
@@ -53,6 +57,18 @@ impl Shell {
             1 => p.transition = index,
             2 => p.order = index,
             3 => p.repeat = index == 1,
+            SORT => {
+                if p.grid_sort != index {
+                    let entries = Arc::make_mut(&mut self.camera.entries);
+                    if p.grid_sort != 0 {
+                        crate::library::camera::sort_by_name(entries);
+                    }
+                    p.grid_sort = index;
+                    order_grid(entries, index);
+                    self.camera.pending_tiles.clear();
+                    self.camera.grid = UniformListScrollHandle::new();
+                }
+            }
             _ => p.muted = index == 0,
         }
         // A scan can own the SQLite writer for seconds. Keep one retry
@@ -93,7 +109,7 @@ impl Shell {
         if std::mem::take(&mut self.camera.options_pending)
             && let Err(err) = self.camera.prefs.save(&self.library, true)
         {
-            eprintln!("Could not save slideshow settings: {err}");
+            eprintln!("Could not save camera settings: {err}");
         }
     }
 
@@ -123,41 +139,54 @@ impl Shell {
     }
 
     pub(super) fn camera_options(&self, cx: &Context<Self>) -> Div {
-        let t = self.theme;
         div()
             .flex()
             .flex_wrap()
             .gap(px(6.))
             .mb(px(12.))
             .text_size(px(13.))
-            .children(LABELS.iter().enumerate().map(|(field, label)| {
-                let bounds = Rc::new(Cell::new(Bounds::default()));
-                let target = bounds.clone();
-                let highlight = self.camera.prefs.index(field);
-                let open = self.camera.menu.as_ref().is_some_and(|m| m.field == field);
-                div()
-                    .on_children_prepainted(move |children, _, _| {
-                        if let Some(b) = children.first() {
-                            bounds.set(*b);
-                        }
-                    })
-                    .child(
-                        button(("camera-option", field), t)
-                            .px(px(8.))
-                            .gap(px(5.))
-                            .when(open, |d| d.bg(t.accent_soft))
-                            .child(format!("{label} · {}", values(field)[highlight]))
-                            .child(icon(0xe70d, 10., t.muted))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.camera.menu = (!open).then(|| Menu {
-                                    field,
-                                    highlight,
-                                    bounds: target.get(),
-                                });
-                                cx.notify();
-                            })),
-                    )
-            }))
+            .children(
+                LABELS
+                    .iter()
+                    .enumerate()
+                    .map(|(field, label)| self.camera_picker(field, label, cx)),
+            )
+    }
+
+    pub(super) fn camera_sort(&self, cx: &Context<Self>) -> Div {
+        self.camera_picker(SORT, "Sort", cx)
+    }
+
+    fn camera_picker(&self, field: usize, label: &str, cx: &Context<Self>) -> Div {
+        let t = self.theme;
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let target = bounds.clone();
+        let highlight = self.camera.prefs.index(field);
+        let open = self.camera.menu.as_ref().is_some_and(|m| m.field == field);
+        div()
+            .flex_none()
+            .text_size(px(13.))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first() {
+                    bounds.set(*b);
+                }
+            })
+            .child(
+                button(("camera-option", field), t)
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .when(open, |d| d.bg(t.accent_soft))
+                    .child(format!("{label} · {}", values(field)[highlight]))
+                    .child(icon(0xe70d, 10., t.muted))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.camera.menu = (!open).then(|| Menu {
+                            field,
+                            highlight,
+                            bounds: target.get(),
+                        });
+                        cx.notify();
+                    })),
+            )
     }
 
     pub(super) fn camera_dropdown(
@@ -225,9 +254,13 @@ mod tests {
         writer.commit()?;
         prefs.save(&library, false)?;
         assert_eq!(Camera::new(&library).prefs.duration, 5);
+        prefs.grid_sort = 5;
         prefs.duration = 2;
         prefs.save(&library, true)?;
-        assert_eq!(Camera::new(&library).prefs.duration, 2);
+        let restored = Camera::new(&library).prefs;
+        assert_eq!(restored.duration, 2);
+        assert_eq!(restored.grid_sort, 5);
+        assert_eq!(restored.order, 0);
         Ok(())
     }
 }

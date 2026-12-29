@@ -4,6 +4,12 @@ use super::*;
 use scan::Plan;
 use std::fs;
 
+mod cache;
+pub(super) use cache::Cache;
+
+const THUMB_WIDTH: u32 = 420;
+const THUMB_HEIGHT: u32 = 320;
+
 #[derive(Debug, Default)]
 pub(crate) struct Folders(Vec<LibraryFolder>);
 
@@ -78,13 +84,14 @@ fn file_kind(path: &Path) -> Option<Kind> {
 }
 
 impl Entry {
-    fn new(path: PathBuf, kind: Kind, modified: i64) -> Self {
+    fn new(path: PathBuf, kind: Kind, meta: Option<&fs::Metadata>) -> Self {
         let name = path
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let id = format!("cam-{}", hash(&format!("{}:{modified}", path.display())));
+        let modified = meta.map(modified).unwrap_or(0);
+        let id = entry_id(&path, meta);
         Self {
             path,
             name,
@@ -96,14 +103,18 @@ impl Entry {
 
     pub(super) fn opened(library: &Library, path: PathBuf, plan: &Plan) -> Result<Self> {
         let kind = file_kind(&path).context("Unsupported camera file")?;
-        let stamp = modified(&fs::metadata(&path)?);
-        let entry = Self::new(path, kind, stamp);
+        let meta = fs::metadata(&path)?;
+        let entry = Self::new(path, kind, Some(&meta));
         entry.validate_in(library, plan)?;
         Ok(entry)
     }
 
     pub fn parent(&self) -> Option<Self> {
-        Some(Self::new(self.path.parent()?.to_owned(), Kind::Folder, 0))
+        Some(Self::new(
+            self.path.parent()?.to_owned(),
+            Kind::Folder,
+            None,
+        ))
     }
 
     pub fn validate(&self, library: &Library) -> Result<()> {
@@ -128,7 +139,7 @@ impl Entry {
             ensure!(!link(&meta), "Linked folders are skipped");
             if path == self.path && self.kind != Kind::Folder {
                 ensure!(
-                    meta.is_file() && modified(&meta) == self.modified,
+                    meta.is_file() && entry_id(path, Some(&meta)) == self.id,
                     "File changed"
                 );
             } else {
@@ -146,17 +157,104 @@ impl Entry {
         anyhow::bail!("Folder unavailable")
     }
 
-    pub fn picture(&self, full: bool) -> Result<Vec<u8>> {
+    pub fn picture(&self, library: &Library, full: bool) -> Result<Vec<u8>> {
         // The TV reads compressed JPEGs over the network.
-        self.render(
-            full,
-            &["-q:v", if full { "2" } else { "5" }, "-c:v", "mjpeg"],
-        )
+        if full {
+            return self.render(true, &["-q:v", "2", "-c:v", "mjpeg"]);
+        }
+        let photo = self.grid_thumbnail(library)?;
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 72)
+            .encode_image(&image::DynamicImage::ImageRgba8(photo).into_rgb8())?;
+        Ok(bytes)
     }
 
-    /// GPUI uses BGRA. Ask FFmpeg for those bytes directly, keeping its
-    /// orientation and scaling without a lossy JPEG round trip.
-    pub fn desktop_picture(&self, full: bool) -> Result<image::RgbaImage> {
+    fn grid_thumbnail(&self, library: &Library) -> Result<image::RgbaImage> {
+        library.camera_cache.get_or_create(library, self, || {
+            if let Some(photo) = self.thumbnail() {
+                return Ok(photo.into_rgba8());
+            }
+            let mut pixels = self.frame(false)?;
+            swap_red_blue(&mut pixels);
+            Ok(pixels)
+        })
+    }
+
+    // Most camera files need neither a child process nor a full-size bitmap.
+    // Keep FFmpeg for video, unusual encodings and the full-size viewer.
+    fn thumbnail(&self) -> Option<image::DynamicImage> {
+        use image::{DynamicImage, ImageDecoder, ImageFormat, metadata::Orientation};
+        use jpeg_decoder::PixelFormat;
+
+        if self.kind != Kind::Photo {
+            return None;
+        }
+        let format = ImageFormat::from_path(&self.path).ok()?;
+        let (mut photo, orientation) = match format {
+            ImageFormat::Jpeg => {
+                let mut decoder = jpeg_decoder::Decoder::new(std::io::BufReader::new(
+                    fs::File::open(&self.path).ok()?,
+                ));
+                decoder.read_info().ok()?;
+                let info = decoder.info()?;
+                // Progressive JPEGs can require full-resolution coefficient buffers.
+                if u32::from(info.width) * u32::from(info.height) > 24_000_000
+                    || !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+                {
+                    return None;
+                }
+                // A rotation may swap the long axis. Leave enough samples for either.
+                let edge = THUMB_WIDTH.max(THUMB_HEIGHT) as u16;
+                let (w, h) = decoder.scale(edge, edge).ok()?;
+                let pixels = decoder.decode().ok()?;
+                let photo = if info.pixel_format == PixelFormat::L8 {
+                    DynamicImage::ImageLuma8(image::GrayImage::from_raw(
+                        w.into(),
+                        h.into(),
+                        pixels,
+                    )?)
+                } else {
+                    DynamicImage::ImageRgb8(image::RgbImage::from_raw(w.into(), h.into(), pixels)?)
+                };
+                (
+                    photo,
+                    decoder.exif_data().and_then(Orientation::from_exif_chunk),
+                )
+            }
+            ImageFormat::Png | ImageFormat::WebP => {
+                let mut decoder = image::ImageReader::open(&self.path)
+                    .ok()?
+                    .into_decoder()
+                    .ok()?;
+                if decoder.total_bytes() > 48 * 1024 * 1024 {
+                    return None;
+                }
+                let orientation = decoder.orientation().ok();
+                (DynamicImage::from_decoder(decoder).ok()?, orientation)
+            }
+            _ => return None,
+        };
+        if let Some(orientation) = orientation {
+            photo.apply_orientation(orientation);
+        }
+        if photo.width() > THUMB_WIDTH || photo.height() > THUMB_HEIGHT {
+            photo = photo.thumbnail(THUMB_WIDTH, THUMB_HEIGHT);
+        }
+        Some(photo)
+    }
+
+    /// GPUI uses BGRA. Avoid a lossy JPEG round trip.
+    pub fn desktop_picture(&self, library: &Library, full: bool) -> Result<image::RgbaImage> {
+        if full {
+            return self.frame(true);
+        }
+        self.validate(library)?;
+        let mut pixels = self.grid_thumbnail(library)?;
+        swap_red_blue(&mut pixels);
+        Ok(pixels)
+    }
+
+    fn frame(&self, full: bool) -> Result<image::RgbaImage> {
         let mut data = self.render(full, &["-c:v", "targa", "-rle", "0", "-pix_fmt", "bgra"])?;
         // FFmpeg's uncompressed, top-left TGA carries the scaled frame size
         // in its 18-byte header. Only accept this exact output format.
@@ -178,7 +276,11 @@ impl Entry {
 
     fn render(&self, full: bool, encoding: &[&str]) -> Result<Vec<u8>> {
         ensure!(self.kind != Kind::Folder, "Choose a file");
-        let (w, h) = if full { (3840, 2160) } else { (420, 320) };
+        let (w, h) = if full {
+            (3840, 2160)
+        } else {
+            (THUMB_WIDTH, THUMB_HEIGHT)
+        };
         let output = crate::media_tools::command("ffmpeg")
             .args([
                 "-nostdin",
@@ -214,6 +316,20 @@ impl Entry {
     }
 }
 
+fn swap_red_blue(pixels: &mut image::RgbaImage) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+fn entry_id(path: &Path, meta: Option<&fs::Metadata>) -> String {
+    let key = match meta {
+        Some(m) => format!("{}:{}:{}", path.display(), modified(m), m.len()),
+        None => format!("{}:0", path.display()),
+    };
+    format!("cam-{}", hash(&key))
+}
+
 fn modified(meta: &fs::Metadata) -> i64 {
     meta.modified().ok().map(scan::ticks).unwrap_or(0)
 }
@@ -238,10 +354,10 @@ impl Library {
             plan.folders
                 .iter()
                 .filter(|f| f.camera() && !plan.excluded(Path::new(&f.path)))
-                .map(|f| Entry::new(PathBuf::from(&f.path), Kind::Folder, 0))
+                .map(|f| Entry::new(PathBuf::from(&f.path), Kind::Folder, None))
                 .collect()
         };
-        sort(&mut entries);
+        sort_by_name(&mut entries);
         Ok(entries)
     }
 
@@ -277,11 +393,7 @@ impl Library {
             entries.push(Entry::new(
                 path,
                 kind,
-                if kind == Kind::Folder {
-                    0
-                } else {
-                    modified(&meta)
-                },
+                (kind != Kind::Folder).then_some(&meta),
             ));
         }
         Ok(entries)
@@ -321,12 +433,12 @@ impl Library {
         if !opened && let Some(error) = failure {
             return Err(error);
         }
-        sort(&mut files);
+        sort_by_name(&mut files);
         Ok(files)
     }
 }
 
-fn sort(entries: &mut [Entry]) {
+pub(crate) fn sort_by_name(entries: &mut [Entry]) {
     entries.sort_by_cached_key(|e| {
         (
             e.kind != Kind::Folder,

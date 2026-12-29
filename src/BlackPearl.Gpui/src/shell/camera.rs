@@ -4,12 +4,40 @@ mod viewer;
 use super::*;
 use crate::library::camera::{Entry, Kind};
 use crate::theme::keyboard_focus;
-use std::collections::{HashMap, HashSet};
+use hashlink::LinkedHashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use viewer::Viewer;
 
 const SECONDS: [u64; 7] = [2, 3, 5, 8, 10, 15, 30];
 const TRANSITIONS: [&str; 3] = ["Fade", "Slide", "Cut"];
 const ORDERS: [&str; 4] = ["Name", "Oldest first", "Newest first", "Shuffle"];
+
+const GRID_SORTS: [&str; 6] = [
+    "Name A–Z",
+    "Name Z–A",
+    "Newest first",
+    "Oldest first",
+    "Photos first",
+    "Videos first",
+];
+
+// The library supplies folders and then files, each already in name order.
+// Stable sorts keep that order for equal timestamps and within each type.
+fn order_grid(entries: &mut [Entry], sort: usize) {
+    let split = entries.partition_point(|e| e.kind == Kind::Folder);
+    let (folders, files) = entries.split_at_mut(split);
+    match sort {
+        1 => {
+            folders.reverse();
+            files.reverse();
+        }
+        2 => files.sort_by_key(|e| std::cmp::Reverse(e.modified)),
+        3 => files.sort_by_key(|e| e.modified),
+        4 => files.sort_by_key(|e| e.kind == Kind::Video),
+        5 => files.sort_by_key(|e| e.kind == Kind::Photo),
+        _ => {}
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -17,6 +45,7 @@ struct Preferences {
     duration: usize,
     transition: usize,
     order: usize,
+    grid_sort: usize,
     repeat: bool,
     muted: bool,
 }
@@ -26,6 +55,7 @@ impl Default for Preferences {
             duration: 2,
             transition: 0,
             order: 0,
+            grid_sort: 0,
             repeat: false,
             muted: false,
         }
@@ -51,27 +81,21 @@ impl Preferences {
 }
 type Preview = Option<Arc<RenderImage>>;
 
-fn retain_thumbnails(
-    thumbnails: &mut HashMap<usize, Preview>,
-    visible: std::ops::Range<usize>,
+// Keys include the path, size and modification time. Touching a visible tile
+// moves it to the back so a scroll or a return visit only replaces cold tiles.
+type Thumbnails = LinkedHashMap<String, Preview>;
+
+fn trim_thumbnails(
+    thumbnails: &mut Thumbnails,
+    visible: usize,
     cols: usize,
     mut release: impl FnMut(Arc<RenderImage>),
 ) {
-    // GPUI also requests just the first row to measure the grid. Keep
-    // that row and the real viewport, even when both exceed the usual cap.
-    if visible.start == 0 && visible.end <= cols {
-        return;
-    }
-    if thumbnails.len() > 128.max(visible.len() + cols) {
-        thumbnails.retain(|i, image| {
-            if *i < cols || visible.contains(i) {
-                return true;
-            }
-            if let Some(old) = image.take() {
-                release(old);
-            }
-            false
-        });
+    // Allow space for the measurement row and one prefetched row too.
+    while thumbnails.len() > 128.max(visible + 2 * cols) {
+        if let Some((_, Some(old))) = thumbnails.pop_front() {
+            release(old);
+        }
     }
 }
 
@@ -85,8 +109,9 @@ pub(super) struct Camera {
     notice: &'static str,
     preparing: Option<Task<()>>,
     menu: Option<options::Menu>,
-    thumbnails: HashMap<usize, Preview>,
-    decoding: HashSet<(u64, usize)>,
+    thumbnails: Thumbnails,
+    decoding: HashSet<String>,
+    pending_tiles: VecDeque<usize>,
     loading: bool,
     error: bool,
     revision: u64,
@@ -104,6 +129,7 @@ impl Camera {
         prefs.duration %= SECONDS.len();
         prefs.transition %= TRANSITIONS.len();
         prefs.order %= ORDERS.len();
+        prefs.grid_sort %= GRID_SORTS.len();
         Self {
             enabled: false,
             trail: vec![],
@@ -114,8 +140,9 @@ impl Camera {
             notice: "",
             preparing: None,
             menu: None,
-            thumbnails: HashMap::new(),
+            thumbnails: Thumbnails::new(),
             decoding: HashSet::new(),
+            pending_tiles: VecDeque::new(),
             loading: false,
             error: false,
             revision: 0,
@@ -147,8 +174,8 @@ impl Camera {
     }
 }
 
-fn decode(entry: &Entry, full: bool) -> Preview {
-    let pixels = entry.desktop_picture(full).ok()?;
+fn decode(entry: &Entry, db: &Library, full: bool) -> Preview {
+    let pixels = entry.desktop_picture(db, full).ok()?;
     Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
@@ -177,13 +204,15 @@ impl Shell {
         c.revision += 1;
         let rev = c.revision;
         c.entries = Arc::default();
+        c.pending_tiles.clear();
         c.preparing = None;
         c.menu = None;
         c.notice = "";
         c.summary.clear();
-        for image in c.thumbnails.drain().filter_map(|(_, i)| i) {
-            cx.drop_image(image, None);
-        }
+        // Retry failed reads on refresh, but reuse any unchanged previews.
+        c.thumbnails.retain(|_, image| image.is_some());
+        // A directory with one row never triggers a multi-row viewport pass.
+        trim_thumbnails(&mut c.thumbnails, 0, 0, |old| cx.drop_image(old, None));
         c.loading = true;
         c.error = false;
         let db = self.library.clone();
@@ -200,7 +229,8 @@ impl Shell {
                 }
                 c.loading = false;
                 match result {
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        order_grid(&mut entries, c.prefs.grid_sort);
                         let mut counts = [0usize; 3];
                         for entry in &entries {
                             counts[match entry.kind {
@@ -286,35 +316,39 @@ impl Shell {
             self.start_camera(self.camera.entries.clone(), Some(i), w, cx);
         }
     }
-    fn camera_thumb(&mut self, i: usize, cx: &mut Context<Self>) {
+    // Disk hits can complete much faster than a frame. Refill a free slot
+    // immediately, always from the latest viewport, without waiting for paint.
+    fn load_camera_tiles(&mut self, cx: &mut Context<Self>) {
         let c = &mut self.camera;
-        let rev = c.revision;
-        if c.decoding.len() >= 3
-            || c.thumbnails.contains_key(&i)
-            || c.entries[i].kind == Kind::Folder
-            || !c.decoding.insert((rev, i))
+        while c.decoding.len() < 6
+            && let Some(i) = c.pending_tiles.pop_front()
         {
-            return;
-        }
-        let entry = c.entries[i].clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { decode(&entry, false) });
-        cx.spawn(async move |this, cx| {
-            let image = work.await;
-            let _ = this.update(cx, |s, cx| {
-                let c = &mut s.camera;
-                c.decoding.remove(&(rev, i));
-                if c.revision == rev {
-                    c.thumbnails.insert(i, image);
-                }
-                cx.notify();
+            let entry = c.entries[i].clone();
+            c.decoding.insert(entry.id.clone());
+            let rev = c.revision;
+            let db = self.library.clone();
+            let work = cx.background_executor().spawn(async move {
+                let image = decode(&entry, &db, false);
+                (entry.id, image)
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let (id, image) = work.await;
+                let _ = this.update(cx, |s, cx| {
+                    let c = &mut s.camera;
+                    c.decoding.remove(&id);
+                    if c.revision == rev {
+                        c.thumbnails.insert(id, image);
+                    }
+                    if s.page == Page::Camera && !c.viewing() {
+                        s.load_camera_tiles(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
     fn camera_tile(&mut self, i: usize, cols: usize, cx: &mut Context<Self>) -> Div {
-        self.camera_thumb(i, cx);
         let t = self.theme;
         let entry = &self.camera.entries[i];
         let folder = entry.kind == Kind::Folder;
@@ -330,7 +364,7 @@ impl Shell {
             .justify_center()
             .items_center()
             .bg(if folder { t.accent_soft } else { t.well });
-        if let Some(Some(image)) = self.camera.thumbnails.get(&i) {
+        if let Some(Some(image)) = self.camera.thumbnails.get(&entry.id) {
             cover = cover.child(
                 img(image.clone())
                     .size_full()
@@ -522,15 +556,20 @@ impl Shell {
             return self.camera_viewer(view, w, cx).into_any_element();
         }
         let can_start = !c.selected.is_empty() || !c.entries.is_empty();
+        let width = f32::from(w.viewport_size().width) - 56. - self.rail.width(w);
+        let compact = width < 800.;
+        let toolbar_button =
+            |id: &'static str| button(id, t).when(compact, |b| b.px(px(8.)).gap(px(5.)));
         let mut bar = div()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(8.))
+            .when(compact, |b| b.text_size(px(13.)))
+            .gap(px(if compact { 5. } else { 8. }))
             .mb(px(14.));
         if !c.trail.is_empty() {
             bar = bar.child(
-                button("camera-up", t)
+                toolbar_button("camera-up")
                     .child(icon(0xe72b, 15., t.ink))
                     .child("Back")
                     .on_click(cx.listener(|s, _, _, cx| s.camera_up(cx))),
@@ -540,7 +579,7 @@ impl Shell {
             .trail
             .iter()
             .rev()
-            .take(2)
+            .take(if compact { 1 } else { 2 })
             .rev()
             .map(|(e, _)| e.name.as_str())
             .collect::<Vec<_>>()
@@ -551,6 +590,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(!compact, |d| d.text_ellipsis_start())
                     .text_color(t.muted)
                     .child(if path.is_empty() {
                         "Camera folders".into()
@@ -558,13 +598,14 @@ impl Shell {
                         path
                     }),
             )
+            .child(self.camera_sort(cx))
             .child(
-                button("camera-refresh", t)
+                toolbar_button("camera-refresh")
                     .child(icon(0xe72c, 15., t.ink))
                     .on_click(cx.listener(|s, _, _, cx| s.load_camera(cx))),
             )
             .child(
-                button("camera-select", t)
+                toolbar_button("camera-select")
                     .child(if c.selecting {
                         "Done"
                     } else {
@@ -577,15 +618,13 @@ impl Shell {
                     })),
             )
             .child(
-                button("camera-settings", t)
+                toolbar_button("camera-settings")
                     .child(icon(0xe713, 15., t.ink))
-                    .child(
-                        if f32::from(w.viewport_size().width) - self.rail.width(w) < 690. {
-                            "Settings"
-                        } else {
-                            "Slideshow settings"
-                        },
-                    )
+                    .child(if compact {
+                        "Settings"
+                    } else {
+                        "Slideshow settings"
+                    })
                     .when(c.settings, |d| d.bg(t.accent_soft))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.camera.settings = !s.camera.settings;
@@ -594,7 +633,7 @@ impl Shell {
             )
             .when(can_start, |d| {
                 d.child(
-                    button("camera-start", t)
+                    toolbar_button("camera-start")
                         .bg(t.accent)
                         .text_color(t.accent_ink)
                         .child(icon(0xe768, 14., t.accent_ink))
@@ -640,7 +679,6 @@ impl Shell {
                     .child(message),
             );
         } else {
-            let width = f32::from(w.viewport_size().width) - 56. - self.rail.width(w);
             let cols = ((width / 178.).floor() as usize).max(1);
             let grid = uniform_list(
                 "camera-grid",
@@ -648,9 +686,40 @@ impl Shell {
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                     let start = range.start * cols;
                     let end = (range.end * cols).min(s.camera.entries.len());
-                    retain_thumbnails(&mut s.camera.thumbnails, start..end, cols, |old| {
-                        cx.drop_image(old, None);
-                    });
+                    // UniformList also measures row zero when far down the album.
+                    // Don't let that request jump ahead of the visible photos.
+                    let measuring = range == (0..1)
+                        && s.camera.grid.0.borrow().base_handle.offset().y <= px(-174.);
+                    if !measuring {
+                        let viewport = range.len() > 1 || start != 0;
+                        let c = &mut s.camera;
+                        let limit = if viewport {
+                            (end + cols).min(c.entries.len())
+                        } else {
+                            end
+                        };
+                        c.pending_tiles.clear();
+                        for i in start..limit {
+                            let entry = &c.entries[i];
+                            if entry.kind != Kind::Folder
+                                && c.thumbnails.to_back(&entry.id).is_none()
+                                && !c.decoding.contains(&entry.id)
+                            {
+                                c.pending_tiles.push_back(i);
+                            }
+                        }
+                        s.load_camera_tiles(cx);
+                        if viewport {
+                            trim_thumbnails(
+                                &mut s.camera.thumbnails,
+                                end.saturating_sub(start),
+                                cols,
+                                |old| {
+                                    cx.drop_image(old, None);
+                                },
+                            );
+                        }
+                    }
                     range
                         .map(|r| {
                             div().w_full().flex().h(px(174.)).children(
@@ -685,21 +754,60 @@ mod tests {
     use super::{Entry, Kind, PathBuf, Preferences};
     #[test]
     fn camera_grid_stops_decoding_after_a_large_viewport_is_filled() {
-        let mut ready = super::HashMap::new();
+        let mut ready = super::Thumbnails::new();
         let mut decodes = 0;
         for _ in 0..100 {
-            // UniformList measures the first row before rendering the viewport.
-            for visible in [0..16, 32..192] {
-                super::retain_thumbnails(&mut ready, visible.clone(), 16, |_| {});
-                for i in visible {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = ready.entry(i) {
-                        decodes += 1;
-                        slot.insert(None);
-                    }
+            for i in 0..176 {
+                let id = format!("file-{i}");
+                if ready.to_back(&id).is_none() {
+                    decodes += 1;
+                    ready.insert(id, None);
                 }
             }
+            super::trim_thumbnails(&mut ready, 160, 16, |_| {});
         }
         assert_eq!(decodes, 176);
+        ready.to_back("file-0");
+        super::trim_thumbnails(&mut ready, 30, 6, |_| {});
+        assert_eq!(ready.len(), 128);
+        assert!(ready.contains_key("file-0"));
+        assert!(!ready.contains_key("file-1"));
+    }
+
+    #[test]
+    fn grid_orders_keep_folders_first_and_break_ties_by_name() {
+        use Kind::*;
+        let mut entries = [
+            ("A", Folder, 0),
+            ("B", Folder, 0),
+            ("C", Video, 1),
+            ("D", Photo, 2),
+            ("E", Photo, 1),
+            ("F", Video, 3),
+        ]
+        .map(|(name, kind, modified)| Entry {
+            name: name.into(),
+            id: name.into(),
+            path: PathBuf::new(),
+            kind,
+            modified,
+        });
+        for (sort, expected) in [
+            (1, "BAFEDC"),
+            (2, "ABFDCE"),
+            (3, "ABCEDF"),
+            (4, "ABDECF"),
+            (5, "ABCFDE"),
+            (0, "ABCDEF"),
+        ] {
+            crate::library::camera::sort_by_name(&mut entries);
+            super::order_grid(&mut entries, sort);
+            assert_eq!(
+                entries.iter().map(|e| e.name.as_str()).collect::<String>(),
+                expected
+            );
+            assert_eq!(Preferences::default().sequence(&entries), [2, 3, 4, 5]);
+        }
     }
 
     #[test]

@@ -499,6 +499,7 @@ impl Library {
         let library = Self {
             root: std::path::absolute(root)?,
             camera_folders: tokio::sync::watch::Sender::new(camera::Folders::default()),
+            camera_cache: Default::default(),
             retention_checked: Default::default(),
             tmdb_relay: Default::default(),
         };
@@ -597,6 +598,9 @@ impl Library {
         if changed {
             self.camera_folders
                 .send_replace(camera::Folders::new(folders.to_vec()));
+            if previous.iter().any(|f| f.camera() && !folders.contains(f)) {
+                self.camera_cache.clear(&self.root);
+            }
         }
         Ok(changed)
     }
