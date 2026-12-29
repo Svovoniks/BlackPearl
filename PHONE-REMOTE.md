@@ -541,7 +541,7 @@ a 24-byte little-endian header:
 
 A read that can't be answered gets a text `{"type":"read-error","id":<u32>,"code":"busy|gone|invalid|failed","message":"…"}`.
 `busy` means not ready yet (a piece still converting): ask again shortly. Each media channel queues up to 64 ordinary
-reads. TV requests for `camera/<id>/thumb` use a separate queue of 32 with up to four reads in progress.
+reads. TV requests for `camera/<id>/thumb` and `camera/<id>/warm` share a separate queue of 32 with up to four reads in progress.
 The PC answers `busy` when the corresponding queue is full.
 
 ### Media links
@@ -754,6 +754,8 @@ A TV receiving `camera-v1` in the welcome can send `camera` with an optional `fo
 With `camera-folders-v1`, include `keep` with the chosen folder IDs when changing directories. The host retains only selections from the current listing, its ancestors and the previous selection. A `camera` request with `folders` instead of `folder` returns a separate paged slideshow snapshot, sorted by filename across the requested directories and all their visible descendants. Overlapping selections visit each directory once. With no explicit selection, send the open directory ID or all camera root IDs at the top level. Repeat the same list of IDs on each page. This leaves the browsing snapshot intact. Opening a new directory resets the slideshow snapshot.
 
 For this TV's current listing or slideshow, read `camera/<id>/thumb` for a preview or `camera/<id>/photo` for a display JPEG. The TV may request `prepare-stream` for an upcoming camera video. Playback still requires `watch`, which rechecks the listing and file and can promote the prepared stream. Camera items have no saved progress. The PC checks folder ownership and exclusions again before opening the file. Phones and room guests do not receive the camera catalog.
+
+With `camera-warm-v1`, a TV can read `camera/<id>/warm` at offset zero to fill the PC's thumbnail cache. Only files in that TV's current directory listing are eligible. The reply is a single byte. A value of 1 means advance to the next file, including when the file was already cached or could not be decoded. A value of 2 means the shared idle worker is busy and the TV can retry later. A value of 0 stops the pass, for example when the cache is full. Request one file at a time after nearby thumbnails have loaded and the grid has been idle for 1.2 seconds. Cancel on scroll or when leaving the grid.
 
 ### Optional TV stream preparation
 

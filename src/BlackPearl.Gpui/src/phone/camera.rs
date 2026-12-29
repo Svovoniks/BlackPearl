@@ -1,6 +1,6 @@
 //! Per-TV directory and playlist snapshots. TV messages carry only IDs.
 use super::*;
-use crate::library::camera::{Entry, Kind};
+use crate::library::camera::{Entry, Kind, Warm};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
@@ -184,6 +184,23 @@ impl Cameras {
         count: usize,
     ) -> Option<(u64, Vec<u8>)> {
         let (id, size) = request.split_once('/')?;
+        if size == "warm" {
+            // Only the open directory is eligible, never a recursive
+            // slideshow snapshot. Release the session lock before disk I/O.
+            if offset != 0 || count == 0 {
+                return None;
+            }
+            let entry = self.0.lock().unwrap().get(device)?.current.get(id)?.clone();
+            if entry.kind == Kind::Folder {
+                return None;
+            }
+            let status = match entry.warm_thumbnail(db) {
+                Warm::Stop => 0,
+                Warm::Next => 1,
+                Warm::Retry => 2,
+            };
+            return Some((1, vec![status]));
+        }
         let entry = self.entry(device, id)?;
         let full = match size {
             "photo" if entry.kind == Kind::Photo => true,
@@ -239,6 +256,40 @@ impl Cameras {
 mod tests {
     use super::*;
     use crate::library::LibraryFolder;
+
+    #[test]
+    fn camera_warm_only_accepts_current_tv_files_and_returns_one_byte() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Library::open(&temp.path().join("profile"))?;
+        let album = temp.path().join("Album");
+        std::fs::create_dir(&album)?;
+        image::RgbImage::new(60, 40).save(album.join("sample.png"))?;
+        db.set_folders(&[LibraryFolder {
+            path: album.to_string_lossy().into_owned(),
+            kind: "Camera".into(),
+        }])?;
+        let cameras = Cameras::default();
+        let roots = cameras.browse(&db, "tv", &json!({}))?;
+        let folder = roots["entries"][0]["id"].as_str().unwrap();
+        let warm = |id: &str| cameras.read(&db, "tv", &format!("{id}/warm"), 0, 262144);
+        assert!(warm(folder).is_none());
+        let slides = cameras.browse(&db, "tv", &json!({"folders":[folder]}))?;
+        let id = slides["entries"][0]["id"].as_str().unwrap();
+        assert!(warm(id).is_none());
+        cameras.browse(&db, "tv", &json!({"folder": folder}))?;
+        let key = format!("{id}/warm");
+        assert!(cameras.read(&db, "other", &key, 0, 1).is_none());
+        assert!(cameras.read(&db, "tv", &key, 1, 1).is_none());
+        assert_eq!(warm(id), Some((1, vec![1])));
+        assert!(cameras.0.lock().unwrap()["tv"].thumbnails.is_empty());
+        assert_eq!(
+            std::fs::read_dir(temp.path().join("profile/camera-thumbnails"))?.count(),
+            1
+        );
+        cameras.browse(&db, "tv", &json!({}))?;
+        assert!(warm(id).is_none());
+        Ok(())
+    }
 
     #[test]
     fn camera_cached_thumbnails_still_require_current_files_and_folder_access() -> Result<()> {

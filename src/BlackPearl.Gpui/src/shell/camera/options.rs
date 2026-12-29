@@ -59,13 +59,13 @@ impl Shell {
             3 => p.repeat = index == 1,
             SORT => {
                 if p.grid_sort != index {
+                    self.camera.tiles = TileQueue::default();
                     let entries = Arc::make_mut(&mut self.camera.entries);
                     if p.grid_sort != 0 {
                         crate::library::camera::sort_by_name(entries);
                     }
                     p.grid_sort = index;
                     order_grid(entries, index);
-                    self.camera.pending_tiles.clear();
                     self.camera.grid = UniformListScrollHandle::new();
                 }
             }

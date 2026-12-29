@@ -1,5 +1,5 @@
 //! One lossless grid thumbnail per file, shared by the desktop and TV host.
-//! Only accessed on thumbnail workers, after the live entry has been validated.
+//! Workers validate the live entry before decoding or serving any pixels.
 use super::*;
 use image::RgbaImage;
 use std::{
@@ -18,7 +18,66 @@ const MAX_BYTES: u64 = (THUMB_WIDTH * THUMB_HEIGHT * 5) as u64 + 22 + 32;
 // A conservative byte count, shared across Library clones. No directory walk
 // at startup or on a hit. Only the first write and a full cache need a sweep.
 #[derive(Debug, Default)]
-pub(in crate::library) struct Cache(Mutex<Option<u64>>);
+pub(in crate::library) struct Cache {
+    used: Mutex<Option<u64>>,
+    // One idle decode across all windows and paired TVs. Interactive reads
+    // never acquire this lock.
+    warming: Mutex<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Warm {
+    Next,
+    Retry,
+    Stop,
+}
+
+impl Entry {
+    /// Fill only the shared disk cache. Leave decoded images, the TV JPEG
+    /// cache and the eviction order of existing files alone.
+    pub(crate) fn warm_thumbnail(&self, library: &Library) -> Warm {
+        if self.kind == Kind::Folder || self.modified == 0 {
+            return Warm::Next;
+        }
+        let cache = &library.camera_cache;
+        let Ok(_worker) = cache.warming.try_lock() else {
+            return Warm::Retry;
+        };
+        let dir = library.root.join(DIRECTORY);
+        let path = dir.join(format!("v1-{}.qoi", hash(&self.id)));
+        // An existing preview will be verified and repaired on the next
+        // real read. Avoid reading every cached file on each album visit.
+        if is_directory(&dir) && fs::symlink_metadata(&path).is_ok() {
+            return Warm::Next;
+        }
+        if cache
+            .used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|used| used + MIN_CHARGE > LIMIT)
+        {
+            return Warm::Stop;
+        }
+        if self.validate(library).is_err() {
+            return Warm::Next;
+        }
+        let Ok(image) = self.make_thumbnail() else {
+            return Warm::Next;
+        };
+        let Ok(data) = qoi::encode_to_vec(image.as_raw(), image.width(), image.height()) else {
+            return Warm::Next;
+        };
+        if cache
+            .store(library, self, &dir, &path, &data, true)
+            .is_err()
+        {
+            // No space, read-only profile, or the root was removed. Don't
+            // spend the remainder of this visit decoding unusable previews.
+            return Warm::Stop;
+        }
+        Warm::Next
+    }
+}
 
 impl Cache {
     pub(super) fn get_or_create(
@@ -42,7 +101,7 @@ impl Cache {
         // damaged thumbnail or full disk must never cost the user a tile.
         let image = make()?;
         if let Ok(data) = qoi::encode_to_vec(image.as_raw(), image.width(), image.height()) {
-            let _ = self.store(library, entry, &dir, &path, &data);
+            let _ = self.store(library, entry, &dir, &path, &data, false);
         }
         Ok(image)
     }
@@ -54,9 +113,10 @@ impl Cache {
         dir: &Path,
         path: &Path,
         data: &[u8],
+        idle: bool,
     ) -> Result<()> {
         let digest = checksum(&entry.id, data);
-        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         // A folder removal can race a slow video decode. Never put it back
         // in the cache after the removal has cleared it.
         ensure!(
@@ -75,7 +135,16 @@ impl Cache {
             *used = Some(0);
         }
         let charge = ((data.len() + digest.len()) as u64).max(MIN_CHARGE);
-        if used.is_none_or(|n| n + charge > LIMIT) {
+        if idle {
+            // A foreground read may have finished the same file. Never let
+            // background work replace a tile or evict a working album.
+            if fs::symlink_metadata(path).is_ok() {
+                return Ok(());
+            }
+            if used.is_none() {
+                *used = Some(trim(dir, u64::MAX)?);
+            }
+        } else if used.is_none_or(|n| n + charge > LIMIT) {
             *used = Some(trim(dir, LIMIT * 9 / 10)?);
         }
         let total = used.unwrap() + charge;
@@ -92,7 +161,7 @@ impl Cache {
     }
 
     pub(in crate::library) fn clear(&self, root: &Path) {
-        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         let dir = root.join(DIRECTORY);
         if is_directory(&dir) {
             *used = trim(&dir, 0).ok();
@@ -229,6 +298,67 @@ mod tests {
             Ok(photo)
         })?;
         assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_previews_yield_to_other_workers_and_never_evict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("profile");
+        let album = temp.path().join("album");
+        fs::create_dir_all(album.join("subfolder"))?;
+        let photo = RgbaImage::from_pixel(64, 48, image::Rgba([15, 20, 25, 255]));
+        for name in ["a.png", "b.png", "c.png", "subfolder/d.png"] {
+            photo.save(album.join(name))?;
+        }
+        let db = Library::open(&root)?;
+        db.set_folders(&[LibraryFolder {
+            path: album.to_string_lossy().into_owned(),
+            kind: "Camera".into(),
+        }])?;
+        let entries = db.camera_entries(Some(&db.camera_entries(None)?[0]))?;
+        let [folder, first, second, changed] = entries.as_slice() else {
+            panic!("expected a folder and three photos");
+        };
+        let dir = root.join(DIRECTORY);
+        assert_eq!(folder.warm_thumbnail(&db), Warm::Next);
+        fs::write(album.join(".nomedia"), b"")?;
+        assert_eq!(first.warm_thumbnail(&db), Warm::Next);
+        fs::remove_file(album.join(".nomedia"))?;
+        fs::write(album.join("c.png"), b"changed")?;
+        assert_eq!(changed.warm_thumbnail(&db), Warm::Next);
+        assert!(!dir.exists());
+
+        assert_eq!(first.warm_thumbnail(&db), Warm::Next);
+        let file = fs::read_dir(&dir)?.next().unwrap()?.path();
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(SystemTime::now() - DAY * 2)?;
+        let modified = file.metadata()?.modified()?;
+        assert_eq!(first.warm_thumbnail(&db), Warm::Next);
+        assert_eq!(file.metadata()?.modified()?, modified);
+        drop(db);
+
+        let db = Library::open(&root)?;
+        let cache = &db.camera_cache;
+        let idle = cache.warming.lock().unwrap();
+        assert_eq!(second.warm_thumbnail(&db), Warm::Retry);
+        // A real read can use the idle result even while the worker is busy.
+        assert_eq!(
+            cache.get_or_create(&db, first, || panic!("decoded twice"))?,
+            photo
+        );
+        drop(idle);
+        *cache.used.lock().unwrap() = Some(LIMIT - MIN_CHARGE + 1);
+        assert_eq!(second.warm_thumbnail(&db), Warm::Stop);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert!(file.exists());
+        assert_eq!(second.grid_thumbnail(&db)?, photo);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        db.set_folders(&[])?;
+        assert_eq!(first.warm_thumbnail(&db), Warm::Next);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
         Ok(())
     }
 

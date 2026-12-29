@@ -317,7 +317,10 @@ impl Shell {
                     }
                     self.save_playback(false, cx);
                 }
-                Page::Camera => self.close_camera_viewer(window, cx),
+                Page::Camera => {
+                    self.camera.pause_warming();
+                    self.close_camera_viewer(window, cx);
+                }
                 Page::Settings => self.settings.update(cx, |s, cx| s.on_leave(cx)),
                 Page::Rooms if to == Page::Queues => {
                     self.rooms.update(cx, |r, cx| r.on_open_queues(cx))

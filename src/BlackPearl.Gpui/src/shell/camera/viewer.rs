@@ -442,6 +442,7 @@ impl Shell {
             self.player.update(cx, |p, cx| p.set_paused(true, cx));
         }
         c.preparing = None;
+        c.pause_warming();
         c.viewer = Some(Viewer {
             files,
             order,
