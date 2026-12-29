@@ -2714,15 +2714,48 @@ fn camera_frames_keep_orientation_and_bgra_channels_while_tv_receives_jpeg() -> 
     let roots = f.library.camera_entries(None)?;
     let files = f.library.camera_entries(Some(&roots[0]))?;
     let source = &files[0];
-    let full = source.desktop_picture(true)?;
+    let full = source.desktop_picture(&f.library, true)?;
     assert_eq!(full.dimensions(), (640, 480));
     assert_eq!(full.get_pixel(0, 0).0, [0, 0, 255, 255]);
     assert_eq!(full.get_pixel(0, 479).0, [0, 255, 0, 255]);
     assert_eq!(full.get_pixel(639, 479).0, [255, 0, 0, 255]);
-    let small = source.desktop_picture(false)?;
+    let small = source.desktop_picture(&f.library, false)?;
     assert_eq!(small.dimensions(), (420, 315));
-    let tv = source.picture(true)?;
+    let tv = source.picture(&f.library, true)?;
     assert_eq!(image::guess_format(&tv)?, image::ImageFormat::Jpeg);
+    Ok(())
+}
+
+#[test]
+fn camera_jpeg_previews_rotate_once_and_keep_desktop_and_tv_colors() -> Result<()> {
+    use image::ImageEncoder;
+    let f = Fixture::new()?;
+    let photo = image::RgbImage::from_fn(1600, 800, |x, _| {
+        if x < 800 {
+            image::Rgb([255, 0, 0])
+        } else {
+            image::Rgb([0, 0, 255])
+        }
+    });
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+    // Little endian TIFF, one Orientation tag (6 = rotate 90° clockwise).
+    encoder.set_exif_metadata(vec![
+        73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ])?;
+    encoder.encode_image(&photo)?;
+    f.file("rotated.JPG", &bytes)?;
+    f.library.set_folders(&[f.root("", "Camera")])?;
+    let roots = f.library.camera_entries(None)?;
+    let files = f.library.camera_entries(Some(&roots[0]))?;
+    let desktop = files[0].desktop_picture(&f.library, false)?;
+    let tv = image::load_from_memory(&files[0].picture(&f.library, false)?)?.into_rgb8();
+    assert_eq!(desktop.dimensions(), (160, 320));
+    assert_eq!(tv.dimensions(), desktop.dimensions());
+    for (y, channel) in [(10, 0), (300, 2)] {
+        assert!(tv.get_pixel(80, y)[channel] > 240);
+        assert!(desktop.get_pixel(80, y)[2 - channel] > 240);
+    }
     Ok(())
 }
 
@@ -2837,6 +2870,63 @@ fn camera_open_file_does_not_match_an_unrelated_film() -> Result<()> {
         assert_eq!(entry.kind, camera::Kind::Video);
         assert_eq!(entry.path, clip);
         entry.validate(db)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_disk_thumbnails_require_a_current_visible_file() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let path = f.path("tile.png");
+    image::RgbImage::new(32, 32).save(&path)?;
+    let original = path.metadata()?;
+    db.set_folders(&[f.root("", "Camera")])?;
+    let entry = db.camera_slides(&db.camera_entries(None)?)?.remove(0);
+    let dir = db.root.join("camera-thumbnails");
+    assert!(!dir.exists());
+    entry.desktop_picture(db, false)?;
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    f.file(".nomedia", "")?;
+    assert!(entry.desktop_picture(db, false).is_err());
+    fs::remove_file(f.path(".nomedia"))?;
+
+    // A copy tool can preserve the timestamp of a differently sized file.
+    image::RgbImage::new(240, 180).save(&path)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(original.modified()?)?;
+    assert_ne!(path.metadata()?.len(), original.len());
+    assert!(entry.desktop_picture(db, false).is_err());
+    let updated = db.camera_slides(&db.camera_entries(None)?)?.remove(0);
+    assert_ne!(updated.id, entry.id);
+    assert_eq!(updated.desktop_picture(db, false)?.dimensions(), (240, 180));
+    fs::remove_file(&path)?;
+    assert!(updated.desktop_picture(db, false).is_err());
+    db.set_folders(&[])?;
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn camera_cache_unavailable_does_not_break_the_grid() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = &f.library;
+    let dir = db.root.join("camera-thumbnails");
+    image::RgbImage::new(32, 32).save(f.path("photo.png"))?;
+    db.set_folders(&[f.root("", "Camera")])?;
+    let entry = db.camera_slides(&db.camera_entries(None)?)?.remove(0);
+    fs::write(&dir, "occupied")?;
+    let tile = entry.desktop_picture(db, false)?;
+    assert_eq!(tile.dimensions(), (32, 32));
+    assert_eq!(fs::read_to_string(&dir)?, "occupied");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&dir)?;
+        std::os::unix::fs::symlink(&f.folder, &dir)?;
+        assert_eq!(entry.desktop_picture(db, false)?, tile);
+        assert_eq!(fs::read_dir(&f.folder)?.count(), 1);
     }
     Ok(())
 }

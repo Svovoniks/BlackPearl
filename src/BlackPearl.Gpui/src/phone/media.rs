@@ -513,12 +513,14 @@ pub(super) fn attach(
     identity: watch::Receiver<Option<String>>,
     tv_session: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
-    let (send, mut reads) = mpsc::channel::<ReadRequest>(64);
+    let (send, reads) = async_channel::bounded::<ReadRequest>(64);
+    let (thumb_send, thumbs) = async_channel::bounded::<ReadRequest>(32);
     let active = Arc::new(Mutex::new(HashMap::<u32, Arc<AtomicBool>>::new()));
     let pending = active.clone();
     let weak = Arc::downgrade(&channel);
     channel.on_message(Box::new(move |msg| {
         let send = send.clone();
+        let thumb_send = thumb_send.clone();
         let pending = pending.clone();
         let weak = weak.clone();
         let authorized = identity.borrow().clone();
@@ -571,33 +573,49 @@ pub(super) fn attach(
                 count: count as usize,
                 canceled,
             };
-            if send.try_send(read).is_err() {
+            let queue = if resource.starts_with("camera/") && resource.ends_with("/thumb") {
+                &thumb_send
+            } else {
+                &send
+            };
+            if queue.try_send(read).is_err() {
                 pending.lock().unwrap().remove(&id);
                 fail(&channel, id, "busy", "The PC is busy. Ask again.").await;
             }
         })
     }));
     tokio::spawn(async move {
-        while let Some(read) = reads.recv().await {
-            if read.canceled.load(Ordering::Acquire) {
-                continue;
+        let worker = async |queue: &async_channel::Receiver<ReadRequest>| -> Result<()> {
+            while let Ok(read) = queue.recv().await {
+                if read.canceled.load(Ordering::Acquire) {
+                    continue;
+                }
+                let result = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    serve(&host, &channel, &read, tv_session.as_deref()),
+                )
+                .await;
+                let mut active = active.lock().unwrap();
+                if active
+                    .get(&read.id)
+                    .is_some_and(|flag| Arc::ptr_eq(flag, &read.canceled))
+                {
+                    active.remove(&read.id);
+                }
+                result??;
             }
-            let result = tokio::time::timeout(
-                Duration::from_secs(30),
-                serve(&host, &channel, &read, tv_session.as_deref()),
-            )
-            .await;
-            let mut active = active.lock().unwrap();
-            if active
-                .get(&read.id)
-                .is_some_and(|flag| Arc::ptr_eq(flag, &read.canceled))
-            {
-                active.remove(&read.id);
-            }
-            if !matches!(result, Ok(Ok(()))) {
-                break;
-            }
-        }
+            Ok(())
+        };
+        // Each response frame carries a request ID. Decode a few independent
+        // tiles concurrently without putting playback behind a gallery scroll.
+        // Dropping the session cancels all workers together.
+        let _ = tokio::try_join!(
+            worker(&reads),
+            worker(&thumbs),
+            worker(&thumbs),
+            worker(&thumbs),
+            worker(&thumbs)
+        );
     })
 }
 

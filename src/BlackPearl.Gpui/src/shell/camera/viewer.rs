@@ -94,7 +94,7 @@ fn load_slide(
             entry.validate(&db).ok()?;
             if entry.kind == Kind::Photo {
                 return Some(Slide {
-                    frame: decode(&entry, true)?,
+                    frame: decode(&entry, &db, true)?,
                     video: None,
                 });
             }

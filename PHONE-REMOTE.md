@@ -526,8 +526,10 @@ and `art/<token>/<width>` (an entry's picture as JPEG, at most `width` pixels wi
 out by the phone host still works once the app has taken over, and the other way round. The phone asks again for a
 picture that didn't come, a few times, further apart each time.
 
-The PC answers reads in the order they were asked, each as binary frames of at most 16 KiB of data after a 24-byte
-little-endian header:
+The PC handles ordinary reads in request order. On a TV connection, My Camera thumbnail reads can finish out
+of order and their frames can interleave with other replies. Match each frame to its read ID and use the
+frame offset to place its bytes within that reply. Each binary frame carries up to 16 KiB of data after
+a 24-byte little-endian header:
 
 | bytes | field |
 | --- | --- |
@@ -538,8 +540,9 @@ little-endian header:
 | 16–23 | the whole resource's length (i64) |
 
 A read that can't be answered gets a text `{"type":"read-error","id":<u32>,"code":"busy|gone|invalid|failed","message":"…"}`.
-`busy` means not ready yet (a piece still converting): ask again shortly. The PC queues at most 64 reads per phone and
-answers `busy` past that.
+`busy` means not ready yet (a piece still converting): ask again shortly. Each media channel queues up to 64 ordinary
+reads. TV requests for `camera/<id>/thumb` use a separate queue of 32 with up to four reads in progress.
+The PC answers `busy` when the corresponding queue is full.
 
 ### Media links
 
