@@ -124,6 +124,10 @@ impl PendingProgress {
         }
     }
 
+    pub fn take(&mut self) -> impl Iterator<Item = PhoneProgress> + use<> {
+        self.0.take().into_iter().flat_map(|map| map.into_values())
+    }
+
     pub fn finish(&mut self, items: &mut [MediaItem]) {
         if let Some(changes) = self.0.take().filter(|map| !map.is_empty()) {
             for item in items {

@@ -53,27 +53,30 @@ fn stored(value: &Value) -> Option<Value> {
 }
 
 fn expire(row: &mut Value, cutoff: i64, backup: bool) -> bool {
-    let Some(mut tracked) = row["tmdbFields"].as_object().cloned() else {
+    let Some(fields) = row.get_mut("tmdbFields").and_then(Value::as_object_mut) else {
         return false;
     };
+    // Most rows are current. Avoid cloning the complete metadata history
+    // for each title just to compare it with the saved values.
+    let mut tracked = std::mem::take(fields);
     let count = tracked.len();
     tracked.retain(|name, field| {
-        let (Some(value), Some(original), Some(at)) = (
-            stored(&field["value"]),
-            stored(&field["original"]),
-            field["fetchedAt"].as_i64(),
-        ) else {
-            // Preserve unrecognized snapshots from other versions.
+        let Some(at) = field["fetchedAt"].as_i64() else {
             return true;
         };
-        let provider = name.strip_prefix("providerIds.");
-        let current = provider.map_or_else(|| &row[name], |id| &row["providerIds"][id]);
         // WPF can copy show-level tracking to a season without copying the
         // provider ID itself. Do not normalize recovery copies on first open.
         // They still obey the same expiry deadline as the active database.
         if backup && at > cutoff {
             return true;
         }
+        let (Some(value), Some(original)) = (stored(&field["value"]), stored(&field["original"]))
+        else {
+            // Preserve unrecognized snapshots from other versions.
+            return true;
+        };
+        let provider = name.strip_prefix("providerIds.");
+        let current = provider.map_or_else(|| &row[name], |id| &row["providerIds"][id]);
         if current != &value {
             return false;
         }
@@ -94,6 +97,7 @@ fn expire(row: &mut Value, cutoff: i64, backup: bool) -> bool {
         false
     });
     if count == tracked.len() {
+        row["tmdbFields"] = Value::Object(tracked);
         return false;
     }
     row["tmdbFields"] = if tracked.is_empty() {
@@ -130,19 +134,18 @@ fn sweep_database(db: &mut Connection, now: i64, backup: bool) -> Result<()> {
         let mut stmt = tx.prepare(&format!(
             "SELECT id,json FROM {table} WHERE json_type(json,'$.tmdbFields')='object'"
         ))?;
-        let mut rows = stmt.query([])?;
-        let mut expired = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut item: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            if expire(&mut item, cutoff, backup) {
-                if table == "media" {
-                    // A malformed snapshot must never make the row unreadable.
-                    serde_json::from_value::<MediaItem>(item.clone())
-                        .context("Checking expired metadata")?;
-                }
-                expired.push((row.get::<_, String>(0)?, item.to_string()));
+        let expired = store::decode_rows(stmt.query([])?, |id, json| {
+            let mut item: Value = serde_json::from_str(json)?;
+            if !expire(&mut item, cutoff, backup) {
+                return Ok(None);
             }
-        }
+            if table == "media" {
+                // A malformed snapshot must never make the row unreadable.
+                serde_json::from_value::<MediaItem>(item.clone())
+                    .context("Checking expired metadata")?;
+            }
+            Ok(Some((id, item.to_string())))
+        })?;
         let mut update = tx.prepare(&format!("UPDATE {table} SET json=?2 WHERE id=?1"))?;
         for (id, json) in expired {
             update.execute(params![id, json])?;
@@ -235,18 +238,42 @@ fn clean_cache(root: &Path) {
 
 impl Library {
     pub(crate) fn expire_metadata(&self, db: &mut Connection) -> Result<()> {
+        if let Some(now) = self.expire_active_metadata(db)? {
+            self.clean_recovery_files(now);
+        }
+        Ok(())
+    }
+
+    // The desktop needs the active library repaired and current before it
+    // can read titles. Recovery databases and cache pruning can wait until
+    // the same worker has delivered the first snapshot to the window.
+    pub(crate) fn prepare_startup(&self) -> Result<impl FnOnce() + '_> {
+        let due = self.expire_active_metadata(&mut self.connect()?)?;
+        Ok(move || {
+            if let Some(now) = due {
+                self.clean_recovery_files(now);
+            }
+        })
+    }
+
+    fn expire_active_metadata(&self, db: &mut Connection) -> Result<Option<i64>> {
         let mut last = self
             .retention_checked
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = chrono::Utc::now().timestamp_millis();
         if (0..3_600_000).contains(&(now - *last)) {
-            return Ok(());
+            return Ok(None);
         }
         if *last == 0 {
             repair::import(self, db)?;
         }
         sweep_database(db, now, false)?;
+        *last = now;
+        Ok(Some(now))
+    }
+
+    fn clean_recovery_files(&self, now: i64) {
         for path in repair::BACKUPS
             .map(|backup| self.root.join(backup))
             .into_iter()
@@ -267,7 +294,32 @@ impl Library {
             }
         }
         clean_cache(&self.root);
-        *last = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_expires_active_values_before_delivery_and_recovery_values_after() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path())?;
+        let db = library.connect()?;
+        let backup = root.path().join(repair::PRE_UPGRADE);
+        let key = "metadata-outstanding-v2";
+        store::put(&db, key, r#"[{"at":1}]"#)?;
+        db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])?;
+        let cleanup = library.prepare_startup()?;
+        library.all_with_tracking()?;
+        assert_eq!(store::setting(&db, key)?.as_deref(), Some("[]"));
+        let copy = Connection::open(&backup)?;
+        assert_eq!(
+            store::setting(&copy, key)?.as_deref(),
+            Some(r#"[{"at":1}]"#)
+        );
+        cleanup();
+        assert_eq!(store::setting(&copy, key)?.as_deref(), Some("[]"));
         Ok(())
     }
 }

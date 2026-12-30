@@ -551,6 +551,28 @@ impl Browse {
 
     pub(super) fn home_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        // Keep the real navigation and reserve the hero and shelf space.
+        // Empty-library actions are only valid after a successful read.
+        match self.state {
+            CatalogState::Loading => {
+                return col()
+                    .size_full()
+                    .pr(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(340.))
+                            .flex_none()
+                            .rounded(px(20.))
+                            .bg(t.surface),
+                    )
+                    .child(self.pending_posters().mt(px(32.)))
+                    .into_any_element();
+            }
+            CatalogState::Failed => return self.unavailable().into_any_element(),
+            CatalogState::Ready => {}
+        }
         let mut page = col().w_full().pr(px(8.)).pb(px(16.));
         if self.db.items.is_empty() {
             page = page.child(

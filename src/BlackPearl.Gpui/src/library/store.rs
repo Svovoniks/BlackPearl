@@ -1032,6 +1032,38 @@ pub(crate) fn read_show(db: &Connection, id: &str) -> Result<Vec<MediaItem>> {
     )
 }
 
+// Keep SQLite and its transaction on the reader thread. Decode large
+// batches on at most four workers, retaining row order (including errors)
+// without buffering a second copy of the whole database.
+pub(super) fn decode_rows<T: Send>(
+    mut rows: rusqlite::Rows<'_>,
+    decode: impl Fn(String, &str) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    use rayon::prelude::*;
+    let mut result = Vec::new();
+    let mut batch = Vec::new();
+    loop {
+        while batch.len() < 512 {
+            let Some(row) = rows.next()? else { break };
+            batch.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+        }
+        if batch.len() < 256 {
+            for (id, json) in batch {
+                result.extend(decode(id, &json)?);
+            }
+            return Ok(result);
+        }
+        let decoded = batch
+            .par_drain(..)
+            .with_min_len(128)
+            .map(|(id, json)| decode(id, &json))
+            .collect::<Vec<_>>();
+        for entry in decoded {
+            result.extend(entry?);
+        }
+    }
+}
+
 fn read_items(
     db: &Connection,
     sql: &str,
@@ -1040,18 +1072,14 @@ fn read_items(
     seasons: HashMap<String, Value>,
 ) -> Result<Vec<MediaItem>> {
     let mut stmt = db.prepare(sql)?;
-    let mut rows = stmt.query(args)?;
-    let mut items: Vec<MediaItem> = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id = row.get::<_, String>(0)?;
-        let mut item: MediaItem = serde_json::from_str(&row.get::<_, String>(1)?)
-            .with_context(|| format!("Invalid media record {id}"))?;
+    decode_rows(stmt.query(args)?, |id, json| {
+        let mut item: MediaItem =
+            serde_json::from_str(json).with_context(|| format!("Invalid media record {id}"))?;
         let show = item.show_id.as_ref().and_then(|id| shows.get(id));
         let season = item.season_id.as_ref().and_then(|id| seasons.get(id));
         item.apply_hierarchy(show, season);
-        items.push(item);
-    }
-    Ok(items)
+        Ok(Some(item))
+    })
 }
 
 pub(crate) fn raw_item(db: &Connection, id: &str) -> Result<Option<MediaItem>> {

@@ -754,6 +754,7 @@ dependencies = [
  "quick-xml 0.38.4",
  "rand 0.9.5",
  "raw-window-handle",
+ "rayon",
  "rcgen",
  "regex",
  "reqwest",

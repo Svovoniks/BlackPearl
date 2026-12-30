@@ -10,6 +10,7 @@ mod sharing;
 mod tracking;
 use crate::acquisition::{Acquisition, AcquisitionEvent};
 use crate::phone::{Phone, PhoneEvent};
+pub(crate) use collection::Startup;
 
 use crate::{
     Options,
@@ -58,6 +59,8 @@ impl Page {
         }
     }
 }
+
+const LOADING_LIBRARY: &str = "Loading library…";
 
 pub struct Shell {
     library: Library,
@@ -112,16 +115,22 @@ fn palette(db: &Library) -> Theme {
 
 impl Shell {
     pub fn new(
-        library: Library,
+        startup: Startup,
         options: Options,
         handoff: Option<crate::handoff::Handoff>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Startup {
+            library,
+            queues,
+            mut phone,
+            load,
+        } = startup;
         let theme = palette(&library);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let queues = cx.new(|cx| Queues::new(library.clone(), theme, window, cx));
+        let queues = cx.new(|cx| Queues::new(library.clone(), queues, theme, window, cx));
         let browse = cx.new(|cx| Browse::new(theme, library.clone(), queues.clone(), window, cx));
         browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let rooms = cx.new(|cx| Rooms::new(library.clone(), theme, window, cx));
@@ -133,7 +142,6 @@ impl Shell {
             cx.new(|cx| Acquisition::new(library.clone(), options.data.clone(), theme, window, cx));
         settings.update(cx, |s, cx| s.set_acquisition(acquisition.clone(), cx));
         browse.update(cx, |b, cx| b.set_acquisition(acquisition.clone(), cx));
-        let mut phone = Phone::new(library.clone(), options.data.clone());
         phone.window = options.background;
         phone.sync_startup();
         cx.subscribe_in(&acquisition, window, Self::acquisition_event)
@@ -242,8 +250,8 @@ impl Shell {
             theme,
             focus,
             logo,
-            page: Page::Welcome,
-            return_page: Page::Welcome,
+            page: Page::Browse(BrowsePage::Home),
+            return_page: Page::Browse(BrowsePage::Home),
             rail,
             welcome_scroll: ScrollHandle::new(),
             browse,
@@ -260,7 +268,7 @@ impl Shell {
             items: vec![],
             music: false,
             library_status: String::new(),
-            status: "Welcome to BlackPearl".into(),
+            status: LOADING_LIBRARY.into(),
             playback: Default::default(),
             sharing: Default::default(),
             scan: None,
@@ -278,7 +286,7 @@ impl Shell {
             shell.listen_for_files(receiver, window, cx);
         }
         shell.start_phone(window, cx);
-        shell.reload(true, options.file, window, cx);
+        shell.start_collection(load, options.file, window, cx);
         if options.downloads.is_some() {
             shell.show_downloads(window, cx);
         }
@@ -510,7 +518,7 @@ impl Shell {
                         .update(cx, |b, cx| b.set_display_specials(specials, cx));
                 }
                 if matches!(*key, "metadata-options" | "mixedMusic") {
-                    self.reload(false, None, window, cx);
+                    self.reload(window, cx);
                 }
                 if matches!(
                     *key,
@@ -547,7 +555,7 @@ impl Shell {
                 self.navigate(Page::Browse(BrowsePage::Library), window, cx);
                 self.added_title = Some(title.clone());
             }
-            LookupEvent::LibraryChanged => self.reload(false, None, window, cx),
+            LookupEvent::LibraryChanged => self.reload(window, cx),
             LookupEvent::Status(s) => self.status = s.clone(),
             LookupEvent::LoadSubtitles(path) => {
                 let current = self.playback.current.as_ref().map(|m| Path::new(&m.path));

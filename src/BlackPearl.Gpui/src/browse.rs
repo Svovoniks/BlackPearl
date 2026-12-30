@@ -118,7 +118,15 @@ impl Route {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogState {
+    Loading,
+    Ready,
+    Failed,
+}
+
 pub struct Browse {
+    state: CatalogState,
     theme: Theme,
     library: crate::library::Library,
     db: Catalog,
@@ -284,6 +292,7 @@ impl Browse {
             theme,
             library,
             db: Catalog::default(),
+            state: CatalogState::Loading,
             tracking: Default::default(),
             tracking_summary: None,
             display_specials: false,
@@ -371,11 +380,28 @@ impl Browse {
         tracking: tracking::Tracking,
         cx: &mut Context<Self>,
     ) {
-        let catalog = Catalog::new(items);
+        self.set_catalog(Catalog::new(items), tracking, cx);
+    }
+
+    pub(crate) fn load_failed(&mut self, cx: &mut Context<Self>) {
+        // A failed refresh leaves a previously loaded catalog usable.
+        if self.state == CatalogState::Loading {
+            self.state = CatalogState::Failed;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_catalog(
+        &mut self,
+        catalog: Catalog,
+        tracking: tracking::Tracking,
+        cx: &mut Context<Self>,
+    ) {
         self.restore_tracking_routes(&catalog);
         self.tracking = tracking;
         self.inspector.invalidate();
         self.db = catalog;
+        self.state = CatalogState::Ready;
         self.home_dirty = false;
         self.home.rebuild(&self.db, cx);
         let filter = self.menu.filter(|(m, _)| matches!(m, Menu::Filter(_)));
