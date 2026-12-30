@@ -154,7 +154,7 @@ impl Shell {
                     if self.player.read(cx).paused() {
                         self.save_playback(false, cx);
                     }
-                    self.reload(false, None, window, cx);
+                    self.reload(window, cx);
                     self.queues.update(cx, |q, cx| q.refresh(cx));
                 }
                 PhoneEvent::Command { action, value } => {

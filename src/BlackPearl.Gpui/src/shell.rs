@@ -10,6 +10,7 @@ mod sharing;
 mod tracking;
 use crate::acquisition::{Acquisition, AcquisitionEvent};
 use crate::phone::{Phone, PhoneEvent};
+pub(crate) use collection::Startup;
 
 use crate::{
     Options,
@@ -58,6 +59,8 @@ impl Page {
         }
     }
 }
+
+const LOADING_LIBRARY: &str = "Loading library…";
 
 pub struct Shell {
     library: Library,
@@ -112,12 +115,13 @@ fn palette(db: &Library) -> Theme {
 
 impl Shell {
     pub fn new(
-        library: Library,
+        startup: Startup,
         options: Options,
         handoff: Option<crate::handoff::Handoff>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Startup { library, load } = startup;
         let theme = palette(&library);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -242,8 +246,8 @@ impl Shell {
             theme,
             focus,
             logo,
-            page: Page::Welcome,
-            return_page: Page::Welcome,
+            page: Page::Browse(BrowsePage::Home),
+            return_page: Page::Browse(BrowsePage::Home),
             rail,
             welcome_scroll: ScrollHandle::new(),
             browse,
@@ -260,7 +264,7 @@ impl Shell {
             items: vec![],
             music: false,
             library_status: String::new(),
-            status: "Welcome to BlackPearl".into(),
+            status: LOADING_LIBRARY.into(),
             playback: Default::default(),
             sharing: Default::default(),
             scan: None,
@@ -278,7 +282,7 @@ impl Shell {
             shell.listen_for_files(receiver, window, cx);
         }
         shell.start_phone(window, cx);
-        shell.reload(true, options.file, window, cx);
+        shell.start_collection(load, options.file, window, cx);
         if options.downloads.is_some() {
             shell.show_downloads(window, cx);
         }
@@ -510,7 +514,7 @@ impl Shell {
                         .update(cx, |b, cx| b.set_display_specials(specials, cx));
                 }
                 if matches!(*key, "metadata-options" | "mixedMusic") {
-                    self.reload(false, None, window, cx);
+                    self.reload(window, cx);
                 }
                 if matches!(
                     *key,
@@ -547,7 +551,7 @@ impl Shell {
                 self.navigate(Page::Browse(BrowsePage::Library), window, cx);
                 self.added_title = Some(title.clone());
             }
-            LookupEvent::LibraryChanged => self.reload(false, None, window, cx),
+            LookupEvent::LibraryChanged => self.reload(window, cx),
             LookupEvent::Status(s) => self.status = s.clone(),
             LookupEvent::LoadSubtitles(path) => {
                 let current = self.playback.current.as_ref().map(|m| Path::new(&m.path));

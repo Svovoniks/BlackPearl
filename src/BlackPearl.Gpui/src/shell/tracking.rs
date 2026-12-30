@@ -257,7 +257,7 @@ impl Shell {
             let result = save.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.status = result.unwrap_or_else(|err| format!("Could not update library. {err}"));
-                s.reload(false, None, w, cx);
+                s.reload(w, cx);
                 cx.notify();
             });
         })
@@ -297,7 +297,7 @@ impl Shell {
                     Ok((link,None))=>format!("{} is no longer waiting for files.",link.title),
                     Err(e)=>format!("Could not link the folder. {e}"),
                 };
-                s.reload(false,None,w,cx);
+                s.reload(w,cx);
                 cx.notify();
             });
         }).detach();

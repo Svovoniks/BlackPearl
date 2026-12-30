@@ -1,4 +1,148 @@
 use super::*;
+use crate::{
+    browse::catalog::Catalog,
+    library::{HeaderProbe, LibraryFolder, Wanted, store},
+};
+use std::collections::HashMap;
+use tokio::sync::oneshot;
+
+pub(crate) struct Startup {
+    pub(super) library: Library,
+    pub(super) load: oneshot::Receiver<anyhow::Result<Snapshot>>,
+}
+
+impl Startup {
+    pub(crate) fn new(library: Library) -> Self {
+        // Start before platform, font and renderer initialization. Never
+        // wait for a large library on the window thread.
+        let db = library.clone();
+        let (send, load) = oneshot::channel();
+        std::thread::spawn(move || match db.prepare_startup() {
+            Ok(cleanup) => {
+                let _ = send.send(Snapshot::read(&db, true, true));
+                cleanup();
+            }
+            Err(e) => {
+                let _ = send.send(Err(e));
+            }
+        });
+        Self { library, load }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Landing {
+    page: Page,
+    camera: bool,
+    music: bool,
+}
+
+impl Landing {
+    fn new(folders: &[LibraryFolder], has_items: bool, rooms: &str) -> Self {
+        let camera = folders.iter().any(LibraryFolder::camera);
+        let page = if camera && folders.iter().all(LibraryFolder::camera) {
+            Page::Camera
+        } else if folders.is_empty() && !has_items && matches!(rooms.trim(), "" | "[]" | "null") {
+            Page::Welcome
+        } else {
+            Page::Browse(BrowsePage::Home)
+        };
+        Self {
+            page,
+            camera,
+            music: folders.iter().any(|f| f.kind == "Music"),
+        }
+    }
+
+    // A pending snapshot says nothing about whether this is a new profile.
+    // A folderless profile can still have saved rooms or tracked titles.
+    fn read(db: &Library) -> anyhow::Result<Self> {
+        let mut connection = db.connect()?;
+        let tx = connection.transaction()?;
+        let folders: Vec<LibraryFolder> = store::get_json(&tx, "folders")?;
+        if !folders.is_empty() {
+            return Ok(Self::new(&folders, false, ""));
+        }
+        let has_items = tx.query_row("SELECT EXISTS(SELECT 1 FROM media)", [], |r| r.get(0))?;
+        let rooms = store::setting(&tx, "rooms")?.unwrap_or_default();
+        Ok(Self::new(&folders, has_items, &rooms))
+    }
+}
+
+pub(super) struct Snapshot {
+    landing: Landing,
+    status: String,
+    items: Vec<MediaItem>,
+    browse: Catalog,
+    queue_items: Vec<MediaItem>,
+    tracking: HashMap<String, Wanted>,
+    missing: Vec<HeaderProbe>,
+    startup_refresh: bool,
+}
+
+impl Snapshot {
+    fn read(db: &Library, initial: bool, backfill: bool) -> anyhow::Result<Self> {
+        let (items, tracking) = db.all_with_tracking()?;
+        let folders = db.folders()?;
+        let rooms = if folders.is_empty() && items.is_empty() {
+            db.setting("rooms")?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut landing = Landing::new(&folders, !items.is_empty(), &rooms);
+        landing.music |= items.iter().any(MediaItem::is_music);
+        let available = items.iter().filter(|m| m.available).count();
+        let status = format!(
+            "{available} {} available · {} {}",
+            if available == 1 { "video" } else { "videos" },
+            folders.len(),
+            if folders.len() == 1 {
+                "folder"
+            } else {
+                "folders"
+            }
+        );
+        let missing = if backfill {
+            items
+                .iter()
+                .filter_map(MediaItem::missing_headers)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let startup_refresh = initial
+            && !items.is_empty()
+            && db
+                .setting("artwork")
+                .is_ok_and(|value| value.as_deref() != Some("false"));
+        // Build the index and independent editable copies off the UI thread.
+        let (browse, queue_items) = if initial && items.len() >= 512 {
+            rayon::join(|| Catalog::new(items.clone()), || items.clone())
+        } else {
+            (Catalog::new(items.clone()), items.clone())
+        };
+        Ok(Self {
+            landing,
+            status,
+            browse,
+            queue_items,
+            items,
+            tracking,
+            missing,
+            startup_refresh,
+        })
+    }
+
+    fn apply_progress(&mut self, pending: &mut crate::phone::PendingProgress) {
+        for progress in pending.take() {
+            if let Some(&i) = self.browse.by_id.get(&progress.id) {
+                progress.apply(&mut self.items[i]);
+                progress.apply(&mut self.queue_items[i]);
+                self.browse.update_progress(&progress);
+            }
+        }
+    }
+}
 
 impl Shell {
     pub(super) fn show_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9,141 +153,74 @@ impl Shell {
             s.open_downloads(cx);
         });
     }
-    // A scan, an edit and a metadata refresh can finish in any order.
-    // The newest request must win even if an earlier snapshot takes longer.
-    pub(super) fn reload(
+
+    pub(super) fn start_collection(
         &mut self,
-        initial: bool,
+        mut load: oneshot::Receiver<anyhow::Result<Snapshot>>,
         file: Option<PathBuf>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_snapshot(initial, file, true, window, cx);
+        // When the snapshot won the race, use it on the very first draw.
+        let ready = match load.try_recv() {
+            Ok(snapshot) => Some(snapshot),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err(anyhow::anyhow!("Library worker stopped.")))
+            }
+        };
+        let landing = match &ready {
+            Some(Ok(snapshot)) => Some(snapshot.landing),
+            Some(Err(_)) => None,
+            None => Landing::read(&self.library).ok(),
+        };
+        if let Some(landing) = landing {
+            self.camera.enabled = landing.camera;
+            self.music = landing.music;
+            self.navigate(landing.page, window, cx);
+        }
+        if let Some(snapshot) = ready {
+            self.apply_snapshot(snapshot, file.is_some(), window, cx);
+            if let Some(path) = file {
+                self.open_path(path, window, cx);
+            }
+        } else {
+            self.receive_snapshot(async move { load.await? }, file, window, cx);
+        }
     }
 
-    fn load_snapshot(
+    pub(super) fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.load_snapshot(true, window, cx);
+    }
+
+    fn load_snapshot(&mut self, backfill: bool, window: &Window, cx: &mut Context<Self>) {
+        if backfill && self.page == Page::Browse(BrowsePage::Search) {
+            self.search_languages_pending = true;
+        }
+        let db = self.library.clone();
+        let load = cx.background_spawn(async move { Snapshot::read(&db, false, backfill) });
+        self.receive_snapshot(load, None, window, cx);
+    }
+
+    // A scan, an edit and a metadata refresh can finish in any order.
+    // The newest request must win even if an earlier snapshot takes longer.
+    fn receive_snapshot(
         &mut self,
-        initial: bool,
+        load: impl Future<Output = anyhow::Result<Snapshot>> + 'static,
         file: Option<PathBuf>,
-        backfill: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.load_revision += 1;
         self.language_progress = None;
-        if backfill && self.page == Page::Browse(BrowsePage::Search) {
-            self.search_languages_pending = true;
-        }
         self.loading_collection = true;
         self.pending_progress.start();
         let revision = self.load_revision;
-        let db = self.library.clone();
-        let load = cx.background_executor().spawn(async move {
-            let (items, tracking) = db.all_with_tracking()?;
-            let missing = if backfill {
-                items
-                    .iter()
-                    .filter_map(MediaItem::missing_headers)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let startup_refresh = initial
-                && !items.is_empty()
-                && db
-                    .setting("artwork")
-                    .is_ok_and(|value| value.as_deref() != Some("false"));
-            anyhow::Ok((
-                items,
-                tracking,
-                db.folders()?,
-                setting(&db, "rooms"),
-                missing,
-                startup_refresh,
-            ))
-        });
         cx.spawn_in(window, async move |this, cx| {
             let snapshot = load.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 if revision == s.load_revision {
-                    s.loading_collection = false;
-                    match snapshot {
-                        Ok((mut items, tracking, folders, rooms, missing, startup_refresh)) => {
-                            s.pending_progress.finish(&mut items);
-                            s.music = items.iter().any(MediaItem::is_music)
-                                || folders.iter().any(|f| f.kind == "Music");
-                            let has_camera = folders.iter().any(|f| f.camera());
-                            if has_camera != s.camera.enabled {
-                                s.camera.enabled = has_camera;
-                                if !has_camera && s.page == Page::Camera {
-                                    s.navigate(Page::Browse(BrowsePage::Home), window, cx);
-                                }
-                            }
-                            let welcome = folders.is_empty()
-                                && items.is_empty()
-                                && matches!(rooms.trim(), "" | "[]" | "null");
-                            let available = items.iter().filter(|m| m.available).count();
-                            s.library_status = format!(
-                                "{available} {} available · {} {}",
-                                if available == 1 { "video" } else { "videos" },
-                                folders.len(),
-                                if folders.len() == 1 {
-                                    "folder"
-                                } else {
-                                    "folders"
-                                }
-                            );
-                            if initial {
-                                s.status = s.library_status.clone();
-                            }
-                            if startup_refresh {
-                                // Give the window its first frame, and a launch
-                                // file or phone handoff time to start playing.
-                                let playing = file.is_some() || s.phone_play.is_some();
-                                cx.spawn(async move |this, cx| {
-                                    let delay = Duration::from_secs(if playing { 10 } else { 1 });
-                                    cx.background_executor().timer(delay).await;
-                                    let _ = this.update(cx, |s, cx| {
-                                        s.lookup.update(cx, |lookup, cx| lookup.refresh(4, cx));
-                                    });
-                                })
-                                .detach();
-                            }
-                            s.items = items;
-                            s.backfill_headers(missing, window, cx);
-                            let added = s.added_title.take();
-                            s.browse.update(cx, |b, cx| {
-                                b.set_items(s.items.clone(), tracking, cx);
-                                if s.page == Page::Browse(BrowsePage::Library)
-                                    && let Some(title) = added
-                                    && let Some(item) =
-                                        crate::lookup::matching::existing(&s.items, &title)
-                                {
-                                    b.open_title(&item.id, cx);
-                                }
-                            });
-                            s.queues
-                                .update(cx, |q, cx| q.set_items(s.items.clone(), cx));
-                            s.refresh_playing_item(cx);
-                            if initial
-                                && has_camera
-                                && folders.iter().all(|f| f.camera())
-                                && s.page == Page::Welcome
-                            {
-                                s.navigate(Page::Camera, window, cx);
-                            } else if (!welcome && s.page == Page::Welcome)
-                                || (s.page == Page::Browse(BrowsePage::Music) && !s.music)
-                            {
-                                s.navigate(Page::Browse(BrowsePage::Home), window, cx);
-                            }
-                        }
-                        Err(e) => {
-                            s.pending_progress.finish(&mut []);
-                            s.added_title = None;
-                            s.status = format!("Could not read library. {e}");
-                        }
-                    }
-                    cx.notify();
+                    s.apply_snapshot(snapshot, file.is_some(), window, cx);
                 }
                 if let Some(path) = file {
                     s.open_path(path, window, cx)
@@ -151,6 +228,78 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: anyhow::Result<Snapshot>,
+        opening_file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading_collection = false;
+        let mut snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                self.pending_progress.finish(&mut []);
+                self.added_title = None;
+                self.browse.update(cx, |b, cx| b.load_failed(cx));
+                self.status = format!("Could not read library. {e}");
+                cx.notify();
+                return;
+            }
+        };
+        snapshot.apply_progress(&mut self.pending_progress);
+        let Snapshot {
+            items,
+            browse,
+            queue_items,
+            tracking,
+            landing,
+            status,
+            missing,
+            startup_refresh,
+        } = snapshot;
+        self.music = landing.music;
+        self.camera.enabled = landing.camera;
+        self.library_status = status;
+        // A scan can supersede the first snapshot or publish its own status.
+        if self.status == LOADING_LIBRARY {
+            self.status = self.library_status.clone();
+        }
+        if startup_refresh {
+            // Give a launch file or phone handoff time to start playing.
+            let playing = opening_file || self.phone_play.is_some();
+            cx.spawn(async move |this, cx| {
+                let delay = Duration::from_secs(if playing { 10 } else { 1 });
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |s, cx| {
+                    s.lookup.update(cx, |lookup, cx| lookup.refresh(4, cx));
+                });
+            })
+            .detach();
+        }
+        self.items = items;
+        self.backfill_headers(missing, window, cx);
+        let added = self.added_title.take();
+        self.browse.update(cx, |b, cx| {
+            b.set_catalog(browse, tracking, cx);
+            if self.page == Page::Browse(BrowsePage::Library)
+                && let Some(title) = added
+                && let Some(item) = crate::lookup::matching::existing(&self.items, &title)
+            {
+                b.open_title(&item.id, cx);
+            }
+        });
+        self.queues.update(cx, |q, cx| q.set_items(queue_items, cx));
+        self.refresh_playing_item(cx);
+        if (self.page == Page::Welcome && landing.page != Page::Welcome)
+            || (self.page == Page::Camera && !self.camera.enabled)
+            || (self.page == Page::Browse(BrowsePage::Music) && !self.music)
+        {
+            self.navigate(Page::Browse(BrowsePage::Home), window, cx);
+        }
+        cx.notify();
     }
 
     // Search validates file versions and external subtitles on entry, not
@@ -263,7 +412,7 @@ impl Shell {
                         cx.notify();
                     }
                     if reload {
-                        s.load_snapshot(false, None, false, w, cx);
+                        s.load_snapshot(false, w, cx);
                     } else if s.search_languages_pending {
                         s.backfill_headers(Vec::new(), w, cx);
                     }
@@ -412,7 +561,7 @@ impl Shell {
                     }
                     Err(e) => format!("Scan failed. {e}"),
                 };
-                s.reload(false, None, window, cx);
+                s.reload(window, cx);
                 if std::mem::take(&mut s.scan_pending) && !cancelled {
                     s.start_scan(ScanMode::Automatic, window, cx);
                 }
@@ -438,7 +587,7 @@ impl Shell {
             let _ = this.update_in(cx, |s, w, cx| {
                 match saved {
                     Ok(ids) => {
-                        s.reload(false, None, w, cx);
+                        s.reload(w, cx);
                         if matches!(edit, crate::browse::MetadataEdit::Numbering(_)) {
                             s.lookup
                                 .update(cx, |lookup, cx| lookup.refresh_numbering(ids, cx));
@@ -472,7 +621,7 @@ impl Shell {
             let outcome = write.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 match outcome {
-                    Ok(()) => s.reload(false, None, w, cx),
+                    Ok(()) => s.reload(w, cx),
                     Err(e) => s.status = format!("Could not save your edits. {e}"),
                 }
                 cx.notify();
@@ -517,7 +666,7 @@ impl Shell {
                             "Removed {title} from Continue watching. It comes back once you play it."
                         );
                     }
-                    self.reload(false, None, window, cx);
+                    self.reload(window, cx);
                 }
                 Err(e) => self.status = e.to_string(),
             }
@@ -555,7 +704,7 @@ impl Shell {
             EditMetadata(ids, edit) => self.edit_metadata(ids.clone(), *edit, window, cx),
             SaveItems(changes) => self.store_edits(changes.clone(), window, cx),
             Version(key, value) => match self.library.set_setting(key, value) {
-                Ok(()) => self.reload(false, None, window, cx),
+                Ok(()) => self.reload(window, cx),
                 Err(e) => self.status = e.to_string(),
             },
             Remove(targets) => self.confirm_removal(targets.clone(), window, cx),
@@ -642,5 +791,64 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowsePage, Landing, Library, LibraryFolder, MediaItem, Page, Snapshot, Startup};
+
+    #[test]
+    fn first_frame_matches_the_loaded_library() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Library::open(temp.path())?;
+        let check = |page, camera, music| -> anyhow::Result<()> {
+            let expected = Landing {
+                page,
+                camera,
+                music,
+            };
+            assert_eq!(Landing::read(&db)?, expected);
+            assert_eq!(Snapshot::read(&db, true, true)?.landing, expected);
+            Ok(())
+        };
+        let home = Page::Browse(BrowsePage::Home);
+        check(Page::Welcome, false, false)?;
+        db.set_setting("rooms", r#"[{"name":"Movie night"}]"#)?;
+        check(home, false, false)?;
+        db.set_setting("rooms", "[]")?;
+        let folder = |kind: &str| LibraryFolder {
+            kind: kind.to_owned(),
+            path: temp.path().join(kind).to_string_lossy().into_owned(),
+        };
+        db.set_folders(&[folder("Mixed")])?;
+        check(home, false, false)?;
+        db.set_folders(&[folder("Camera")])?;
+        check(Page::Camera, true, false)?;
+        db.set_folders(&[folder("Camera"), folder("Music")])?;
+        check(home, true, true)?;
+        db.set_folders(&[])?;
+        db.save(&MediaItem {
+            id: "tracked".into(),
+            path: "missing".into(),
+            title: "Tracked".into(),
+            is_virtual: true,
+            ..Default::default()
+        })?;
+        check(home, false, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn first_frame_does_not_have_to_decode_the_catalog() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Library::open(temp.path())?;
+        db.connect()?.execute(
+            "INSERT INTO media VALUES ('bad','bad.mkv','{\"title\":42}')",
+            [],
+        )?;
+        assert_eq!(Landing::read(&db)?.page, Page::Browse(BrowsePage::Home));
+        assert!(Startup::new(db).load.blocking_recv()?.is_err());
+        Ok(())
     }
 }

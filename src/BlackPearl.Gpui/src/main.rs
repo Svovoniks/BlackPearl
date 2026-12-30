@@ -327,7 +327,7 @@ fn run(mut options: Options) -> Result<()> {
     if options.default_profile_selected {
         options.background = phone::background::Window::claim(&options.data);
     }
-    let library = Library::open(&options.data)?;
+    let collection = shell::Startup::new(Library::open(&options.data)?);
     let startup = std::rc::Rc::new(std::cell::Cell::new(Ok(())));
     let outcome = startup.clone();
     let platform = gpui_platform::current_platform(false);
@@ -375,7 +375,7 @@ fn run(mut options: Options) -> Result<()> {
                         }
                     });
                 }
-                cx.new(|cx| shell::Shell::new(library, options, handoff, window, cx))
+                cx.new(|cx| shell::Shell::new(collection, options, handoff, window, cx))
             },
         );
         // A failed renderer never fires on_window_closed. End the event loop

@@ -1168,7 +1168,7 @@ impl Shell {
         self.queues
             .update(cx, |q, cx| q.set_playing(None, None, cx));
         self.return_from_player(window, cx);
-        self.reload(false, None, window, cx);
+        self.reload(window, cx);
     }
 
     fn queue_request(
@@ -1254,7 +1254,7 @@ impl Shell {
         match event {
             Back => {
                 self.return_from_player(window, cx);
-                self.reload(false, None, window, cx);
+                self.reload(window, cx);
             }
             TakeSoundBack => self.phone.take_sound_back(),
             Stopped => self.finished(window, cx),

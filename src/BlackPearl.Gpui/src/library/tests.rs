@@ -1,6 +1,27 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn batched_decoding_keeps_query_order_and_reports_the_first_invalid_row() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    let mut query = db.prepare(
+        "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<1030)
+         SELECT CAST(i AS TEXT), CAST(i AS TEXT) FROM ids ORDER BY i",
+    )?;
+    let kept = store::decode_rows(query.query([])?, |id, json| {
+        assert_eq!(id, json);
+        let n = json.parse::<usize>()?;
+        Ok((n.is_multiple_of(3)).then_some(n))
+    })?;
+    assert_eq!(kept, (0..=1030).step_by(3).collect::<Vec<_>>());
+    let result = store::decode_rows(query.query([])?, |id, _| {
+        ensure!(id != "513" && id != "900", "Invalid row {id}");
+        Ok(Some(id))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Invalid row 513");
+    Ok(())
+}
+
 #[cfg(feature = "desktop-interop")]
 #[tokio::test]
 #[ignore = "run scripts/check-gpui-interop.py with .NET 10"]

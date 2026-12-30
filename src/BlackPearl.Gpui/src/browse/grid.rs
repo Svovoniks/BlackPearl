@@ -114,7 +114,11 @@ impl Browse {
         let wide = self.cards.first().is_some_and(|c| c.level == Level::File);
         let mut view = col().size_full().min_h_0().min_w_0().child(header);
         if self.cards.is_empty() {
-            view = view.child(self.empty(cx));
+            view = view.child(match self.state {
+                CatalogState::Loading => self.pending_posters(),
+                CatalogState::Failed => self.unavailable(),
+                CatalogState::Ready => self.empty(cx),
+            });
         } else {
             // Render only the visible rows. Poster art is loaded by GPUI's image
             // pipeline when a cell comes into view, never during a text search.
@@ -254,7 +258,41 @@ impl Browse {
                     }))
             }))
     }
+    pub(super) fn pending_posters(&self) -> Div {
+        let (w, h, gap, count) = match self.route.location.page {
+            BrowsePage::Home => (140., 210., 14., (self.width / 154.).ceil() as usize),
+            BrowsePage::Music => (168., 168., 26., self.columns()),
+            _ => (168., 248., 26., self.columns()),
+        };
+        row()
+            .gap(px(gap))
+            .w_full()
+            .items_start()
+            .overflow_hidden()
+            .when(self.route.location.page != BrowsePage::Home, |r| {
+                r.mt(px(6.))
+            })
+            .children((0..count).map(|_| {
+                div()
+                    .w(px(w))
+                    .h(px(h))
+                    .flex_none()
+                    .rounded(px(12.))
+                    .bg(self.theme.elevated)
+            }))
+    }
+
+    pub(super) fn unavailable(&self) -> Div {
+        center()
+            .size_full()
+            .text_color(self.theme.muted)
+            .child("Could not read the library.")
+    }
+
     pub(super) fn counter(&self) -> Div {
+        if self.state != CatalogState::Ready {
+            return div();
+        }
         serif(count(self.cards.len(), "item"), 15., self.theme.muted)
             .flex_none()
             .ml(px(12.))
