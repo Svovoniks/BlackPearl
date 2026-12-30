@@ -31,7 +31,7 @@ impl Player {
             .p(px(3.))
             .mb(px(2.))
             .rounded(px(11.))
-            .bg(rgb(0x0b0c10));
+            .bg(rgba(0x0000001f));
         for (on, code, label) in [
             (
                 false,
@@ -54,8 +54,8 @@ impl Player {
                     .text_size(px(12.5))
                     .text_color(rgb(MUTED))
                     .when(on == mode, |d| {
-                        d.bg(self.theme.accent.opacity(0.22))
-                            .text_color(self.theme.accent)
+                        d.bg(rgba(ACTIVE))
+                            .text_color(rgb(INK))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .child(icon(code, 13., rgb(MUTED).into()))
@@ -75,7 +75,7 @@ impl Player {
                             .px(px(10.))
                             .rounded(px(11.))
                             .text_size(px(13.))
-                            .bg(rgb(0x07070a))
+                            .bg(rgba(0x0000001f))
                             .child(
                                 div()
                                     .flex_1()

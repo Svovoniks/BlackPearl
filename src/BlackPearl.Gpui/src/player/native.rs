@@ -173,6 +173,12 @@ pub(super) fn bitmap_subtitle(codec: &str) -> bool {
     )
 }
 
+// Only plain text reliably follows sub-margin-y. ASS can carry absolute
+// coordinates and bitmap cues are already laid out on the video canvas.
+pub(super) fn positioned_subtitle(codec: &str) -> bool {
+    !matches!(codec, "subrip" | "srt" | "text")
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playback {
     pub position: i64,
@@ -186,6 +192,7 @@ pub struct Playback {
     pub album: String,
     pub audio: Vec<Track>,
     pub subtitles: Vec<Track>,
+    pub positioned_subtitles: bool,
 }
 
 pub struct Frame {
@@ -491,6 +498,7 @@ impl Client {
         let mut channels = Vec::new();
         state.audio.clear();
         state.subtitles.clear();
+        state.positioned_subtitles = false;
         state.audio_only = true;
         let count = self
             .property("track-list/count")
@@ -520,7 +528,11 @@ impl Client {
             let selected = get("selected") == "yes"
                 && (kind != "sub" || self.property("sub-visibility") != "no");
             let external = (get("external") == "yes").then(|| get("external-filename"));
-            let bitmap = bitmap_subtitle(&get("codec"));
+            let codec = get("codec");
+            if kind == "sub" && selected {
+                state.positioned_subtitles |= positioned_subtitle(&codec);
+            }
+            let bitmap = bitmap_subtitle(&codec);
             list.push(Track {
                 status: LanguageStatus::Tagged,
                 id,

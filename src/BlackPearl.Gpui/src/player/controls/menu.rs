@@ -55,7 +55,7 @@ impl MenuMotion {
         }
         self.opening = None;
     }
-    pub fn folding(&self, window: &Window) -> Option<Div> {
+    pub fn folding(&self, window: &Window, panel: impl IntoElement) -> Option<Div> {
         let (at, card) = self.closing?;
         let t = at.elapsed().as_secs_f32() / 0.230;
         if t >= 1. {
@@ -77,9 +77,7 @@ impl MenuMotion {
                 .w(px(card.start_width + (card.width - card.start_width) * open))
                 .h(px(28. + (card.height - 28.) * open))
                 .rounded(px(14.))
-                .bg(rgba(0x17181ff7))
-                .border_1()
-                .border_color(rgba(LINE))
+                .child(panel)
                 .opacity(((1. - t) * 4.).min(1.)),
         )
     }
@@ -91,21 +89,24 @@ impl MenuMotion {
         layout: Layout,
         width: f32,
         window: &Window,
+        panel: impl IntoElement,
     ) -> Div {
         let origin = if self.folded(menu) { Menu::More } else { menu };
         let anchor = self.anchors[origin as usize].get();
         let left = anchor
             .map_or((layout.width - width) / 2., |bounds| {
-                f32::from(bounds.origin.x) - 1.
+                f32::from(bounds.origin.x)
             })
             .clamp(10., (layout.width - width - 10.).max(10.));
         let initial = anchor
-            .map_or(96., |bounds| f32::from(bounds.size.width) + 2.)
+            .map_or(96., |bounds| f32::from(bounds.size.width))
             .min(width);
         let elapsed = self.opening.map_or(1., |at| at.elapsed().as_secs_f32());
-        let grow = ease(elapsed / 0.340);
-        let opacity = ease((elapsed - 0.110) / 0.200);
-        let drift = 10. * (1. - ease((elapsed - 0.110) / 0.260));
+        // The text is laid out at full width. Reveal it once the edges of
+        // the expanding panel are within the content padding.
+        let grow = ease(elapsed / 0.230);
+        let opacity = ease((elapsed - 0.180) / 0.160);
+        let drift = 4. * (1. - ease((elapsed - 0.180) / 0.190));
         if elapsed < 0.370 {
             window.request_animation_frame();
         }
@@ -147,11 +148,12 @@ impl MenuMotion {
             .h(px(card.height))
             .rounded(px(14.))
             .shadow_lg()
-            .bg(rgba(0x17181ff7))
+            .child(panel)
             .overflow_hidden()
             .occlude()
             .on_children_prepainted(move |children, window, _| {
-                if let Some(bounds) = children.first() {
+                // Measure the content, excluding the absolute glass layer.
+                if let Some(bounds) = children.last() {
                     let h = f32::from(bounds.size.height);
                     if h != measured.replace(h) {
                         window.request_animation_frame();
