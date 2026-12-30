@@ -21,6 +21,12 @@ const TRACK: u32 = 0xeaf0ec3b;
 const THUMB: u32 = 0xf2f5f3;
 const DOCK_HEIGHT: f32 = 66.;
 const DOCK_BOTTOM: f32 = 16.;
+const GROUP_HEIGHT: f32 = 28.;
+const PIP_BOTTOM: f32 = 12.;
+const CONTROL_CLEARANCE: f32 = 20.;
+const PIP_FOOTER: f32 = PIP_BOTTOM + GROUP_HEIGHT + CONTROL_CLEARANCE;
+const PIP_TITLE_HEIGHT: f32 = 20.;
+const PIP_TITLE_GAP: f32 = 6.;
 const VOLUME_BOTTOM: f32 = DOCK_BOTTOM + 9. + 28. + 8.;
 const VOLUME_HEIGHT: f32 = 136.;
 
@@ -34,7 +40,7 @@ fn column() -> Div {
     div().flex().flex_col()
 }
 fn group() -> Div {
-    row().h(px(28.)).rounded(px(14.))
+    row().h(px(GROUP_HEIGHT)).rounded(px(14.))
 }
 pub(crate) fn time(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
@@ -66,7 +72,32 @@ fn timeline_fraction(position: i64, duration: i64) -> f32 {
     position.clamp(0, duration) as f32 / duration as f32
 }
 
+fn show_quality_offer(room: &room::Room, pip: bool, host: bool) -> bool {
+    !pip && host && room.offer.is_some()
+}
+
 impl Layout {
+    fn subtitle_margin(self, pip: bool, visible: bool) -> u32 {
+        if !visible {
+            return 22;
+        }
+        // libmpv uses a 720-line reference frame. Both docks use fixed DIP sizes.
+        let footer = if pip {
+            PIP_FOOTER
+        } else {
+            DOCK_BOTTOM + DOCK_HEIGHT + CONTROL_CLEARANCE
+        };
+        (720. * footer / self.height.max(1.))
+            .ceil()
+            .clamp(22., 320.) as u32
+    }
+
+    fn pip_cover_size(self) -> f32 {
+        // Keep the title stationary when the transport appears or disappears.
+        let available = self.height - PIP_FOOTER - PIP_TITLE_GAP - PIP_TITLE_HEIGHT;
+        (self.height * 0.65).min((available - 16.).max(1.))
+    }
+
     fn new(w: f32, h: f32, episode_end: bool) -> Self {
         let dock_width = (w - if h < 420. { 20. } else { 32. }).clamp(1., 1010.);
         let output_width: f32 = 64.
@@ -1389,7 +1420,7 @@ impl Player {
             .unwrap_or(&self.state.album);
         let cover = music.and_then(|m| m.cover.clone());
         let size = if pip {
-            layout.height * 0.65
+            layout.pip_cover_size()
         } else {
             (layout.height - 370.).clamp(84., 320.)
         };
@@ -1398,7 +1429,7 @@ impl Player {
             .justify_center()
             .items_center()
             .bg(rgb(0x0b0b0e))
-            .pb(px(if pip { 0. } else { 74. }))
+            .pb(px(if pip { PIP_FOOTER } else { 74. }))
             .child(
                 center()
                     .size(px(size))
@@ -1406,7 +1437,7 @@ impl Player {
                     .rounded(px(14.))
                     .overflow_hidden()
                     .shadow_lg()
-                    .mb(px(if pip { 6. } else { 28. }))
+                    .mb(px(if pip { PIP_TITLE_GAP } else { 28. }))
                     .when(cover.is_none(), |el| {
                         el.child(icon(0xe8d6, size * 0.3, rgb(0x6b6d7a).into()))
                     })
@@ -1417,7 +1448,7 @@ impl Player {
             .child(
                 div()
                     .text_size(px(if pip { 15. } else { 30. }))
-                    .line_height(px(if pip { 20. } else { 40. }))
+                    .line_height(px(if pip { PIP_TITLE_HEIGHT } else { 40. }))
                     .max_w(relative(0.85))
                     .truncate()
                     .font_weight(FontWeight::BOLD)
@@ -1590,7 +1621,7 @@ impl Player {
                 d.child(
                     group()
                         .absolute()
-                        .bottom(px(12.))
+                        .bottom(px(PIP_BOTTOM))
                         .p(px(2.))
                         .occlude()
                         .child(self.frost(PANEL, 14.))
@@ -1638,19 +1669,26 @@ impl Render for Player {
             self.fullscreen = window.is_fullscreen();
         }
         let viewport = window.viewport_size();
-        if (pip || self.pip.is_none()) && self.viewport_height != f32::from(viewport.height) {
-            self.viewport_height = viewport.height.into();
-            self.sync_subtitle_margin();
-        }
         let show_controls = self.controls_visible && (!pip || window.is_window_hovered());
-        self.prepare_backdrop(
-            viewport,
-            show_controls
-                || self.countdown.is_some()
-                || (self.in_room && (!self.room.notices.is_empty() || self.room.offer.is_some())),
-        );
         let near_end = self.episode_action && self.music.is_none() && !self.state.audio_only;
         let mut layout = Layout::new(viewport.width.into(), viewport.height.into(), near_end);
+        // Follow what is actually drawn, including PiP hover, exit and resize.
+        if (pip || self.pip.is_none())
+            && let Some(session) = &self.session
+        {
+            let margin =
+                layout.subtitle_margin(pip, show_controls || (pip && self.countdown.is_some()));
+            if self.last_subtitle_margin != Some(margin) {
+                session.send(Command::SubtitleMargin(margin));
+                self.last_subtitle_margin = Some(margin);
+            }
+        }
+        let show_offer = self.in_room && show_quality_offer(&self.room, pip, self.is_host);
+        let show_notices = self.in_room && !self.room.notices.is_empty();
+        self.prepare_backdrop(
+            viewport,
+            show_controls || self.countdown.is_some() || show_notices || show_offer,
+        );
         let pills = if self.controls_visible && !pip {
             self.fit_pills(&mut layout, window)
         } else {
@@ -1743,7 +1781,7 @@ impl Render for Player {
                 }
             }
         }
-        if self.in_room && !self.room.notices.is_empty() {
+        if show_notices {
             root = root.child(
                 column()
                     .absolute()
@@ -1776,11 +1814,7 @@ impl Render for Player {
             root = root.child(self.up_next(layout, true, cx));
         }
         if !pip {
-            let offer = self
-                .room
-                .offer
-                .as_ref()
-                .filter(|_| self.in_room && self.is_host);
+            let offer = self.room.offer.as_ref().filter(|_| show_offer);
             if offer.is_some() || self.countdown.is_some() {
                 let width = (layout.width - 16.).clamp(240., 340.);
                 let bottom = if self.controls_visible {
@@ -1893,6 +1927,39 @@ impl Render for ControlHint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pip_subtitles_clear_the_transport_only_while_visible() {
+        for height in [135., 180., 270., 540.] {
+            let layout = Layout::new(height * 16. / 9., height, false);
+            let bottom = layout.subtitle_margin(true, true) as f32 * height / 720.;
+            assert!(bottom >= PIP_BOTTOM + GROUP_HEIGHT);
+            assert_eq!(layout.subtitle_margin(true, false), 22);
+        }
+        let main = Layout::new(1280., 720., false);
+        assert_eq!(main.subtitle_margin(false, true), 102);
+        assert_eq!(main.subtitle_margin(false, false), 22);
+    }
+
+    #[test]
+    fn pip_artwork_and_title_fit_above_the_transport() {
+        for height in [135., 180., 270., 540.] {
+            let layout = Layout::new(height * 16. / 9., height, false);
+            let cover = layout.pip_cover_size();
+            assert!(cover > 0.);
+            assert!(cover + PIP_TITLE_GAP + PIP_TITLE_HEIGHT <= height - PIP_FOOTER);
+        }
+    }
+
+    #[test]
+    fn only_a_visible_host_offer_needs_frost() {
+        let mut room = room::Room::default();
+        assert!(!show_quality_offer(&room, false, true));
+        room.offer = Some(("720p", "Switch quality?".into()));
+        assert!(show_quality_offer(&room, false, true));
+        assert!(!show_quality_offer(&room, true, true));
+        assert!(!show_quality_offer(&room, false, false));
+    }
+
     #[test]
     fn track_coordinates_are_clamped_at_common_display_scales() {
         for scale in [1., 1.25, 1.5, 1.75] {

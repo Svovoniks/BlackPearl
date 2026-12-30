@@ -325,7 +325,7 @@ pub struct Player {
     over_controls: ControlHover,
     last_progress: Instant,
     reported: Option<(i64, i64, bool)>,
-    viewport_height: f32,
+    last_subtitle_margin: Option<u32>,
     size: (u32, u32),
     pip: Option<AnyWindowHandle>,
     pip_bounds: Option<Bounds<gpui::Pixels>>,
@@ -436,7 +436,7 @@ impl Player {
             over_controls: Default::default(),
             last_progress: Instant::now(),
             reported: None,
-            viewport_height: window.viewport_size().height.into(),
+            last_subtitle_margin: None,
             size: output_size(window),
             pip: None,
             pip_bounds: None,
@@ -509,7 +509,7 @@ impl Player {
         };
         let frames = session.frame_ready.clone();
         self.session = Some(session);
-        self.sync_subtitle_margin();
+        self.last_subtitle_margin = None;
         self.poller = Some(cx.spawn(async move |this, cx| {
             loop {
                 // Present frames on the renderer's clock. Keep controls, audio-only
@@ -1103,7 +1103,6 @@ impl Player {
                 });
             }
             self.controls_visible = visible;
-            self.sync_subtitle_margin();
             redraw = true;
         }
         if redraw {
@@ -1119,21 +1118,8 @@ impl Player {
         self.cursor_idle = false;
         if !self.controls_visible {
             self.controls_visible = true;
-            self.sync_subtitle_margin();
             cx.notify();
         }
-    }
-    fn sync_subtitle_margin(&self) {
-        // libmpv specifies vertical subtitle margins in a 720-line reference
-        // frame. The dock has a fixed height in device-independent units.
-        let margin = if self.controls_visible && self.pip.is_none() {
-            (720. * 102. / self.viewport_height.max(1.))
-                .ceil()
-                .clamp(22., 320.) as u32
-        } else {
-            22
-        };
-        self.send(Command::SubtitleMargin(margin));
     }
 
     fn can(&self, action: Action) -> bool {
@@ -1505,7 +1491,6 @@ impl Player {
                         this.volume_hovered = None;
                         this.volume_shown = None;
                         this.controls_visible = false;
-                        this.sync_subtitle_margin();
                     });
                     let weak = player.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
@@ -1534,7 +1519,6 @@ impl Player {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             });
-            self.sync_subtitle_margin();
         }
     }
     fn restore_main(&mut self, cx: &mut Context<Self>) {
