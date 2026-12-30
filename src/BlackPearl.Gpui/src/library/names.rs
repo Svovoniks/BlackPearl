@@ -261,44 +261,53 @@ fn year_at(s: &str) -> Option<(usize, i32)> {
         .and_then(|m| m.as_str().parse().ok().map(|year| (m.start(), year)))
 }
 
-// Allow different encodes of a dated film to share a subtitle pack. Keep
-// part and episode numbers significant, including anything after the year.
+// Fold case and punctuation, but keep token boundaries. The library's
+// general title normalization would turn episode 1.5 into episode 15.
+pub(super) fn subtitle_key(raw: &str) -> String {
+    static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\pL\pN\pM]+").unwrap());
+    SEPARATORS
+        .replace_all(&raw.nfc().collect::<String>(), ".")
+        .trim_matches('.')
+        .to_lowercase()
+}
+
+// Allow different encodes of a dated film to share a subtitle pack. Check
+// the whole name first, including tokens beyond the resolution or codec.
 pub(super) fn movie_release(raw: &str) -> Option<String> {
-    static PART: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[^\pL\pN])(?:cd|dis[ck]|part|pt)[ ._-]*[0-9]+(?:[^\pL\pN]|$)")
-            .unwrap()
-    });
-    if PART.is_match(raw) {
+    pattern!(
+        PART,
+        r"(?:^|\.)(?:(?:cd|dis[ck]|part|pt|vol(?:ume)?)(?:\.|\d)|(?:season|s|ep?|episode)\.?\d)"
+    );
+    pattern!(
+        TECHNICAL,
+        r"\.(?:[hx]\.26[45]|10\.bit|(?:aac|ac3|eac3|ddp?|dts|truehd|flac|opus)\.?[12567]\.[01](?:\.[24])?)\b"
+    );
+    pattern!(NUMBER, r"\.\d+(?:of\d+)?(?:\.|$)");
+    let key = subtitle_key(raw);
+    if PART.is_match(&key) || SEASON_EP.is_match(&key) || EP.is_match(&key) {
         return None;
     }
-    let text = RELEASE.replace(raw, "");
+    let text = RELEASE.replace(&key, "");
     let (year, _) = year_at(&text)?;
-    if normalized(&text[..year]).is_empty() || SEASON_EP.is_match(raw) || EP.is_match(raw) {
+    if year == 0 {
         return None;
     }
+    // Keep numbers from known tags like H.264 and AAC5.1 out of the
+    // check for a bare episode number or a part such as 1of2.
     let end = year + 4;
-    match normalized(&text[end..]).as_str() {
-        "" | "dual" | "remastered" => Some(normalized(&text[..end])),
+    if NUMBER.is_match(&TECHNICAL.replace_all(&key[end..], "")) {
+        return None;
+    }
+    match text[end..].trim_start_matches('.') {
+        "" | "dual" | "remastered" => Some(key[..end].to_owned()),
         _ => None,
     }
 }
 
-pub(super) fn has_stem_boundary(raw: &str, prefix: &str) -> bool {
-    raw.match_indices(|c: char| !c.is_alphanumeric())
-        .any(|(i, _)| normalized(&raw[..i]) == prefix)
-}
-
-pub(super) fn without_dual_tag(video: &str, subtitle: &str) -> bool {
-    static DUAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[ ._-]dual[ ._-]").unwrap());
-    let Some(tag) = DUAL.find(video) else {
-        return false;
-    };
-    if year_at(&video[..tag.start()]).is_none() {
-        return false;
-    }
-    let prefix = normalized(&DUAL.replace(video, "."));
-    let key = normalized(subtitle);
-    key == prefix || key.starts_with(&prefix) && has_stem_boundary(subtitle, &prefix)
+pub(super) fn without_dual_tag(key: &str) -> Option<String> {
+    let (title, release) = key.split_once(".dual.")?;
+    year_at(title)?;
+    Some(format!("{title}.{release}"))
 }
 
 fn title_and_year(s: &str) -> (String, Option<i32>) {

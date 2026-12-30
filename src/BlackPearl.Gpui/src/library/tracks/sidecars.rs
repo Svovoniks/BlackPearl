@@ -1,7 +1,7 @@
 //! One subtitle lookup for the scanner, Search, Details and the player.
 //! List a season once and open only the requested episode's subfolder.
 use super::*;
-use names::{name, stem};
+use names::{name, stem, subtitle_key};
 
 fn is_subtitle(path: &Path) -> bool {
     matches!(
@@ -117,6 +117,22 @@ pub(crate) fn subtitle_language(file: &Path) -> Option<&'static str> {
     None
 }
 
+// A following number can extend an episode (1 -> 10 or 1.5). A release
+// token like 1080p after a separator is still a valid subtitle suffix.
+fn matches_stem(key: &str, prefix: &str) -> bool {
+    let Some(suffix) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    let Some(suffix) = suffix.strip_prefix('.') else {
+        return false;
+    };
+    let next = suffix.split('.').next().unwrap_or_default();
+    !(prefix.ends_with(char::is_numeric) && next.chars().all(char::is_numeric))
+}
+
 #[derive(Default)]
 struct Index {
     // Sorted for prefix lookups even when hundreds of videos share a folder.
@@ -129,19 +145,19 @@ impl Index {
     fn new(listing: &local::Listing) -> Self {
         let mut index = Self::default();
         for path in listing.files.iter().filter(|p| is_subtitle(p)) {
-            index.named.push((normalized(stem(path)), path.clone()));
+            index.named.push((subtitle_key(stem(path)), path.clone()));
         }
         for folder in listing.folders.iter().filter(|p| subtitle_folder(p)) {
             let subs = read_subtitles(folder);
             for dir in subs.folders {
                 index
                     .folders
-                    .entry(normalized(name(&dir)))
+                    .entry(subtitle_key(name(&dir)))
                     .or_default()
                     .push(dir);
             }
             for path in subs.files.into_iter().filter(|p| is_subtitle(p)) {
-                index.named.push((normalized(stem(&path)), path));
+                index.named.push((subtitle_key(stem(&path)), path));
             }
         }
         index.named.sort_unstable();
@@ -164,8 +180,10 @@ impl Index {
                 return index;
             }
         }
-        let numeric_video = stem(video).bytes().all(|b| b.is_ascii_digit());
-        for (_, path) in &index.named {
+        let key = subtitle_key(stem(video));
+        let numeric_video = key.chars().all(|c| c.is_numeric() || c == '.');
+        let variant = names::without_dual_tag(&key);
+        for (key, path) in &index.named {
             if extension(path) == "txt" {
                 continue;
             }
@@ -175,9 +193,12 @@ impl Index {
                 && !(numeric_video && numbered)
                 && label_language(path).is_some();
             // A DUAL audio tag is sometimes present only on the video.
-            let variant =
-                single && in_subs && !label && names::without_dual_tag(stem(video), stem(path));
-            if label || variant {
+            let matches_variant = single
+                && in_subs
+                && variant
+                    .as_ref()
+                    .is_some_and(|prefix| matches_stem(key, prefix));
+            if label || matches_variant {
                 index.shared.push(path.clone());
             }
         }
@@ -185,7 +206,7 @@ impl Index {
     }
 
     fn files(&self, file: &Path) -> Vec<PathBuf> {
-        let prefix = normalized(stem(file));
+        let prefix = subtitle_key(stem(file));
         if prefix.is_empty() {
             return Vec::new();
         }
@@ -195,15 +216,9 @@ impl Index {
             .iter()
             .take_while(|(key, _)| key.starts_with(&prefix))
         {
-            // Normalization removes the dot in both "1.1080p" and "10.en".
-            // A separator after the video stem starts a new number.
-            if prefix.ends_with(|c: char| c.is_ascii_digit())
-                && key[prefix.len()..].starts_with(|c: char| c.is_ascii_digit())
-                && !names::has_stem_boundary(stem(path), &prefix)
-            {
-                continue;
+            if matches_stem(key, &prefix) {
+                files.push(path.clone());
             }
-            files.push(path.clone());
         }
         if let Some(folders) = self.folders.get(&prefix) {
             for dir in folders {
@@ -238,7 +253,7 @@ pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
 }
 
 // Keep the room's stricter dot-delimited filename rule for loose files.
-// A fuzzy local prefix (e.g. Film matching Film2) must never share a file.
+// Punctuation variants accepted locally don't authorize sharing a file.
 pub(crate) fn shareable_subtitles(file: &Path) -> Vec<PathBuf> {
     let Some(dir) = file.parent() else {
         return vec![];

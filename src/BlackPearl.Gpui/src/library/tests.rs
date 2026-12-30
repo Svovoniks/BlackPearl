@@ -356,6 +356,27 @@ fn subtitle_prefix_keeps_separate_numbers_but_rejects_longer_episode_numbers() -
 }
 
 #[test]
+fn subtitle_folders_and_files_preserve_fractional_episode_numbers() -> Result<()> {
+    let f = Fixture::new()?;
+    for (number, language) in [("1", "de"), ("1.5", "en"), ("15", "fr")] {
+        f.file(&format!("Harbor - {number}.mkv"), "video")?;
+        f.file(&format!("Subs/harbor_{number}/{language}.srt"), "caption")?;
+        f.file(&format!("Subs/Harbor - {number}.{language}.srt"), "caption")?;
+    }
+    for (number, language) in [("1", "de"), ("1.5", "en"), ("15", "fr")] {
+        let path = f.path(&format!("Harbor - {number}.mkv"));
+        let expected = [
+            f.path(&format!("Subs/Harbor - {number}.{language}.srt")),
+            f.path(&format!("Subs/harbor_{number}/{language}.srt")),
+        ];
+        assert_eq!(subtitle_files(&path), expected, "{number}");
+        assert_eq!(shareable_subtitles(&path), expected, "{number}");
+        assert_eq!(tracks::Sidecars::default().list(&path, None), language);
+    }
+    Ok(())
+}
+
+#[test]
 fn subtitle_labels_do_not_borrow_another_episode_in_a_partial_season() -> Result<()> {
     for (video, own, other) in [
         ("1.mkv", "1.fr.srt", "10.en.srt"),
@@ -365,6 +386,16 @@ fn subtitle_labels_do_not_borrow_another_episode_in_a_partial_season() -> Result
             "Harbor.2024.DUAL.S01E1.mkv",
             "Subs/Harbor.2024.S01E1.fr.srt",
             "Subs/Harbor.2024.S01E10.en.srt",
+        ),
+        (
+            "Harbor.2024.DUAL.S01E15.mkv",
+            "Subs/Harbor.2024.S01E15.fr.srt",
+            "Subs/Harbor.2024.S01E1.5.en.srt",
+        ),
+        (
+            "Harbor.2024.DUAL.S01E1.mkv",
+            "Subs/Harbor.2024.S01E1.fr.srt",
+            "Subs/Harbor.2024.S01E1.5.en.srt",
         ),
     ] {
         let f = Fixture::new()?;
@@ -379,8 +410,19 @@ fn subtitle_labels_do_not_borrow_another_episode_in_a_partial_season() -> Result
 }
 
 #[test]
-fn subtitle_labels_are_not_shared_across_discs_or_parts() -> Result<()> {
-    for label in ["[CD#]", "(Part.#)", "Disc-#", "{Pt #}"] {
+fn subtitle_labels_are_not_shared_across_discs_parts_or_episodes() -> Result<()> {
+    for label in [
+        "[CD#]",
+        "(Part.#)",
+        "Disc-#",
+        "{Pt #}",
+        "Part.#of2",
+        "CD#of2",
+        "{S01E0#}",
+        "H.264.AAC5.1.[Part.#of2]",
+        "0#of02",
+        "0#",
+    ] {
         let f = Fixture::new()?;
         f.file("Subs/2_English.srt", "caption")?;
         let part = |n: &str| format!("Harbor.2024.1080p.{}.mkv", label.replace('#', n));
@@ -389,6 +431,10 @@ fn subtitle_labels_are_not_shared_across_discs_or_parts() -> Result<()> {
         for path in [first, second] {
             assert!(subtitle_files(&path).is_empty(), "{label}");
             assert!(shareable_subtitles(&path).is_empty(), "{label}");
+            assert!(
+                tracks::Sidecars::default().list(&path, None).is_empty(),
+                "{label}"
+            );
         }
     }
     Ok(())
@@ -508,7 +554,7 @@ fn subtitle_packs_skip_hidden_folders_and_links() -> Result<()> {
 fn shared_release_labels_require_one_film_and_year() -> Result<()> {
     let f = Fixture::new()?;
     let first = f.file("Harbor.2001.BDRip.1080p.mkv", "v")?;
-    let second = f.file("Harbor.2001.REMASTERED.1080p.mp4", "v")?;
+    let second = f.file("Harbor.2001.REMASTERED.1080p.H.264.AAC5.1.mp4", "v")?;
     let subs = f.file("Subs/2_English.srt", "track")?;
     let own = f.file("Subs/Harbor.2001.BDRip.1080p.fr.srt", "track")?;
     assert_eq!(subtitle_files(&first), [subs.clone(), own.clone()]);
