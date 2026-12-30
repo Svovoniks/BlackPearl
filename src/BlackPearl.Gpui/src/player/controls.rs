@@ -92,6 +92,16 @@ impl Layout {
             .clamp(22., 320.) as u32
     }
 
+    fn pip_transport_bottom(self, centered: bool) -> f32 {
+        if centered {
+            // Use the original PiP play position so bottom cues stay clear
+            // without shrinking or shifting the picture on hover.
+            (self.height - GROUP_HEIGHT) / 2.
+        } else {
+            PIP_BOTTOM
+        }
+    }
+
     fn pip_cover_size(self) -> f32 {
         // Keep the title stationary when the transport appears or disappears.
         let available = self.height - PIP_FOOTER - PIP_TITLE_GAP - PIP_TITLE_HEIGHT;
@@ -1613,7 +1623,7 @@ impl Player {
                     ),
             )
     }
-    fn pip_controls(&self, cx: &Context<Self>) -> Div {
+    fn pip_controls(&self, bottom: f32, cx: &Context<Self>) -> Div {
         center()
             .absolute()
             .inset_0()
@@ -1621,7 +1631,7 @@ impl Player {
                 d.child(
                     group()
                         .absolute()
-                        .bottom(px(PIP_BOTTOM))
+                        .bottom(px(bottom))
                         .p(px(2.))
                         .occlude()
                         .child(self.frost(PANEL, 14.))
@@ -1670,14 +1680,17 @@ impl Render for Player {
         }
         let viewport = window.viewport_size();
         let show_controls = self.controls_visible && (!pip || window.is_window_hovered());
-        let near_end = self.episode_action && self.music.is_none() && !self.state.audio_only;
+        let audio_only = self.music.is_some() || self.state.audio_only;
+        let near_end = self.episode_action && !audio_only;
         let mut layout = Layout::new(viewport.width.into(), viewport.height.into(), near_end);
+        let centered_transport = pip && !audio_only && self.state.positioned_subtitles;
         // Follow what is actually drawn, including PiP hover, exit and resize.
         if (pip || self.pip.is_none())
             && let Some(session) = &self.session
         {
-            let margin =
-                layout.subtitle_margin(pip, show_controls || (pip && self.countdown.is_some()));
+            let footer_visible =
+                (show_controls && !centered_transport) || (pip && self.countdown.is_some());
+            let margin = layout.subtitle_margin(pip, footer_visible);
             if self.last_subtitle_margin != Some(margin) {
                 session.send(Command::SubtitleMargin(margin));
                 self.last_subtitle_margin = Some(margin);
@@ -1742,7 +1755,7 @@ impl Render for Player {
                 .top_0()
                 .size_full()
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::surface_press));
-            if self.music.is_some() || self.state.audio_only {
+            if audio_only {
                 surface = surface.child(self.music_view(layout, pip));
             } else if let Some(frame) = &self.frame {
                 surface = surface.child(
@@ -1757,7 +1770,8 @@ impl Render for Player {
         }
         if show_controls {
             if pip {
-                root = root.child(self.pip_controls(cx));
+                root = root
+                    .child(self.pip_controls(layout.pip_transport_bottom(centered_transport), cx));
             } else {
                 root = root
                     .child(self.header(layout, window, cx))
@@ -1938,6 +1952,31 @@ mod tests {
         let main = Layout::new(1280., 720., false);
         assert_eq!(main.subtitle_margin(false, true), 102);
         assert_eq!(main.subtitle_margin(false, false), 22);
+    }
+
+    #[test]
+    fn pip_transport_clears_positioned_subtitles_without_moving_the_cues() {
+        for height in [135., 180., 270., 540.] {
+            let layout = Layout::new(height * 16. / 9., height, false);
+            for codec in [
+                "ass",
+                "ssa",
+                "hdmv_pgs_subtitle",
+                "dvd_subtitle",
+                "dvb_subtitle",
+            ] {
+                let bottom = layout.pip_transport_bottom(native::positioned_subtitle(codec));
+                // Keep the bottom quarter free even for cues with fixed coordinates.
+                assert!(bottom >= height / 4., "{codec} at {height}");
+                assert!(bottom + GROUP_HEIGHT <= height);
+            }
+            for codec in ["subrip", "srt", "text"] {
+                assert_eq!(
+                    layout.pip_transport_bottom(native::positioned_subtitle(codec)),
+                    PIP_BOTTOM
+                );
+            }
+        }
     }
 
     #[test]
