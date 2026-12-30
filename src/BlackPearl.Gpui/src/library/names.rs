@@ -265,7 +265,8 @@ fn year_at(s: &str) -> Option<(usize, i32)> {
 // part and episode numbers significant, including anything after the year.
 pub(super) fn movie_release(raw: &str) -> Option<String> {
     static PART: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[ ._-])(?:cd|dis[ck]|part|pt)[ ._-]*[0-9]+(?:[ ._-]|$)").unwrap()
+        Regex::new(r"(?i)(?:^|[^\pL\pN])(?:cd|dis[ck]|part|pt)[ ._-]*[0-9]+(?:[^\pL\pN]|$)")
+            .unwrap()
     });
     if PART.is_match(raw) {
         return None;
@@ -282,6 +283,11 @@ pub(super) fn movie_release(raw: &str) -> Option<String> {
     }
 }
 
+pub(super) fn has_stem_boundary(raw: &str, prefix: &str) -> bool {
+    raw.match_indices(|c: char| !c.is_alphanumeric())
+        .any(|(i, _)| normalized(&raw[..i]) == prefix)
+}
+
 pub(super) fn without_dual_tag(video: &str, subtitle: &str) -> bool {
     static DUAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[ ._-]dual[ ._-]").unwrap());
     let Some(tag) = DUAL.find(video) else {
@@ -290,8 +296,9 @@ pub(super) fn without_dual_tag(video: &str, subtitle: &str) -> bool {
     if year_at(&video[..tag.start()]).is_none() {
         return false;
     }
-    let stripped = DUAL.replace(video, ".");
-    normalized(subtitle).starts_with(&normalized(&stripped))
+    let prefix = normalized(&DUAL.replace(video, "."));
+    let key = normalized(subtitle);
+    key == prefix || key.starts_with(&prefix) && has_stem_boundary(subtitle, &prefix)
 }
 
 fn title_and_year(s: &str) -> (String, Option<i32>) {

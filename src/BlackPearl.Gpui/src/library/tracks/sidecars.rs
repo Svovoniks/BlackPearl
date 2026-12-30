@@ -34,11 +34,11 @@ fn is_subtitle(path: &Path) -> bool {
 }
 
 fn read_subtitles(folder: &Path) -> local::Listing {
-    let listing = local::Listing::read(folder);
-    if listing.files.iter().any(|p| name(p) == ".nomedia") {
+    // Match the scanner even when the marker itself is a link.
+    if folder.join(".nomedia").is_file() {
         return local::Listing::default();
     }
-    listing
+    local::Listing::read(folder)
 }
 
 fn subtitle_folder(path: &Path) -> bool {
@@ -71,14 +71,14 @@ fn descriptor(word: &str) -> bool {
 // Require a whole track label, e.g. 2_English, English-SDH or Spanish.spa.
 fn label_language(file: &Path) -> Option<&'static str> {
     let label = stem(file).to_lowercase();
+    // Only the pack convention "2_English" carries a track number.
+    // "2.en" can belong to a different episode even with one video present.
+    let label = label
+        .split_once('_')
+        .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(label.as_str(), |(_, rest)| rest);
     let mut parts = label.split(['.', '_', ' ']).filter(|p| !p.is_empty());
-    let first = parts.next()?;
-    let word = if first.bytes().all(|b| b.is_ascii_digit()) {
-        parts.next()?
-    } else {
-        first
-    };
-    let mut tokens = word.split('-');
+    let mut tokens = parts.next()?.split('-');
     let base = tokens.next()?;
     let code = language(base)?;
     for token in tokens {
@@ -164,13 +164,16 @@ impl Index {
                 return index;
             }
         }
+        let numeric_video = stem(video).bytes().all(|b| b.is_ascii_digit());
         for (_, path) in &index.named {
             if extension(path) == "txt" {
                 continue;
             }
             let in_subs = path.parent() != video.parent();
             let numbered = stem(path).starts_with(|c: char| c.is_ascii_digit());
-            let label = (in_subs || numbered) && label_language(path).is_some();
+            let label = (in_subs || numbered)
+                && !(numeric_video && numbered)
+                && label_language(path).is_some();
             // A DUAL audio tag is sometimes present only on the video.
             let variant =
                 single && in_subs && !label && names::without_dual_tag(stem(video), stem(path));
@@ -196,9 +199,7 @@ impl Index {
             // A separator after the video stem starts a new number.
             if prefix.ends_with(|c: char| c.is_ascii_digit())
                 && key[prefix.len()..].starts_with(|c: char| c.is_ascii_digit())
-                && !stem(path)
-                    .match_indices(|c: char| !c.is_alphanumeric())
-                    .any(|(i, _)| normalized(&stem(path)[..i]) == prefix)
+                && !names::has_stem_boundary(stem(path), &prefix)
             {
                 continue;
             }

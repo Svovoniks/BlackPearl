@@ -356,6 +356,60 @@ fn subtitle_prefix_keeps_separate_numbers_but_rejects_longer_episode_numbers() -
 }
 
 #[test]
+fn subtitle_labels_do_not_borrow_another_episode_in_a_partial_season() -> Result<()> {
+    for (video, own, other) in [
+        ("1.mkv", "1.fr.srt", "10.en.srt"),
+        ("01.mp4", "Subs/01.fr.srt", "Subs/02.en.srt"),
+        ("01.mp4", "Subs/01.fr.srt", "Subs/02_English.srt"),
+        (
+            "Harbor.2024.DUAL.S01E1.mkv",
+            "Subs/Harbor.2024.S01E1.fr.srt",
+            "Subs/Harbor.2024.S01E10.en.srt",
+        ),
+    ] {
+        let f = Fixture::new()?;
+        let path = f.file(video, "video")?;
+        let caption = f.file(own, "caption")?;
+        f.file(other, "other")?;
+        assert_eq!(subtitle_files(&path), [caption.clone()], "{video}");
+        assert_eq!(shareable_subtitles(&path), [caption], "{video}");
+        assert_eq!(tracks::Sidecars::default().list(&path, None), "fr");
+    }
+    Ok(())
+}
+
+#[test]
+fn subtitle_labels_are_not_shared_across_discs_or_parts() -> Result<()> {
+    for label in ["[CD#]", "(Part.#)", "Disc-#", "{Pt #}"] {
+        let f = Fixture::new()?;
+        f.file("Subs/2_English.srt", "caption")?;
+        let part = |n: &str| format!("Harbor.2024.1080p.{}.mkv", label.replace('#', n));
+        let first = f.file(&part("1"), "video")?;
+        let second = f.file(&part("2"), "video")?;
+        for path in [first, second] {
+            assert!(subtitle_files(&path).is_empty(), "{label}");
+            assert!(shareable_subtitles(&path).is_empty(), "{label}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn subtitle_labels_respect_linked_nomedia_markers_at_both_levels() -> Result<()> {
+    let f = Fixture::new()?;
+    let video = f.file("Harbor.mkv", "video")?;
+    let marker = f.file("hidden", "")?;
+    for folder in ["Subs", "Subtitles/Harbor"] {
+        f.file(&format!("{folder}/English.srt"), "caption")?;
+        std::os::unix::fs::symlink(&marker, f.path(folder).join(".nomedia"))?;
+    }
+    assert!(subtitle_files(&video).is_empty());
+    assert!(shareable_subtitles(&video).is_empty());
+    Ok(())
+}
+
+#[test]
 fn subtitle_folders_are_scoped_to_the_matching_video() -> Result<()> {
     let f = Fixture::new()?;
     let first = f.file("Season/Harbor.S01E01.mp4", b"video")?;
