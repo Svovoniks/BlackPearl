@@ -168,12 +168,11 @@ impl Index {
             }
         }
         index.named.sort_unstable();
-        if index.named.is_empty() {
+        if index.named.is_empty() && index.folders.is_empty() {
             return index;
         }
 
-        // A shared track label is ambiguous in a season or multi-film folder.
-        // Multiple releases may share it only with the same title and year.
+        // Both loose tracks and episode folders need to disambiguate siblings.
         let mut videos = listing.files.iter().filter(|p| names::video(p)).peekable();
         let Some(video) = videos.next() else {
             return index;
@@ -186,6 +185,13 @@ impl Index {
                     .entry(subtitle_key(stem(path)))
                     .or_default() += 1;
             }
+        }
+        if index.named.is_empty() {
+            return index;
+        }
+        // A shared track label is ambiguous in a season or multi-film folder.
+        // Multiple releases may share it only with the same title and year.
+        if !single {
             let Some(film) = names::movie_release(stem(video)) else {
                 return index;
             };

@@ -374,17 +374,25 @@ fn subtitle_folders_prefer_exact_punctuation_for_colliding_stems() -> Result<()>
     for (name, language) in episodes {
         f.file(&format!("{name}.mp4"), "video")?;
         f.file(&format!("Subs/{name}/{language}.srt"), "")?;
-        f.file(&format!("{name}.{language}.srt"), "")?;
     }
-    for (name, language) in episodes {
-        let path = f.path(&format!("{name}.mp4"));
-        let expected = [
-            f.path(&format!("{name}.{language}.srt")),
-            f.path(&format!("Subs/{name}/{language}.srt")),
-        ];
-        assert_eq!(subtitle_files(&path), expected);
-        assert_eq!(shareable_subtitles(&path), expected);
-        assert_eq!(tracks::Sidecars::default().list(&path, None), language);
+    for with_loose_files in [false, true] {
+        if with_loose_files {
+            for (name, language) in episodes {
+                f.file(&format!("{name}.{language}.srt"), "")?;
+            }
+        }
+        let mut search = tracks::Sidecars::default();
+        for (name, language) in episodes {
+            let path = f.path(&format!("{name}.mp4"));
+            let mut expected = vec![f.path(&format!("Subs/{name}/{language}.srt"))];
+            if with_loose_files {
+                expected.push(f.path(&format!("{name}.{language}.srt")));
+                expected.sort();
+            }
+            assert_eq!(subtitle_files(&path), expected);
+            assert_eq!(shareable_subtitles(&path), expected);
+            assert_eq!(search.list(&path, None), language);
+        }
     }
     Ok(())
 }
