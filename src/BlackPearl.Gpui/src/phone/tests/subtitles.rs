@@ -527,3 +527,64 @@ fn text_extraction_and_video_read_work_across_quality_changes() -> Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn subtitle_pack_reaches_phone_and_tv_after_embedded_tracks() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let root = f.root.path();
+    let folder = root.join("Subs/Harbor.S01E02");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("empty.srt"), [])?;
+    fs::File::create(folder.join("oversize.srt"))?.set_len(8_388_609)?;
+    let cue = "1\n00:00:00,000 --> 00:00:01,000\n";
+    fs::write(root.join("source.srt"), format!("{cue}Embedded\n\n"))?;
+    fs::write(
+        folder.join("2_English.srt"),
+        format!("{cue}Second episode\n\n"),
+    )?;
+    fs::create_dir_all(root.join("Subs/Harbor.S01E01"))?;
+    fs::write(
+        root.join("Subs/Harbor.S01E01/2_English.srt"),
+        format!("{cue}First episode\n\n"),
+    )?;
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=160x90:r=1:d=2",
+        "-i",
+        "source.srt",
+        "-c:v",
+        "mpeg4",
+        "-threads",
+        "1",
+        "-c:s",
+        "srt",
+        "-metadata:s:s:0",
+        "language=deu",
+        "Harbor.S01E02.mkv",
+    ])?;
+    f.host.db.set_setting("subtitleLanguages", "en")?;
+    let _out = f.host.test_tv("tv", "first");
+    for client in ["device", "tv"] {
+        let reply = f.watch(
+            client,
+            json!({"type":"watch","id":"Harbor.S01E02.mkv",
+            "quality":"480p","convertAnyway":true}),
+        );
+        assert_eq!(reply["subtitleTracks"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["subtitleTrack"], 1);
+        assert_eq!(reply["subtitleTracks"][1]["title"], "2_English.srt");
+        assert_eq!(reply["subtitleTracks"][1]["language"], "en");
+        let id = reply["streamId"].as_str().unwrap();
+        for (index, line) in ["Embedded", "Second episode"].into_iter().enumerate() {
+            let resource = format!("subtitle/{id}/{index}");
+            let (_, bytes) = f.host.media.read(client, &resource, 0, 1024).unwrap();
+            assert!(String::from_utf8(bytes)?.contains(line));
+        }
+    }
+    Ok(())
+}

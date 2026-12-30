@@ -108,8 +108,10 @@ static ENCODER: LazyLock<Arc<OnceLock<bool>>> = LazyLock::new(|| {
     result
 });
 
+#[derive(PartialEq)]
 struct Track {
     stream: u64,
+    external: Option<PathBuf>,
     label: Value,
 }
 fn tracks(probe: &Value, kind: &str, fonts: bool) -> Vec<Track> {
@@ -140,6 +142,7 @@ fn tracks(probe: &Value, kind: &str, fonts: bool) -> Vec<Track> {
             "forced":stream["disposition"]["forced"]==1,"burn":burn});
         result.push(Track {
             stream: index,
+            external: None,
             label,
         });
     }
@@ -226,6 +229,7 @@ impl Conversion {
             && self.length == other.length
             && self.audio == other.audio
             && self.subtitle == other.subtitle
+            && self.subtitles == other.subtitles
             && self.direct == other.direct
             && self.audio_only == other.audio_only
             && self.graph == other.graph
@@ -338,8 +342,12 @@ impl Conversion {
         let mut audio = tracks(probe, "audio", false);
         let mut subtitles = tracks(probe, "subtitle", !fonts.is_empty());
         languages::apply(&host.db, m, &mut audio, &mut subtitles);
-        let (chosen, mut subtitle) = languages::choose(&audio, &subtitles, msg, &reply["tracks"]);
         let path = std::path::absolute(&m.path).ok()?;
+        // Append after matching embedded ordinals, before applying preferences.
+        if m.kind != "Camera" {
+            subtitle_files::append(&path, &mut subtitles);
+        }
+        let (chosen, mut subtitle) = languages::choose(&audio, &subtitles, msg, &reply["tracks"]);
         let mut directory = None;
         let mut draw = None;
         if let Some(index) = subtitle

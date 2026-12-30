@@ -22,32 +22,60 @@ pub(crate) struct Files {
 #[derive(Default)]
 struct Directory {
     alignment: std::sync::OnceLock<names::model::Alignment>,
-    files: Vec<PathBuf>,
+    listing: Listing,
     by_name: HashMap<String, usize>,
     audio_position: HashMap<PathBuf, i32>,
     numbered: bool,
     sequences: std::collections::HashSet<String>,
 }
 
+// Keep child directories separate from regular files. Subtitle discovery
+// needs their actual spelling on case-sensitive drives. Never follow links.
+#[derive(Default)]
+pub(super) struct Listing {
+    pub files: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+}
+
+impl Listing {
+    pub fn read(path: &Path) -> Self {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let mut listing = Self::default();
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                listing.files.push(entry.path());
+            } else if kind.is_dir() {
+                listing.folders.push(entry.path());
+            }
+        }
+        listing
+    }
+}
+
 impl Files {
+    pub(super) fn listing(&mut self, folder: &Path) -> &Listing {
+        &self.directory(folder).listing
+    }
+
     fn directory(&mut self, path: &Path) -> &Directory {
         self.folders.entry(path.to_owned()).or_insert_with(|| {
-            let files = fs::read_dir(path)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
-                .map(|entry| entry.path())
-                .collect();
             let mut dir = Directory {
-                files,
+                listing: Listing::read(path),
                 ..Directory::default()
             };
-            dir.files
+            dir.listing
+                .files
                 .sort_by_cached_key(|path| name(path).to_lowercase());
             let mut numbers = std::collections::HashSet::new();
             let mut runs = HashMap::<String, std::collections::HashSet<i32>>::new();
-            for (index, path) in dir.files.iter().enumerate() {
+            for (index, path) in dir.listing.files.iter().enumerate() {
                 dir.by_name.insert(name(path).to_lowercase(), index);
                 if audio(path) {
                     dir.audio_position
@@ -84,10 +112,10 @@ impl Files {
     pub(super) fn alignment(&mut self, folder: &Path) -> &names::model::Alignment {
         let dir = self.directory(folder);
         dir.alignment
-            .get_or_init(|| names::model::Alignment::collect(&dir.files))
+            .get_or_init(|| names::model::Alignment::collect(&dir.listing.files))
     }
     pub(super) fn entries(&mut self, folder: &Path) -> &[PathBuf] {
-        &self.directory(folder).files
+        &self.listing(folder).files
     }
     pub(super) fn has_sequence(&mut self, folder: &Path, key: &str) -> bool {
         self.directory(folder).sequences.contains(key)
@@ -119,7 +147,7 @@ impl Files {
         let dir = self.directory(folder);
         dir.by_name
             .get(&file.to_lowercase())
-            .map(|&i| dir.files[i].clone())
+            .map(|&i| dir.listing.files[i].clone())
     }
 
     pub(super) fn art(&mut self, folder: &Path, stems: &[&str]) -> Option<String> {

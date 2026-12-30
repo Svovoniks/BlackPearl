@@ -165,7 +165,7 @@ fn playback_loads_the_same_external_subtitles_as_details() -> Result<()> {
     } else {
         "Video: sample [1]"
     });
-    for folder in ["Subs", "Subtitles"] {
+    for folder in ["Subs/The Movie (2010)", "Subtitles"] {
         fs::create_dir_all(dir.join(folder))?;
     }
     let path = dir.join("The Movie (2010).mkv");
@@ -178,6 +178,9 @@ fn playback_loads_the_same_external_subtitles_as_details() -> Result<()> {
         "Subs/The Movie (2010).it.srt",
         "Subtitles/The Movie (2010).es.srt",
         "Subs/Other.pl.srt",
+        "Subtitles/English-SDH.srt",
+        "Subs/The Movie (2010)/2_English.srt",
+        "Subs/The Movie (2010)/3_Russian.srt",
         "The Movie.nl.srt",
     ] {
         fs::copy(&sub, dir.join(name))?;
@@ -190,7 +193,7 @@ fn playback_loads_the_same_external_subtitles_as_details() -> Result<()> {
         languages
     };
     let expected = external(DetailTracks::read(&path, &probe).subtitles);
-    assert_eq!(expected, ["de", "es", "fr", "it", "pt"]);
+    assert_eq!(expected, ["de", "en", "en", "es", "fr", "it", "pt", "ru"]);
     let playback = decoded(&path)?;
     assert_eq!(
         playback
