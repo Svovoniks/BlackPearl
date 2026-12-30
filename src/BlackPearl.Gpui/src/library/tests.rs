@@ -343,6 +343,66 @@ fn normalized_ids_and_film_parts_match_desktop() {
 }
 
 #[test]
+fn subtitle_files_belong_to_the_longest_sibling_stem() -> Result<()> {
+    for (short, long) in [
+        ("Home", "Home.Alone"),
+        ("Harbor.S01E01", "Harbor.S01E01.E02"),
+    ] {
+        let f = Fixture::new()?;
+        let first = f.file(&format!("{short}.mkv"), "video")?;
+        let second = f.file(&format!("{long}.mkv"), "video")?;
+        let own = f.file(&format!("Subs/{short}.en.srt"), "")?;
+        let other = f.file(&format!("Subs/{long}.fr.srt"), "")?;
+        let beside = f.file(&format!("{long}.1080p.fr.srt"), "")?;
+        let mut search = tracks::Sidecars::default();
+        assert_eq!(subtitle_files(&first), [own.clone()]);
+        assert_eq!(shareable_subtitles(&first), [own]);
+        assert_eq!(search.list(&first, None), "en");
+        let mut expected = [other, beside];
+        expected.sort();
+        assert_eq!(subtitle_files(&second), expected);
+        assert_eq!(shareable_subtitles(&second), expected);
+        assert_eq!(search.list(&second, None), "fr");
+    }
+    Ok(())
+}
+
+#[test]
+fn subtitle_folders_prefer_exact_punctuation_for_colliding_stems() -> Result<()> {
+    let f = Fixture::new()?;
+    let episodes = [("Harbor.1-5", "fr"), ("Harbor.1.5", "en")];
+    for (name, language) in episodes {
+        f.file(&format!("{name}.mp4"), "video")?;
+        f.file(&format!("Subs/{name}/{language}.srt"), "")?;
+        f.file(&format!("{name}.{language}.srt"), "")?;
+    }
+    for (name, language) in episodes {
+        let path = f.path(&format!("{name}.mp4"));
+        let expected = [
+            f.path(&format!("{name}.{language}.srt")),
+            f.path(&format!("Subs/{name}/{language}.srt")),
+        ];
+        assert_eq!(subtitle_files(&path), expected);
+        assert_eq!(shareable_subtitles(&path), expected);
+        assert_eq!(tracks::Sidecars::default().list(&path, None), language);
+    }
+    Ok(())
+}
+
+#[test]
+fn subtitle_sharing_does_not_fall_back_to_a_shorter_dot_prefix() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.file("Harbor.mkv", "video")?;
+    let second = f.file("Harbor Lights.mkv", "video")?;
+    let caption = f.file("Subtitles/Harbor.Lights.fr.srt", "")?;
+    assert!(subtitle_files(&first).is_empty());
+    assert!(shareable_subtitles(&first).is_empty());
+    assert_eq!(subtitle_files(&second), [caption]);
+    assert!(shareable_subtitles(&second).is_empty());
+    Ok(())
+}
+
+#[test]
 fn subtitle_prefix_keeps_separate_numbers_but_rejects_longer_episode_numbers() -> Result<()> {
     let f = Fixture::new()?;
     let first = f.file("Harbor.1.mkv", "video")?;
@@ -422,6 +482,10 @@ fn subtitle_labels_are_not_shared_across_discs_parts_or_episodes() -> Result<()>
         "H.264.AAC5.1.[Part.#of2]",
         "0#of02",
         "0#",
+        "OVA0#",
+        "SP0#",
+        "0#v2",
+        "Chapter0#",
     ] {
         let f = Fixture::new()?;
         f.file("Subs/2_English.srt", "caption")?;
@@ -434,6 +498,33 @@ fn subtitle_labels_are_not_shared_across_discs_parts_or_episodes() -> Result<()>
             assert!(
                 tracks::Sidecars::default().list(&path, None).is_empty(),
                 "{label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subtitle_packs_are_not_shared_with_bonus_files() -> Result<()> {
+    for extra in [
+        "Trailer",
+        "Sample",
+        "Teaser",
+        "NCOP",
+        "Deleted.Scenes",
+        "Featurette",
+        "Bonus",
+    ] {
+        let f = Fixture::new()?;
+        let movie = f.file("Harbor.2024.1080p.mkv", "video")?;
+        let clip = f.file(&format!("Harbor.2024.1080p.{extra}.mkv"), "video")?;
+        f.file("Subs/2_English.srt", "")?;
+        for path in [movie, clip] {
+            assert!(subtitle_files(&path).is_empty(), "{extra}");
+            assert!(shareable_subtitles(&path).is_empty(), "{extra}");
+            assert!(
+                tracks::Sidecars::default().list(&path, None).is_empty(),
+                "{extra}"
             );
         }
     }
@@ -555,10 +646,15 @@ fn shared_release_labels_require_one_film_and_year() -> Result<()> {
     let f = Fixture::new()?;
     let first = f.file("Harbor.2001.BDRip.1080p.mkv", "v")?;
     let second = f.file("Harbor.2001.REMASTERED.1080p.H.264.AAC5.1.mp4", "v")?;
+    let third = f.file("Harbor.2001.720p.WEB-DL.x265-GROUP.mkv", "v")?;
+    let fourth = f.file("Harbor.2001.BluRay.1080p.TE4M.Opus.mkv", "v")?;
     let subs = f.file("Subs/2_English.srt", "track")?;
     let own = f.file("Subs/Harbor.2001.BDRip.1080p.fr.srt", "track")?;
     assert_eq!(subtitle_files(&first), [subs.clone(), own.clone()]);
-    assert_eq!(subtitle_files(&second), [subs]);
+    for path in [&second, &third, &fourth] {
+        assert_eq!(subtitle_files(path), std::slice::from_ref(&subs));
+        assert_eq!(shareable_subtitles(path), std::slice::from_ref(&subs));
+    }
     f.file("Harbor.2024.1080p.mp4", "v")?;
     assert_eq!(subtitle_files(&first), [own]);
     assert!(subtitle_files(&second).is_empty());

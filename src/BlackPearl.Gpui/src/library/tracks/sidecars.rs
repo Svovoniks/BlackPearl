@@ -133,10 +133,17 @@ fn matches_stem(key: &str, prefix: &str) -> bool {
     !(prefix.ends_with(char::is_numeric) && next.chars().all(char::is_numeric))
 }
 
+fn dot_prefix(track: &str, video: &str) -> bool {
+    track
+        .strip_prefix(video)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
 #[derive(Default)]
 struct Index {
     // Sorted for prefix lookups even when hundreds of videos share a folder.
     named: Vec<(String, PathBuf)>,
+    video_keys: HashMap<String, usize>,
     shared: Vec<PathBuf>,
     folders: HashMap<String, Vec<PathBuf>>,
 }
@@ -173,6 +180,12 @@ impl Index {
         };
         let single = videos.peek().is_none();
         if !single {
+            for path in std::iter::once(video).chain(videos.clone()) {
+                *index
+                    .video_keys
+                    .entry(subtitle_key(stem(path)))
+                    .or_default() += 1;
+            }
             let Some(film) = names::movie_release(stem(video)) else {
                 return index;
             };
@@ -205,23 +218,48 @@ impl Index {
         index
     }
 
+    // Check whole tokens from longest to shortest. Sharing may reject a
+    // punctuation variant, but that doesn't give a shorter title its file.
+    fn belongs_to(&self, key: &str, prefix: &str) -> bool {
+        if !matches_stem(key, prefix) {
+            return false;
+        }
+        let mut candidate = key;
+        while candidate.len() > prefix.len() {
+            if self.video_keys.contains_key(candidate) {
+                return false;
+            }
+            let Some((shorter, _)) = candidate.rsplit_once('.') else {
+                break;
+            };
+            candidate = shorter;
+        }
+        true
+    }
+
     fn files(&self, file: &Path) -> Vec<PathBuf> {
         let prefix = subtitle_key(stem(file));
         if prefix.is_empty() {
             return Vec::new();
         }
+        // If folding punctuation makes two siblings look identical (1-5
+        // and 1.5), only the original spelling identifies the right video.
+        let ambiguous = self.video_keys.get(&prefix).is_some_and(|&n| n > 1);
         let start = self.named.partition_point(|(key, _)| key < &prefix);
         let mut files = self.shared.clone();
         for (key, path) in self.named[start..]
             .iter()
             .take_while(|(key, _)| key.starts_with(&prefix))
         {
-            if matches_stem(key, &prefix) {
+            if self.belongs_to(key, &prefix) && (!ambiguous || dot_prefix(stem(path), stem(file))) {
                 files.push(path.clone());
             }
         }
         if let Some(folders) = self.folders.get(&prefix) {
             for dir in folders {
+                if ambiguous && name(dir) != stem(file) {
+                    continue;
+                }
                 files.extend(
                     read_subtitles(dir)
                         .files
@@ -261,12 +299,9 @@ pub(crate) fn shareable_subtitles(file: &Path) -> Vec<PathBuf> {
     let listing = local::Listing::read(dir);
     let mut index = Index::new(&listing);
     let video = stem(file).to_lowercase();
-    index.named.retain(|(_, path)| {
-        stem(path)
-            .to_lowercase()
-            .strip_prefix(&video)
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
-    });
+    index
+        .named
+        .retain(|(_, path)| dot_prefix(&stem(path).to_lowercase(), &video));
     if !names::video(file) || !listing.files.iter().any(|p| p == file) {
         index.shared.clear();
         index.folders.clear();

@@ -271,37 +271,54 @@ pub(super) fn subtitle_key(raw: &str) -> String {
         .to_lowercase()
 }
 
-// Allow different encodes of a dated film to share a subtitle pack. Check
-// the whole name first, including tokens beyond the resolution or codec.
+// Sharing a pack between siblings needs stronger evidence than identifying
+// a title. Require the entire suffix to describe an encode. Dropping every
+// token after the resolution would also drop episodes, trailers and parts.
 pub(super) fn movie_release(raw: &str) -> Option<String> {
     pattern!(
         PART,
         r"(?:^|\.)(?:(?:cd|dis[ck]|part|pt|vol(?:ume)?)(?:\.|\d)|(?:season|s|ep?|episode)\.?\d)"
     );
-    pattern!(
-        TECHNICAL,
-        r"\.(?:[hx]\.26[45]|10\.bit|(?:aac|ac3|eac3|ddp?|dts|truehd|flac|opus)\.?[12567]\.[01](?:\.[24])?)\b"
-    );
-    pattern!(NUMBER, r"\.\d+(?:of\d+)?(?:\.|$)");
-    let key = subtitle_key(raw);
-    if PART.is_match(&key) || SEASON_EP.is_match(&key) || EP.is_match(&key) {
-        return None;
-    }
-    let text = RELEASE.replace(&key, "");
-    let (year, _) = year_at(&text)?;
-    if year == 0 {
-        return None;
-    }
-    // Keep numbers from known tags like H.264 and AAC5.1 out of the
-    // check for a bare episode number or a part such as 1of2.
+    let (year, _) = year_at(raw)?;
     let end = year + 4;
-    if NUMBER.is_match(&TECHNICAL.replace_all(&key[end..], "")) {
+    let title = subtitle_key(&raw[..end]);
+    let key = subtitle_key(raw);
+    if !title.contains('.')
+        || PART.is_match(&key)
+        || SEASON_EP.is_match(&key)
+        || EP.is_match(&key)
+        || SAMPLE.is_match(&key)
+        || bonus_kind(&key).is_some()
+    {
         return None;
     }
-    match text[end..].trim_start_matches('.') {
-        "" | "dual" | "remastered" => Some(key[..end].to_owned()),
-        _ => None,
+    let suffix = &raw[end..];
+    if key == title {
+        return Some(title);
     }
+
+    // A group credit can follow a codec (-GROUP) or be an uppercase
+    // alphanumeric tag between technical labels. Preserve unknown words.
+    pattern!(
+        CREDIT,
+        r"((?i:[hx]26[45]|hevc|av1|avc))-[A-Z]{3,}$|[ ._][A-Z]+[0-9]+[A-Z]+[ ._]"
+    );
+    if key.split('.').any(|word| EXTRAS.is_match(word)) {
+        return None;
+    }
+    let tags = subtitle_key(&CREDIT.replace(suffix, "$1."));
+    pattern!(
+        ENCODE,
+        r"(?x)^(?:
+            (?:\d{3,4}x\d{3,4}p?|(?:360|480|540|576|720|960|1080|1440|2160|4320)[ip]
+            |4k|uhd|hdr(?:10)?|dolby\.?vision|dv|sdr|(?:8|10|12)\.?bit
+            |webrip|web\.?dl(?:rip)?|blu\.?ray|b[dr]rip|bd(?:remux)?|hdtv|dvd(?:rip|scr)?
+            |remux|[hx]\.?26[45]|hevc|av1|avc|divx\d?|xvid|remastered|dual(?:\.audio)?
+            |(?:aac|ac3|eac3|ddp?|dts|truehd|flac|opus)(?:\.?[12567]\.[01](?:\.[24])?)?)
+            (?:\.|$)
+        )+$"
+    );
+    ENCODE.is_match(&tags).then_some(title)
 }
 
 pub(super) fn without_dual_tag(key: &str) -> Option<String> {
