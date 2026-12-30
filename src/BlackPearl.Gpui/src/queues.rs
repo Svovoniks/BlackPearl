@@ -97,7 +97,9 @@ fn saved_queue(name: String, media_ids: Vec<String>) -> SavedQueue {
     }
 }
 
-fn load(library: &Library) -> anyhow::Result<(Vec<SavedQueue>, Option<String>, Option<usize>)> {
+pub(crate) type SavedState = (Vec<SavedQueue>, Option<String>, Option<usize>);
+
+pub(crate) fn load(library: &Library) -> anyhow::Result<SavedState> {
     let mut db = library.connect()?;
     let tx = db.transaction()?;
     let mut queues: Vec<SavedQueue> = store::get_json(&tx, "queues")?;
@@ -162,6 +164,7 @@ fn persist(
 impl Queues {
     pub fn new(
         library: Library,
+        initial: anyhow::Result<SavedState>,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -191,7 +194,7 @@ impl Queues {
         })
         .detach();
         let mut error = None;
-        let (saved, active, position) = load(&library).unwrap_or_else(|e| {
+        let (saved, active, position) = initial.unwrap_or_else(|e| {
             error = Some(format!("Could not read queues. {e}"));
             Default::default()
         });

@@ -8,11 +8,20 @@ use tokio::sync::oneshot;
 
 pub(crate) struct Startup {
     pub(super) library: Library,
+    pub(super) queues: anyhow::Result<crate::queues::SavedState>,
+    pub(super) phone: Phone,
     pub(super) load: oneshot::Receiver<anyhow::Result<Snapshot>>,
 }
 
 impl Startup {
-    pub(crate) fn new(library: Library) -> Self {
+    pub(crate) fn open(data: &Path) -> anyhow::Result<Self> {
+        let library = Library::open(data)?;
+        // Migrating a legacy queue and acquiring the phone host identity
+        // both need SQLite's writer. Finish them before the metadata sweep
+        // takes it, so the window never races the sweep for a write lock.
+        let queues = crate::queues::load(&library);
+        let phone = Phone::new(library.clone(), data.to_owned());
+
         // Start before platform, font and renderer initialization. Never
         // wait for a large library on the window thread.
         let db = library.clone();
@@ -26,7 +35,12 @@ impl Startup {
                 let _ = send.send(Err(e));
             }
         });
-        Self { library, load }
+        Ok(Self {
+            library,
+            queues,
+            phone,
+            load,
+        })
     }
 }
 
@@ -848,7 +862,33 @@ mod tests {
             [],
         )?;
         assert_eq!(Landing::read(&db)?.page, Page::Browse(BrowsePage::Home));
-        assert!(Startup::new(db).load.blocking_recv()?.is_err());
+        assert!(Startup::open(temp.path())?.load.blocking_recv()?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_prepares_legacy_queue_and_phone_before_the_window() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        // Simulate another window owning the transport. No listener or
+        // network connection is needed to initialize the phone settings.
+        let transport = std::fs::File::create(temp.path().join("phone-remote.lock"))?;
+        transport.lock()?;
+        let db = Library::open(temp.path())?;
+        db.set_setting("queue", r#"["first","second","first"]"#)?;
+        db.set_setting("queuePosition", "1")?;
+        db.set_setting("phoneRemote", "on")?;
+        db.set_setting("server", "http://127.0.0.1:1")?;
+
+        let startup = Startup::open(temp.path())?;
+        let (saved, active, position) = startup.queues?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].media_ids, ["first", "second", "first"]);
+        assert_eq!(active.as_ref(), Some(&saved[0].id));
+        assert_eq!(position, Some(1));
+        assert_eq!(db.queues()?, saved);
+        assert!(startup.phone.active());
+        assert!(db.setting("phoneRemoteHostKey")?.is_some());
+        startup.load.blocking_recv()??;
         Ok(())
     }
 }

@@ -327,7 +327,7 @@ fn run(mut options: Options) -> Result<()> {
     if options.default_profile_selected {
         options.background = phone::background::Window::claim(&options.data);
     }
-    let collection = shell::Startup::new(Library::open(&options.data)?);
+    let collection = shell::Startup::open(&options.data)?;
     let startup = std::rc::Rc::new(std::cell::Cell::new(Ok(())));
     let outcome = startup.clone();
     let platform = gpui_platform::current_platform(false);

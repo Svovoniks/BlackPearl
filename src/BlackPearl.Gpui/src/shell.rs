@@ -121,11 +121,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let Startup { library, load } = startup;
+        let Startup {
+            library,
+            queues,
+            mut phone,
+            load,
+        } = startup;
         let theme = palette(&library);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let queues = cx.new(|cx| Queues::new(library.clone(), theme, window, cx));
+        let queues = cx.new(|cx| Queues::new(library.clone(), queues, theme, window, cx));
         let browse = cx.new(|cx| Browse::new(theme, library.clone(), queues.clone(), window, cx));
         browse.update(cx, |b, _| b.set_root(options.data.clone()));
         let rooms = cx.new(|cx| Rooms::new(library.clone(), theme, window, cx));
@@ -137,7 +142,6 @@ impl Shell {
             cx.new(|cx| Acquisition::new(library.clone(), options.data.clone(), theme, window, cx));
         settings.update(cx, |s, cx| s.set_acquisition(acquisition.clone(), cx));
         browse.update(cx, |b, cx| b.set_acquisition(acquisition.clone(), cx));
-        let mut phone = Phone::new(library.clone(), options.data.clone());
         phone.window = options.background;
         phone.sync_startup();
         cx.subscribe_in(&acquisition, window, Self::acquisition_event)
