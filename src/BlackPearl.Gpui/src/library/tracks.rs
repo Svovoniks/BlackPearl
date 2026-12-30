@@ -1,4 +1,4 @@
-use super::names::{extension, stem};
+use super::names::extension;
 use super::*;
 use std::process::Stdio;
 
@@ -14,7 +14,7 @@ pub(crate) fn language(s: &str) -> Option<&'static str> {
         "chi" => "zho",
         "cze" => "ces",
         "dut" => "nld",
-        "gre" => "ell",
+        "gre" | "greek" => "ell",
         "rum" => "ron",
         "slo" => "slk",
         "wel" => "cym",
@@ -27,7 +27,7 @@ pub(crate) fn language(s: &str) -> Option<&'static str> {
         "may" => "msa",
         "per" => "fas",
         "tib" => "bod",
-        "nob" | "nb" => "no",
+        "nob" | "nb" | "bokmal" | "bokmål" => "no",
         "und" | "zxx" | "mul" | "mis" => return None,
         other => other,
     };
@@ -45,152 +45,9 @@ pub(crate) fn language(s: &str) -> Option<&'static str> {
     Some(lang.to_639_1().unwrap_or_else(|| lang.to_639_3()))
 }
 
-pub(crate) fn subtitle_language(file: &Path) -> Option<&'static str> {
-    for token in stem(file)
-        .split(['.', '_'])
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        let word = token.trim().to_lowercase();
-        if word.chars().all(|c| c.is_ascii_digit())
-            || matches!(
-                word.as_str(),
-                "forced"
-                    | "sdh"
-                    | "cc"
-                    | "hi"
-                    | "default"
-                    | "full"
-                    | "signs"
-                    | "songs"
-                    | "sub"
-                    | "subs"
-                    | "subtitle"
-                    | "subtitles"
-                    | "dialog"
-                    | "dialogue"
-                    | "commentary"
-                    | "foreign"
-            )
-        {
-            continue;
-        }
-        return language(&word);
-    }
-    None
-}
-
-fn is_subtitle(path: &Path) -> bool {
-    matches!(
-        extension(path).as_str(),
-        "idx"
-            | "sub"
-            | "srt"
-            | "ssa"
-            | "ass"
-            | "smi"
-            | "utf"
-            | "utf8"
-            | "utf-8"
-            | "rt"
-            | "aqt"
-            | "txt"
-            | "usf"
-            | "jss"
-            | "cdg"
-            | "psb"
-            | "mpsub"
-            | "mpl2"
-            | "pjs"
-            | "dks"
-            | "stl"
-            | "vtt"
-            | "sbv"
-            | "ttml"
-    )
-}
-
-fn subtitles_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (is_subtitle(&path) && entry.file_type().is_ok_and(|ty| ty.is_file())).then_some(path)
-        })
-}
-
-pub(crate) fn subtitle_files(file: &Path) -> Vec<PathBuf> {
-    let Some(dir) = file.parent() else {
-        return vec![];
-    };
-    let prefix = normalized(stem(file));
-    let mut files = Vec::new();
-    for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
-        files.extend(
-            subtitles_in(&folder).filter(|path| normalized(stem(path)).starts_with(&prefix)),
-        );
-    }
-    // Pair only siblings. A DVD index can use a different letter case
-    // from its .sub data, even on a case-sensitive filesystem.
-    let key = |path: &Path| path.with_file_name(stem(path).to_lowercase());
-    let indexes = files
-        .iter()
-        .filter(|path| extension(path) == "idx")
-        .map(|path| key(path))
-        .collect::<std::collections::HashSet<_>>();
-    files.retain(|path| extension(path) != "sub" || !indexes.contains(&key(path)));
-    files.sort();
-    files
-}
-
-#[derive(Default)]
-pub(super) struct Sidecars(HashMap<PathBuf, Vec<(String, Option<&'static str>)>>);
-
-impl Sidecars {
-    pub(super) fn list(&mut self, file: &Path, mut files: Option<&mut local::Files>) -> String {
-        let Some(dir) = file.parent() else {
-            return String::new();
-        };
-        let names = self.0.entry(dir.to_owned()).or_insert_with(|| {
-            let mut names = Vec::new();
-            for folder in [dir.to_owned(), dir.join("Subtitles"), dir.join("Subs")] {
-                let name = |p: &Path| (normalized(stem(p)), subtitle_language(p));
-                if let Some(files) = files.as_deref_mut() {
-                    names.extend(
-                        files
-                            .entries(&folder)
-                            .iter()
-                            .filter(|p| is_subtitle(p))
-                            .map(|p| name(p)),
-                    );
-                } else {
-                    // Backfill has no scan listing to reuse. Skip parsing
-                    // episode numbers and unrelated filenames in this pass.
-                    names.extend(subtitles_in(&folder).map(|p| name(&p)));
-                }
-            }
-            names.sort_unstable();
-            names
-        });
-        let prefix = normalized(stem(file));
-        let start = names.partition_point(|(key, _)| key < &prefix);
-        let mut result = Vec::new();
-        for (_, language) in names[start..]
-            .iter()
-            .take_while(|(key, _)| key.starts_with(&prefix))
-        {
-            let code = language.unwrap_or("und");
-            if !result.contains(&code) {
-                result.push(code);
-            }
-        }
-        result.join(";")
-    }
-}
+mod sidecars;
+pub(super) use sidecars::Sidecars;
+pub(crate) use sidecars::{shareable_subtitles, subtitle_files, subtitle_language};
 
 pub(super) fn key_for(path: &str, size: i64, ticks: i64) -> String {
     hash(&format!("{}|{size}|{ticks}|5", path.to_uppercase()))[..24].to_owned()

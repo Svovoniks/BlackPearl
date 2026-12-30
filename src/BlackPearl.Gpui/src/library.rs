@@ -39,7 +39,7 @@ mod tracks;
 mod unc;
 pub(crate) use tracks::{
     container::{Headers as TrackHeaders, read as track_headers},
-    language, subtitle_files, subtitle_language,
+    language, shareable_subtitles, subtitle_files, subtitle_language,
 };
 pub(crate) use unc::unc_candidate;
 mod wanted;

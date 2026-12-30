@@ -342,7 +342,10 @@ or with an index the file doesn't have, the PC starts with the track its own pla
 Settings › Playback that a track has, else the track the file marks as default, else the first. Before 0.3.143 a
 conversion had no sound, and the answer listed no tracks.
 
-From 0.3.169 a conversion also lists the file's subtitle tracks, in the file's order, and says which one to show:
+From 0.3.169 a conversion also lists the file's subtitle tracks in file order and says which one to show.
+Matching external SRT, ASS and SSA files follow the embedded tracks, up to 64 tracks in total.
+Each external track uses its filename as the title and the same stream-scoped index as an embedded track.
+The host keeps the local path private.
 
 ```json
 "subtitleTracks":[{"index":0,"language":"eng","title":"Full","codec":"subrip","default":true,"forced":false,"burn":false},

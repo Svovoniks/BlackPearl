@@ -2,7 +2,43 @@
 //! busy after five seconds without cancelling the underlying extraction.
 //! Replacing a stream for another quality keeps the same file and track.
 use super::*;
-use std::time::SystemTime;
+use std::{fs::Metadata, path::Path, time::SystemTime};
+
+fn external_metadata(path: &Path) -> Option<Metadata> {
+    path.symlink_metadata()
+        .ok()
+        .filter(|meta| meta.is_file() && (1..=8_388_608).contains(&meta.len()))
+}
+
+pub(super) fn append(video: &Path, tracks: &mut Vec<Track>) {
+    for path in crate::library::shareable_subtitles(video) {
+        if tracks.len() >= 64 {
+            break;
+        }
+        if external_metadata(&path).is_none() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let title: String = name.chars().take(100).collect();
+        let codec = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+        {
+            "subrip"
+        } else {
+            "ass"
+        };
+        let language = crate::library::subtitle_language(&path);
+        tracks.push(Track {
+            stream: 0,
+            external: Some(path),
+            label: json!({"index": tracks.len(), "language": language, "title": title,
+                "codec": codec, "default": false, "forced": false, "burn": false}),
+        });
+    }
+}
 
 #[derive(Debug)]
 pub(in crate::phone) struct Busy;
@@ -88,11 +124,15 @@ impl Conversion {
         else {
             return Ok(None);
         };
-        let Ok(metadata) = self.path.metadata() else {
+        let (path, metadata) = match &track.external {
+            Some(path) => (path, external_metadata(path)),
+            None => (&self.path, self.path.metadata().ok()),
+        };
+        let Some(metadata) = metadata else {
             return Ok(None);
         };
         let key = Key {
-            path: self.path.clone(),
+            path: path.clone(),
             len: metadata.len(),
             modified: metadata.modified().ok(),
             stream: track.stream,
@@ -100,16 +140,14 @@ impl Conversion {
         files.extract(key, || {
             let styled = matches!(track.label["codec"].as_str(), Some("ass" | "ssa"));
             let mut cmd = tool("ffmpeg");
-            cmd.args([
-                "-nostdin",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                FORMATS,
-                "-i",
-            ])
-            .arg(&self.path)
-            .args([
+            cmd.args(["-nostdin", "-protocol_whitelist", "file"]);
+            if track.external.is_some() {
+                // A separate file must be text of the advertised format.
+                cmd.args(["-f", if styled { "ass" } else { "srt" }]);
+            } else {
+                cmd.args(["-format_whitelist", FORMATS]);
+            }
+            cmd.arg("-i").arg(path).args([
                 "-map",
                 &format!("0:{}", track.stream),
                 "-map_metadata",

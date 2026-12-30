@@ -125,6 +125,7 @@ mod tests {
     fn track(language: Option<&str>, title: &str) -> Track {
         Track {
             stream: 0,
+            external: None,
             label: json!({"language":language,"title":title}),
         }
     }

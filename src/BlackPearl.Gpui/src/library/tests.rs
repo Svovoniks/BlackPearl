@@ -343,6 +343,129 @@ fn normalized_ids_and_film_parts_match_desktop() {
 }
 
 #[test]
+fn subtitle_prefix_keeps_separate_numbers_but_rejects_longer_episode_numbers() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.file("Harbor.1.mkv", "video")?;
+    let tenth = f.file("Harbor.10.mkv", "video")?;
+    let first_sub = f.file("Subs/Harbor.1.1080p.en.srt", "caption")?;
+    let tenth_sub = f.file("Subs/Harbor.10.fr.srt", "caption")?;
+    assert_eq!(subtitle_files(&first), [first_sub.clone()]);
+    assert_eq!(shareable_subtitles(&first), [first_sub]);
+    assert_eq!(subtitle_files(&tenth), [tenth_sub]);
+    Ok(())
+}
+
+#[test]
+fn subtitle_folders_are_scoped_to_the_matching_video() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.file("Season/Harbor.S01E01.mp4", b"video")?;
+    let next = f.file("Season/Harbor.S01E02.mp4", b"video")?;
+    let en = f.file("Season/sUbS/Harbor.S01E01/2_English.srt", "")?;
+    let alt = f.file("Season/sUbS/Harbor.S01E01/3_English.srt", "")?;
+    let es = f.file("Season/sUbS/harbor s01e02/Spanish.srt", "")?;
+    let ru = f.file("Season/subtitles/Harbor.S01E02.ru.ass", "")?;
+    for unrelated in [
+        "Season/sUbS/4_German.srt",
+        "Season/sUbS/Harbor.S01E010/4_German.srt",
+        "Season/sUbS/Harbor.S01E01/README.txt",
+        "Season/sUbS/Harbor.S01E01/more/4_German.srt",
+        "Season/Other/Harbor.S01E01.pl.srt",
+    ] {
+        f.file(unrelated, "")?;
+    }
+    assert_eq!(subtitle_files(&first), [en, alt]);
+    let mut expected = [es, ru];
+    expected.sort();
+    assert_eq!(subtitle_files(&next), expected);
+    let mut search = tracks::Sidecars::default();
+    assert_eq!(search.list(&first, None), "en");
+    assert_eq!(search.list(&next, None), "es;ru");
+    let db = &f.library;
+    assert_eq!(db.scan()?.added, 2);
+    for item in db.all()? {
+        assert!(item.has_subtitles);
+        let expected = if item.episode == Some(1) {
+            vec!["en"]
+        } else {
+            vec!["es", "ru"]
+        };
+        assert_eq!(item.subtitle_languages, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn movie_subtitle_labels_distinguish_languages_from_unrelated_titles() -> Result<()> {
+    let f = Fixture::new()?;
+    let movie = f.file("Film/Harbor.2024.DUAL.1080p.mkv", b"video")?;
+    let mut expected = Vec::new();
+    for (name, code) in [
+        ("Subs/2_English.srt", "en"),
+        ("Subs/English-SDH.srt", "en"),
+        ("Subs/Spanish.spa.srt", "es"),
+        ("Subs/Harbor.2024.1080p.SDH.fre.srt", "fr"),
+        ("Subs/30_Bokmal.srt", "no"),
+        ("Subs/17_Greek.srt", "el"),
+        ("Subtitles/pt-BR.vtt", "pt"),
+        ("3_ukr.srt", "uk"),
+    ] {
+        let path = f.file(&format!("Film/{name}"), "")?;
+        assert_eq!(subtitle_language(&path), Some(code), "{name}");
+        expected.push(path);
+    }
+    for name in [
+        "Other.srt",
+        "Subs/Other.pl.srt",
+        "Subs/English.txt",
+        "Subs/Harbor.2021.fr.srt",
+    ] {
+        f.file(&format!("Film/{name}"), "")?;
+    }
+    expected.sort();
+    assert_eq!(subtitle_files(&movie), expected);
+    let another = f.file("Film/Island.2024.mkv", b"video")?;
+    assert!(subtitle_files(&another).is_empty());
+    assert!(
+        !subtitle_files(&movie)
+            .iter()
+            .any(|p| p.ends_with("2_English.srt"))
+    );
+    Ok(())
+}
+
+#[test]
+fn subtitle_packs_skip_hidden_folders_and_links() -> Result<()> {
+    let f = Fixture::new()?;
+    let video = f.file("Harbor.mkv", "video")?;
+    f.file("Subs/Harbor/.nomedia", "")?;
+    f.file("Subs/Harbor/English.srt", "text")?;
+    f.file("Other/2_French.srt", "text")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.path("Other"), f.path("Subtitles"))?;
+        std::os::unix::fs::symlink(f.path("Other/2_French.srt"), f.path("Subs/3_French.srt"))?;
+    }
+    assert!(subtitle_files(&video).is_empty());
+    assert!(shareable_subtitles(&video).is_empty());
+    Ok(())
+}
+
+#[test]
+fn shared_release_labels_require_one_film_and_year() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.file("Harbor.2001.BDRip.1080p.mkv", "v")?;
+    let second = f.file("Harbor.2001.REMASTERED.1080p.mp4", "v")?;
+    let subs = f.file("Subs/2_English.srt", "track")?;
+    let own = f.file("Subs/Harbor.2001.BDRip.1080p.fr.srt", "track")?;
+    assert_eq!(subtitle_files(&first), [subs.clone(), own.clone()]);
+    assert_eq!(subtitle_files(&second), [subs]);
+    f.file("Harbor.2024.1080p.mp4", "v")?;
+    assert_eq!(subtitle_files(&first), [own]);
+    assert!(subtitle_files(&second).is_empty());
+    Ok(())
+}
+
+#[test]
 fn folders_numbers_nfo_art_and_subtitles() -> Result<()> {
     let f = Fixture::new()?;
     f.file("Harbor/Season 2/Other.S02E03-E04.mkv", b"data")?;

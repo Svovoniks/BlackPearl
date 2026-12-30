@@ -261,6 +261,39 @@ fn year_at(s: &str) -> Option<(usize, i32)> {
         .and_then(|m| m.as_str().parse().ok().map(|year| (m.start(), year)))
 }
 
+// Allow different encodes of a dated film to share a subtitle pack. Keep
+// part and episode numbers significant, including anything after the year.
+pub(super) fn movie_release(raw: &str) -> Option<String> {
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[ ._-])(?:cd|dis[ck]|part|pt)[ ._-]*[0-9]+(?:[ ._-]|$)").unwrap()
+    });
+    if PART.is_match(raw) {
+        return None;
+    }
+    let text = RELEASE.replace(raw, "");
+    let (year, _) = year_at(&text)?;
+    if normalized(&text[..year]).is_empty() || SEASON_EP.is_match(raw) || EP.is_match(raw) {
+        return None;
+    }
+    let end = year + 4;
+    match normalized(&text[end..]).as_str() {
+        "" | "dual" | "remastered" => Some(normalized(&text[..end])),
+        _ => None,
+    }
+}
+
+pub(super) fn without_dual_tag(video: &str, subtitle: &str) -> bool {
+    static DUAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[ ._-]dual[ ._-]").unwrap());
+    let Some(tag) = DUAL.find(video) else {
+        return false;
+    };
+    if year_at(&video[..tag.start()]).is_none() {
+        return false;
+    }
+    let stripped = DUAL.replace(video, ".");
+    normalized(subtitle).starts_with(&normalized(&stripped))
+}
+
 fn title_and_year(s: &str) -> (String, Option<i32>) {
     if let Some(c) = LEADING_YEAR.captures(s) {
         return (clean(&c[2]), number(&c, 1));

@@ -77,43 +77,20 @@ impl Local {
         let mut files = HashMap::from([(media.id.clone(), file)]);
         let mut subtitles = Vec::new();
         let mut paths = HashMap::new();
-        if let (Some(parent), Some(stem)) =
-            (source.parent(), source.file_stem().and_then(|s| s.to_str()))
-            && let Ok(dir) = std::fs::read_dir(parent)
-        {
-            let stem = stem.to_lowercase();
-            for entry in dir.flatten() {
-                let sub = entry.path();
-                let Some(name) = sub.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                // Match RoomClient.PrepareHostedFile. A .sub may contain
-                // VobSub packets whose .idx cannot travel as one room asset.
-                if !matches!(
-                    sub.extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "srt" | "ass" | "ssa"
-                ) || !name
-                    .to_lowercase()
-                    .strip_prefix(&stem)
-                    .is_some_and(|s| s.is_empty() || s.starts_with('.'))
-                    || !entry.file_type().is_ok_and(|kind| kind.is_file())
-                {
-                    continue;
-                }
-                if let Ok((asset, file)) =
-                    reference(&sub, entry.file_name().to_string_lossy().into_owned())
-                    && asset.length <= 8_388_608
-                {
-                    paths.insert(asset.id.clone(), sub.to_string_lossy().into_owned());
-                    files.insert(asset.id.clone(), file);
-                    subtitles.push(asset);
-                    if subtitles.len() == 12 {
-                        break;
-                    }
+        for sub in crate::library::shareable_subtitles(source) {
+            let name = sub
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if let Ok((asset, file)) = reference(&sub, name)
+                && asset.length <= 8_388_608
+            {
+                paths.insert(asset.id.clone(), sub.to_string_lossy().into_owned());
+                files.insert(asset.id.clone(), file);
+                subtitles.push(asset);
+                if subtitles.len() == 12 {
+                    break;
                 }
             }
         }
@@ -903,6 +880,46 @@ mod tests {
         assert_eq!(local.subtitles.len(), 4);
         assert_eq!(local.media.subtitles.as_ref().unwrap().len(), 4);
         assert!(local.files.contains_key(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn subtitle_pack_shares_only_the_selected_episode_within_room_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for folder in ["Subs/Harbor.1", "Subs/Harbor.10"] {
+            std::fs::create_dir_all(root.join(folder))?;
+        }
+        for file in [
+            "Harbor.1.mkv",
+            "Harbor.10.mkv",
+            "Harbor.10.fr.srt",
+            "Subs/Harbor.10/2_French.srt",
+            "Subs/Harbor.1/index.sub",
+            "Subs/Harbor.1/notes.txt",
+            "Subs/English.srt",
+        ] {
+            std::fs::write(root.join(file), "data")?;
+        }
+        for number in 2..=18 {
+            std::fs::write(
+                root.join(format!("Subs/Harbor.1/{number}_English.srt")),
+                "data",
+            )?;
+        }
+        let local = Local::open(
+            root.join("Harbor.1.mkv").display().to_string(),
+            "Episode".into(),
+        )?;
+        let assets = local.media.subtitles.unwrap();
+        assert_eq!(assets.len(), 12);
+        for (i, asset) in assets.iter().enumerate() {
+            assert_eq!(asset.title, format!("{}_English.srt", i + 2));
+            assert_eq!(
+                Path::new(&local.subtitles[&asset.id]),
+                root.join("Subs/Harbor.1").join(&asset.title)
+            );
+        }
         Ok(())
     }
 
