@@ -23,7 +23,7 @@ impl Pill {
     }
 
     fn width(&self, layout: Layout, window: &Window) -> f32 {
-        // Border and padding, icon, two gaps, chevron, and the shaped label.
+        // Padding, icon, two gaps, chevron, and the shaped label.
         let mut width = 22.
             + 13.
             + 14.
@@ -216,7 +216,7 @@ impl Player {
         let selected = self.menu == Some(menu)
             || (more && self.menu.is_some_and(|m| self.menu_motion.folded(m)));
         let anchor = self.menu_motion.anchors[menu as usize].clone();
-        glass()
+        group()
             .on_children_prepainted(move |children, window, _| {
                 let bounds = children.first().copied();
                 if anchor.replace(bounds) != bounds && selected {
@@ -225,11 +225,12 @@ impl Player {
             })
             .flex_none()
             .when(!self.can(Action::Menu(menu)), |d| d.opacity(0.45))
-            .when(selected, |el| el.bg(self.theme.accent.opacity(0.22)))
             .child(
                 self.button(Action::Menu(menu), cx)
-                    .h(px(26.))
-                    .px(px(if more { 12. } else { 10. }))
+                    .h(px(28.))
+                    .rounded(px(14.))
+                    .when(selected, |el| el.bg(rgba(ACTIVE)))
+                    .px(px(if more { 13. } else { 11. }))
                     .gap(px(7.))
                     .text_size(px(11.5))
                     .child(icon(

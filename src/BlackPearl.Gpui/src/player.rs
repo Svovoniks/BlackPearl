@@ -269,6 +269,7 @@ pub struct Player {
     session: Option<Session>,
     poller: Option<Task<()>>,
     frame: Option<Arc<RenderImage>>,
+    backdrop: Option<controls::Backdrop>,
     pending_frames: PendingFrames,
     held_frame: Option<(Instant, crate::rooms::SwitchLead)>,
     state: Playback,
@@ -379,6 +380,7 @@ impl Player {
             session: None,
             poller: None,
             frame: None,
+            backdrop: None,
             pending_frames: PendingFrames::default(),
             held_frame: None,
             state: Playback {

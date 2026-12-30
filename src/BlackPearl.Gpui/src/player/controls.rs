@@ -1,21 +1,27 @@
+mod backdrop;
 mod menu;
 mod pills;
 mod queue;
 use super::*;
 use crate::theme::{BODY_FONT, icon};
+pub(super) use backdrop::Backdrop;
 use gpui::{
     Div, FontWeight, Hsla, MouseButton, MouseMoveEvent, ObjectFit, ScrollEvent, SharedString,
-    Stateful, div, img, linear_color_stop, linear_gradient, relative, rgb, rgba,
+    Stateful, div, img, relative, rgb, rgba, svg,
 };
 pub(super) use menu::MenuMotion;
 
-const INK: u32 = 0xf4f4f7;
-const MUTED: u32 = 0xb4b6c2;
-const PANEL: u32 = 0x111116d9;
-const LINE: u32 = 0xffffff1f;
+const INK: u32 = 0xe8ebe9;
+const MUTED: u32 = 0xb9c1bd;
+const PANEL: u32 = 0x343b37d6;
+const HEADER: u32 = 0x2d3531d6;
+const POPUP: u32 = 0x2b322fe3;
+const ACTIVE: u32 = 0xffffff18;
+const TRACK: u32 = 0xeaf0ec3b;
+const THUMB: u32 = 0xf2f5f3;
 const DOCK_HEIGHT: f32 = 66.;
 const DOCK_BOTTOM: f32 = 16.;
-const VOLUME_BOTTOM: f32 = DOCK_BOTTOM + 8. + 1. + 28. + 8.;
+const VOLUME_BOTTOM: f32 = DOCK_BOTTOM + 9. + 28. + 8.;
 const VOLUME_HEIGHT: f32 = 136.;
 
 fn row() -> Div {
@@ -27,27 +33,8 @@ fn center() -> Div {
 fn column() -> Div {
     div().flex().flex_col()
 }
-fn glass() -> Div {
-    row()
-        .h(px(28.))
-        .rounded(px(14.))
-        .border_1()
-        .border_color(rgba(0xffffff08))
-        .shadow(vec![
-            gpui::BoxShadow::new(px(0.), px(1.), rgba(0xffffff28).into()).inset(),
-        ])
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(rgba(0xffffff21), 0.),
-            linear_color_stop(rgba(0xffffff0a), 1.),
-        ))
-}
-fn fade(angle: f32) -> gpui::Background {
-    linear_gradient(
-        angle,
-        linear_color_stop(rgba(0x0b0b0e99), 0.),
-        linear_color_stop(rgba(0x0b0b0e00), 1.),
-    )
+fn group() -> Div {
+    row().h(px(28.)).rounded(px(14.))
 }
 pub(crate) fn time(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
@@ -111,7 +98,7 @@ impl Layout {
     fn menu_bottom(self) -> f32 {
         // Measured from the top of the 28-DIP pill. The popup's transparent
         // 12-DIP shadow overhang minus its 4-DIP vertical offset leaves 8.
-        self.dock_bottom() + 1. + 8. + 28. + 8.
+        self.dock_bottom() + 9. + 28. + 8.
     }
     fn position(self, x: f32, duration: i64) -> i64 {
         let ratio = ((x - self.dock_left - 17.) / self.seek_width).clamp(0., 1.);
@@ -147,7 +134,7 @@ impl ControlHover {
     }
 
     // Use each visible panel's bounds, even when one mouse move reveals it
-    // under a stationary pointer. Exclude the fades and empty title-bar space.
+    // under a stationary pointer. Exclude empty title-bar space.
     pub(crate) fn area(&self) -> impl IntoElement + Styled + use<> {
         let hovered = self.0.clone();
         gpui::canvas(
@@ -182,12 +169,6 @@ impl ControlHover {
 }
 
 impl Player {
-    fn bordered_control_area(&self) -> impl IntoElement + use<> {
-        // Absolute children start inside the parent's border. Include the
-        // painted edge of border_1 panels without extending past it.
-        self.over_controls.area().inset(px(-1.))
-    }
-
     fn hint(&self, action: Action) -> Option<&'static str> {
         Some(match action {
             Action::Play if self.intends_playback() => "Pause (Space)",
@@ -242,16 +223,13 @@ impl Player {
     }
     fn button(&self, action: Action, cx: &Context<Self>) -> Stateful<Div> {
         let enabled = self.can(action);
-        let hover: Hsla = match action {
-            Action::Play | Action::PlayNow | Action::AnswerQuality(true) => rgb(0xffffff).into(),
-            Action::Exit => rgb(0xc42b1c).into(),
-            _ => rgba(0xffffff21).into(),
+        let (focus, hover, pressed) = match action {
+            Action::Play | Action::PlayNow | Action::AnswerQuality(true) => {
+                (rgb(0xb6f3c7), rgb(0xffffff), rgb(0xd4ddd8))
+            }
+            _ => (rgba(0xffffff30), rgba(ACTIVE), rgba(0xffffff26)),
         };
-        let pressed: Hsla = if action == Action::Play {
-            rgb(0xd9dae2).into()
-        } else {
-            rgba(0xffffff38).into()
-        };
+        let caption = matches!(action, Action::Minimize | Action::Maximize | Action::Exit);
         center()
             .id(SharedString::from(format!("player-{action:?}")))
             .h(px(24.))
@@ -275,9 +253,10 @@ impl Player {
             .when(enabled, |el| {
                 el.cursor_pointer()
                     .tab_index(0)
-                    .focus_visible(|d| d.bg(self.theme.accent.opacity(0.35)))
-                    .hover(move |el| el.bg(hover))
-                    .active(move |el| el.bg(pressed))
+                    .focus_visible(|d| d.bg(focus))
+                    .when(!caption, |el| {
+                        el.hover(|d| d.bg(hover)).active(|d| d.bg(pressed))
+                    })
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             window.focus(&this.focus, cx);
@@ -293,38 +272,52 @@ impl Player {
                     )
             })
     }
+
+    fn play_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        // Use the same solid glyphs on systems with and without Segoe icons.
+        let glyph = if self.intends_playback() {
+            r#"<svg width="24" height="24" xmlns="http://www.w3.org/2000/svg"><path d="M7 3v18M17 3v18" stroke="white" stroke-width="3.5" stroke-linecap="round"/></svg>"#
+        } else {
+            r#"<svg width="24" height="24" xmlns="http://www.w3.org/2000/svg"><path d="M5 2l16 10L5 22z" fill="white" stroke="white" stroke-width="2" stroke-linejoin="round"/></svg>"#
+        };
+        self.button(Action::Play, cx)
+            .w(px(38.))
+            .bg(rgba(0xffffffef))
+            .child(
+                svg()
+                    .data(glyph.as_bytes())
+                    .size(px(13.5))
+                    .text_color(rgb(0x111716)),
+            )
+    }
+
     fn segment(&self, action: Action, code: u32, cx: &Context<Self>) -> Stateful<Div> {
         let on = (action == Action::Shuffle && self.shuffle)
             || (action == Action::Repeat && self.repeat != Repeat::Off);
-        let play = action == Action::Play;
-        let color = if play {
-            rgb(0x111216).into()
-        } else if on {
+        let color = if on {
             self.theme.accent
         } else {
-            rgb(INK).into()
+            rgb(0xcdd4d0).into()
         };
         self.button(action, cx)
-            .w(px(if play { 38. } else { 30. }))
-            .when(on, |el| el.bg(self.theme.accent.opacity(0.14)))
-            .when(play, |el| {
-                el.bg(linear_gradient(
-                    180.,
-                    linear_color_stop(rgb(0xffffff), 0.),
-                    linear_color_stop(rgb(0xccccd1), 1.),
-                ))
-            })
+            .w(px(30.))
             .child(icon(code, 13., color))
+            .when(on, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .size(px(3.))
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
     }
 
     fn header_chip(&self) -> Div {
-        glass()
-            .child(self.bordered_control_area())
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgba(0x202028e6), 0.),
-                linear_color_stop(rgba(0x0e0e12dc), 1.),
-            ))
+        group()
+            .child(self.frost(HEADER, 14.))
+            .child(self.over_controls.area())
     }
 
     fn header(
@@ -342,6 +335,8 @@ impl Player {
         } else {
             &self.title
         };
+        // Episode queue titles already contain the series and episode number.
+        let show_caption = !self.caption.is_empty() && self.caption != title;
         let mut bar = row()
             .absolute()
             .top_0()
@@ -351,14 +346,14 @@ impl Player {
             .pb(px(if layout.height < 420. { 1. } else { 15. }))
             .pl(px(9.))
             .gap(px(6.))
-            .bg(fade(180.))
-            .child(self.header_chip().flex_none().child(
-                self.button(Action::Back, cx).size(px(26.)).child(icon(
-                    0xe72b,
-                    11.,
-                    rgb(INK).into(),
-                )),
-            ))
+            .child(
+                self.header_chip().flex_none().child(
+                    self.button(Action::Back, cx)
+                        .size(px(28.))
+                        .rounded_full()
+                        .child(icon(0xe72b, 11., rgb(INK).into())),
+                ),
+            )
             .child(
                 row()
                     .flex_1()
@@ -368,7 +363,7 @@ impl Player {
                     .when(!full, crate::window_controls::titlebar)
                     .child(
                         self.header_chip()
-                            .px(px(12.))
+                            .px(px(13.))
                             .gap(px(8.))
                             .min_w_0()
                             .max_w_full()
@@ -380,12 +375,12 @@ impl Player {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title.to_owned()),
                             )
-                            .when(!self.caption.is_empty(), |el| {
+                            .when(show_caption, |el| {
                                 el.child(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(rgb(0xa9abb8))
+                                        .text_color(rgb(MUTED))
                                         .child(self.caption.clone()),
                                 )
                             }),
@@ -393,18 +388,18 @@ impl Player {
             );
         if layout.height >= 300. {
             let (color, text): (Hsla, &str) = if !room {
-                (rgb(0x6b6d7a).into(), "Local playback")
+                (rgb(0xa1afa6).into(), "Local playback")
             } else if !self.state.ready {
                 (rgb(0xe0a84a).into(), "Buffering…")
             } else {
-                (rgb(0x3fb97a).into(), "Connected")
+                (rgb(0x82d5a7).into(), "Connected")
             };
             bar = bar.child(
                 self.header_chip()
-                    .px(px(10.))
+                    .px(px(11.))
                     .gap(px(7.))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xd9dae2))
+                    .text_color(rgb(0xd7dcda))
                     .child(div().size(px(7.)).rounded_full().bg(color))
                     .when(!compact, |d| d.child(text)),
             );
@@ -413,7 +408,7 @@ impl Player {
             bar = bar.child(
                 self.header_chip().child(
                     self.button(Action::Share, cx)
-                        .px(px(10.))
+                        .px(px(11.))
                         .gap(px(6.))
                         .child(icon(
                             if self.shared_controls { 0xe785 } else { 0xe72e },
@@ -435,7 +430,7 @@ impl Player {
         bar = bar.child(
             self.header_chip()
                 .flex_none()
-                .p(px(1.))
+                .p(px(2.))
                 .when(room, |el| {
                     el.when(self.voice.joined, |el| {
                         el.child(
@@ -501,6 +496,12 @@ impl Player {
             let mut caption = row()
                 .flex_none()
                 .h(px(46.))
+                .child(
+                    self.frost(HEADER, 14.)
+                        .top(px(9.))
+                        .bottom(px(9.))
+                        .right(px(6.)),
+                )
                 .child(self.over_controls.area());
             for (action, code) in [
                 (Action::Minimize, 0xe921),
@@ -517,12 +518,29 @@ impl Player {
                 if tiny && action != Action::Exit {
                     continue;
                 }
+                // Keep the full title-bar hit targets, including the screen
+                // corner, while the highlight stays inside the glass.
+                let hover: Hsla = if action == Action::Exit {
+                    rgb(0xc42b1c).into()
+                } else {
+                    rgba(ACTIVE).into()
+                };
                 caption = caption.child(
                     self.button(action, cx)
+                        .group("caption-button")
                         .h(px(46.))
                         .w(px(if compact { 40. } else { 46. }))
-                        .rounded_none()
-                        .child(icon(code, 10., rgb(INK).into())),
+                        .rounded_full()
+                        .child(
+                            center()
+                                .id("caption-highlight")
+                                .h(px(24.))
+                                .w(px(if compact { 24. } else { 30. }))
+                                .rounded(px(12.))
+                                .group_hover("caption-button", |s| s.bg(hover))
+                                .group_active("caption-button", |s| s.bg(rgba(0xffffff30)))
+                                .child(icon(code, 10., rgb(INK).into())),
+                        ),
                 );
             }
             bar = bar.child(caption);
@@ -587,7 +605,7 @@ impl Player {
                     .w(px(layout.seek_width))
                     .rounded_full()
                     .h(px(3.))
-                    .bg(rgba(0xffffff40)),
+                    .bg(rgba(TRACK)),
             )
             .when_some(self.room.buffered, |d, end| {
                 let fraction = timeline_fraction(end, self.duration_ms());
@@ -607,15 +625,6 @@ impl Player {
                     .left(px(6.))
                     .w(px(filled))
                     .rounded_full()
-                    .h(px(9.))
-                    .bg(accent.opacity(0.2)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(6.))
-                    .w(px(filled))
-                    .rounded_full()
                     .h(px(3.))
                     .bg(accent),
             )
@@ -625,7 +634,7 @@ impl Player {
                     .left(px(6. + filled - thumb / 2.))
                     .size(px(thumb))
                     .rounded_full()
-                    .bg(rgb(INK))
+                    .bg(rgb(THUMB))
                     .group_hover("timeline", move |el| el.size(px(14.)).left(px(filled - 1.))),
             );
         row()
@@ -643,7 +652,7 @@ impl Player {
                         .child(
                             self.button(Action::Finish, cx)
                                 .px(px(9.))
-                                .bg(rgba(LINE))
+                                .bg(rgba(ACTIVE))
                                 .child(if self.end_actions.next_episode.is_some() {
                                     "Next episode →"
                                 } else {
@@ -667,18 +676,10 @@ impl Player {
             0xe8ee
         };
         let mut left = row().flex_none().gap(px(6.)).child(
-            glass()
-                .p(px(1.))
+            group()
+                .p(px(2.))
                 .child(self.segment(Action::Previous, 0xe892, cx))
-                .child(self.segment(
-                    Action::Play,
-                    if self.intends_playback() {
-                        0xf8ae
-                    } else {
-                        0xf5b0
-                    },
-                    cx,
-                ))
+                .child(self.play_button(cx))
                 .child(self.segment(Action::Next, 0xe893, cx))
                 .when(width >= 540., |el| {
                     el.child(self.segment(Action::Stop, 0xee95, cx))
@@ -692,10 +693,10 @@ impl Player {
         );
         if width >= 440. {
             left = left.child(
-                glass()
-                    .px(px(10.))
+                group()
+                    .px(px(11.))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xd9dae2))
+                    .text_color(rgb(0xd7dcda))
                     .child(self.dock_time()),
             );
         }
@@ -740,9 +741,9 @@ impl Player {
                         }),
                 )
             });
-        let output = glass()
+        let output = group()
             .flex_none()
-            .p(px(1.))
+            .p(px(2.))
             .child(volume)
             .when(width >= 520., |el| {
                 el.child(self.segment(Action::Pip, 0xe8a7, cx))
@@ -763,22 +764,19 @@ impl Player {
             .w_full()
             .pt(px(if layout.height < 420. { 12. } else { 40. }))
             .pb(px(layout.dock_bottom()))
-            .bg(fade(0.))
             .child(
                 column()
                     .occlude()
                     .on_scroll(cx.listener(Self::volume_wheel))
                     .w(px(width))
                     .h(px(DOCK_HEIGHT))
-                    .bg(rgba(PANEL))
-                    .border_1()
-                    .border_color(rgba(LINE))
                     .rounded(px(16.))
-                    .px(px(10.))
-                    .pt(px(2.))
-                    .pb(px(8.))
+                    .px(px(11.))
+                    .pt(px(3.))
+                    .pb(px(9.))
+                    .child(self.frost(PANEL, 16.))
                     // The entire dock, including the gaps between groups, is one panel.
-                    .child(self.bordered_control_area())
+                    .child(self.over_controls.area())
                     .child(self.timeline(layout, cx))
                     .child(
                         row()
@@ -805,7 +803,7 @@ impl Player {
         let rail = |height: f32, color: Hsla| {
             div()
                 .absolute()
-                .bottom(px(13.))
+                .bottom(px(14.))
                 .w(px(3.))
                 .h(px(height))
                 .rounded_full()
@@ -815,17 +813,20 @@ impl Player {
             .id("volume-slider")
             .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .track_focus(&self.volume_focus)
-            .focus_visible(|d| d.border_color(self.theme.accent))
+            .focus_visible(|d| {
+                d.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(0.), self.theme.accent.opacity(0.6))
+                        .blur_radius(px(9.)),
+                ])
+            })
             .on_key_down(cx.listener(|this, event, _, cx| this.slider_key(Drag::Volume, event, cx)))
             .absolute()
             .bottom(px(VOLUME_BOTTOM + layout.dock_bottom() - DOCK_BOTTOM))
             .left(px(layout.volume_left()))
             .w(px(40.))
             .h(px(VOLUME_HEIGHT))
-            .bg(rgba(0x17181ff7))
             .rounded(px(20.))
-            .border_1()
-            .border_color(rgba(LINE))
+            .child(self.frost(POPUP, 20.))
             .cursor_pointer()
             .occlude()
             .on_scroll(cx.listener(Self::volume_wheel))
@@ -841,15 +842,15 @@ impl Player {
                     cx.stop_propagation();
                 }),
             )
-            .child(rail(VOLUME_HEIGHT - 28., rgba(0xffffff40).into()))
+            .child(rail(VOLUME_HEIGHT - 28., rgba(TRACK).into()))
             .child(rail(filled, self.theme.accent))
             .child(
                 div()
                     .absolute()
-                    .bottom(px(7.5 + filled))
+                    .bottom(px(8.5 + filled))
                     .size(px(11.))
                     .rounded_full()
-                    .bg(rgb(INK)),
+                    .bg(rgb(THUMB)),
             )
     }
 
@@ -868,7 +869,7 @@ impl Player {
             .justify_start()
             .px(px(10.))
             .rounded(px(8.))
-            .when(selected, |el| el.bg(self.theme.accent.opacity(0.13)))
+            .when(selected, |el| el.bg(rgba(ACTIVE)))
             .child(
                 center()
                     .w(px(16.))
@@ -963,9 +964,7 @@ impl Player {
                     }
                 }
                 tail = tail
-                    .border_t_1()
-                    .border_color(rgba(LINE))
-                    .pt(px(5.))
+                    .pt(px(6.))
                     .mt(px(5.))
                     .child(self.menu_row(
                         Action::Load,
@@ -1012,7 +1011,7 @@ impl Player {
                         .mb(px(8.))
                         .gap(px(8.))
                         .rounded(px(14.))
-                        .bg(rgb(0x23242e))
+                        .bg(rgba(ACTIVE))
                         .child(
                             center()
                                 .size(px(32.))
@@ -1049,7 +1048,7 @@ impl Player {
                                 .h(px(30.))
                                 .px(px(12.))
                                 .rounded(px(8.))
-                                .bg(rgba(LINE))
+                                .bg(rgba(ACTIVE))
                                 .when(!self.voice.joined && !self.voice.joining, |d| {
                                     d.bg(self.theme.accent).text_color(self.theme.accent_ink)
                                 })
@@ -1117,9 +1116,7 @@ impl Player {
             Menu::More => {
                 let rows = self.folded_rows(cx);
                 if !rows.is_empty() {
-                    list = list
-                        .children(rows)
-                        .child(div().h(px(1.)).my(px(4.)).mx(px(6.)).bg(rgba(LINE)));
+                    list = list.children(rows).child(div().h(px(9.)));
                 }
                 for (action, name, code) in [
                     (Action::Stop, "Stop", 0xee95),
@@ -1182,19 +1179,18 @@ impl Player {
                 ))
             }))
             .child(tail);
-        self.menu_motion.wrap(content, menu, layout, width, window)
+        self.menu_motion
+            .wrap(content, menu, layout, width, window, self.frost(POPUP, 14.))
     }
     fn quality_card(&self, target: &str, explanation: &str, cx: &Context<Self>) -> Div {
         column()
             .w_full()
-            .px(px(14.))
-            .py(px(12.))
-            .bg(rgba(PANEL))
-            .border_1()
-            .border_color(rgba(LINE))
+            .px(px(15.))
+            .py(px(13.))
             .rounded(px(16.))
             .occlude()
-            .child(self.bordered_control_area())
+            .child(self.frost(PANEL, 16.))
+            .child(self.over_controls.area())
             .child(
                 div()
                     .text_size(px(10.))
@@ -1258,7 +1254,7 @@ impl Player {
                 .absolute()
                 .bottom_0()
                 .w_full()
-                .bg(rgba(0x17181ff2))
+                .child(self.frost(POPUP, 0.))
                 .occlude()
                 .child(self.over_controls.area())
                 .child(
@@ -1321,13 +1317,11 @@ impl Player {
         let count = format!("{}s", remaining.ceil() as u32);
         column()
             .w_full()
-            .p(px(11.))
-            .bg(rgba(PANEL))
-            .border_1()
-            .border_color(rgba(LINE))
+            .p(px(12.))
             .rounded(px(16.))
             .occlude()
-            .child(self.bordered_control_area())
+            .child(self.frost(PANEL, 16.))
+            .child(self.over_controls.area())
             .gap(px(10.))
             .child(
                 row()
@@ -1364,7 +1358,7 @@ impl Player {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_color(rgb(0xa9abb8))
+                                    .text_color(rgb(MUTED))
                                     .child(episode.clone()),
                             ),
                     ),
@@ -1373,7 +1367,7 @@ impl Player {
             .child(
                 row()
                     .justify_between()
-                    .child(div().text_color(rgb(0xa9abb8)).text_size(px(11.5)).child(
+                    .child(div().text_color(rgb(MUTED)).text_size(px(11.5)).child(
                         if self.countdown_paused {
                             "Autoplay paused".into()
                         } else {
@@ -1446,7 +1440,7 @@ impl Player {
                         .text_size(px(15.))
                         .line_height(px(20.))
                         .mt(px(4.))
-                        .text_color(rgb(0xa9abb8))
+                        .text_color(rgb(MUTED))
                         .max_w(relative(0.85))
                         .truncate()
                         .child(album.clone()),
@@ -1561,7 +1555,7 @@ impl Player {
                     div()
                         .max_w(px(420.))
                         .mt(px(8.))
-                        .text_color(rgb(0xa9abb8))
+                        .text_color(rgb(MUTED))
                         .text_size(px(13.))
                         .text_center()
                         .child(text),
@@ -1583,7 +1577,7 @@ impl Player {
                         self.button(Action::Open, cx)
                             .h(px(32.))
                             .px(px(15.))
-                            .bg(rgba(LINE))
+                            .bg(rgba(ACTIVE))
                             .child("Open file…"),
                     ),
             )
@@ -1591,38 +1585,37 @@ impl Player {
     fn pip_controls(&self, cx: &Context<Self>) -> Div {
         center()
             .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(rgba(0x00000066))
+            .inset_0()
             .when(self.countdown.is_none(), |d| {
                 d.child(
-                    self.button(Action::Play, cx)
+                    group()
+                        .absolute()
+                        .bottom(px(12.))
+                        .p(px(2.))
                         .occlude()
+                        .child(self.frost(PANEL, 14.))
                         .child(self.over_controls.area())
-                        .size(px(52.))
-                        .rounded_full()
-                        .bg(rgb(INK))
-                        .child(icon(
-                            if self.intends_playback() {
-                                0xf8ae
-                            } else {
-                                0xf5b0
-                            },
-                            21.,
-                            rgb(0x111216).into(),
-                        )),
+                        .child(self.segment(Action::Previous, 0xe892, cx))
+                        .child(self.play_button(cx))
+                        .child(self.segment(Action::Next, 0xe893, cx)),
                 )
             })
             .child(
-                self.button(Action::Pip, cx)
+                div()
                     .occlude()
-                    .child(self.over_controls.area())
                     .absolute()
                     .top(px(6.))
                     .right(px(6.))
                     .size(px(32.))
-                    .child(icon(0xe740, 15., rgb(INK).into())),
+                    .rounded_full()
+                    .child(self.frost(HEADER, 16.))
+                    .child(self.over_controls.area())
+                    .child(
+                        self.button(Action::Pip, cx)
+                            .size_full()
+                            .rounded_full()
+                            .child(icon(0xe740, 15., rgb(INK).into())),
+                    ),
             )
     }
 }
@@ -1649,6 +1642,13 @@ impl Render for Player {
             self.viewport_height = viewport.height.into();
             self.sync_subtitle_margin();
         }
+        let show_controls = self.controls_visible && (!pip || window.is_window_hovered());
+        self.prepare_backdrop(
+            viewport,
+            show_controls
+                || self.countdown.is_some()
+                || (self.in_room && (!self.room.notices.is_empty() || self.room.offer.is_some())),
+        );
         let near_end = self.episode_action && self.music.is_none() && !self.state.audio_only;
         let mut layout = Layout::new(viewport.width.into(), viewport.height.into(), near_end);
         let pills = if self.controls_visible && !pip {
@@ -1717,7 +1717,7 @@ impl Render for Player {
             }
             root = root.child(surface);
         }
-        if self.controls_visible && (!pip || window.is_window_hovered()) {
+        if show_controls {
             if pip {
                 root = root.child(self.pip_controls(cx));
             } else {
@@ -1732,7 +1732,7 @@ impl Render for Player {
                                 .px(px(18.))
                                 .py(px(9.))
                                 .rounded(px(20.))
-                                .bg(rgba(0x17181fd9))
+                                .child(self.frost(POPUP, 20.))
                                 .text_size(px(13.))
                                 .child("Fullscreen · Esc to exit · Move the mouse for controls"),
                         ),
@@ -1765,7 +1765,7 @@ impl Render for Player {
                             .rev()
                             .map(|notice| {
                                 self.header_chip()
-                                    .px(px(10.))
+                                    .px(px(11.))
                                     .max_w_full()
                                     .child(div().min_w_0().truncate().child(notice.clone()))
                             }),
@@ -1805,7 +1805,7 @@ impl Render for Player {
             }
             if let Some(menu) = self.menu {
                 root = root.child(self.popup(menu, layout, window, cx));
-            } else if let Some(folding) = self.menu_motion.folding(window) {
+            } else if let Some(folding) = self.menu_motion.folding(window, self.frost(POPUP, 14.)) {
                 root = root.child(folding);
             }
         }
@@ -1880,7 +1880,7 @@ impl Render for ControlHint {
         };
         div()
             .rounded(px(7.))
-            .bg(rgb(0x17181f))
+            .child(player.frost(POPUP, 7.))
             .text_color(rgb(INK))
             .text_size(px(12.))
             .px(px(10.))
