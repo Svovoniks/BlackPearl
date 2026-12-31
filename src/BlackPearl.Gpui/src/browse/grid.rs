@@ -473,16 +473,10 @@ impl Browse {
                     .mb(px(22.))
                     .child(icon(0xe8b7, 30., t.accent)),
             )
-            .child(semibold("Your library starts here", 24., t.ink).line_height(px(32.)))
             .child(
-                text(
-                    "Add a video folder to discover movies and shows. Your files stay where they are.",
-                    14.,
-                    t.muted,
-                )
-                .line_height(px(21.))
-                .mt(px(10.))
-                .mb(px(24.)),
+                semibold("Your library starts here", 24., t.ink)
+                    .line_height(px(32.))
+                    .mb(px(24.)),
             )
             .child(
                 center()
@@ -515,12 +509,10 @@ impl Browse {
             let search = self.route.location.page == BrowsePage::Search;
             let query = self.route.location.search.query.trim();
             base.child(icon(0xe721, 40., t.muted).mb(px(20.)))
-                .child(serif("No titles found", 26., t.ink).font_weight(FontWeight::SEMIBOLD))
                 .child(
-                    text("Try another search or clear your filters.", 14., t.muted)
-                        .line_height(px(21.))
-                        .mt(px(10.))
-                        .mb(px(22.)),
+                    serif("No titles found", 26., t.ink)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .mb(px(24.)),
                 )
                 .child(
                     center()

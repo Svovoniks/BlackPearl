@@ -87,14 +87,40 @@ impl Rooms {
     fn hint(&self, s: impl Into<SharedString>) -> Div {
         text(s, 12., self.theme.muted)
     }
-    fn heading(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        row().w_full().flex_none().flex_wrap().mb(px(20.))
-            .child(text("Watch in sync with friends. Anyone in a room can play a video. Only they need the file.",13.,t.muted).flex_1().min_w(px(200.)))
-            .when(self.connected() && self.state.media.is_some(),|r|r.child(self.button("return","Return to player",false,cx,|_,_,cx|cx.emit(RoomEvent::OpenPlayer))))
-            .when(!self.saved.is_empty(),|r|r
-                .child(self.button("join","Join a room",false,cx,|this,w,cx|this.ask(Prompt::Join,w,cx)))
-                .child(self.button("create","Create room",true,cx,|this,w,cx|this.ask(Prompt::Create,w,cx))))
+    fn heading(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let playing = self.connected() && self.state.media.is_some();
+        if self.saved.is_empty() && !playing {
+            return None;
+        }
+        Some(
+            row()
+                .w_full()
+                .flex_none()
+                .flex_wrap()
+                .justify_end()
+                .mb(px(20.))
+                .when(playing, |r| {
+                    r.child(
+                        self.button("return", "Return to player", false, cx, |_, _, cx| {
+                            cx.emit(RoomEvent::OpenPlayer)
+                        }),
+                    )
+                })
+                .when(!self.saved.is_empty(), |r| {
+                    r.child(
+                        self.button("join", "Join a room", false, cx, |this, w, cx| {
+                            this.ask(Prompt::Join, w, cx)
+                        }),
+                    )
+                    .child(self.button(
+                        "create",
+                        "Create room",
+                        true,
+                        cx,
+                        |this, w, cx| this.ask(Prompt::Create, w, cx),
+                    ))
+                }),
+        )
     }
     fn empty(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -115,17 +141,8 @@ impl Rooms {
             .child(
                 text("Watch together", 26., t.ink)
                     .font_family(DISPLAY_FONT)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                text(
-                    "Create a room and invite friends, or paste an invitation to join theirs.",
-                    14.,
-                    t.muted,
-                )
-                .text_center()
-                .mt(px(10.))
-                .mb(px(24.)),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mb(px(24.)),
             )
             .child(
                 row()
@@ -266,7 +283,7 @@ impl Rooms {
             .map(|p| p.name.clone())
             .collect();
         let presence = if live {
-            if playing && !waiting.is_empty() {
+            Some(if playing && !waiting.is_empty() {
                 format!("Waiting for {}", names(&waiting))
             } else if people.is_empty() {
                 "Only you are here".into()
@@ -274,16 +291,12 @@ impl Rooms {
                 format!("{} is here", people[0])
             } else {
                 format!("Everyone's here · {}", names(&people))
-            }
-        } else if let Some(p) = last
-            .and_then(|s| s.people.as_ref())
-            .filter(|p| !p.is_empty())
-        {
-            format!("Last time with {}", names(p))
-        } else if last.is_some() {
-            "You watched alone".into()
+            })
         } else {
-            "Join, then pick something from your library".into()
+            last.map(|s| match s.people.as_ref().filter(|p| !p.is_empty()) {
+                Some(p) => format!("Last time with {}", names(p)),
+                None => "You watched alone".into(),
+            })
         };
         let can_resume = last.is_some_and(|s| s.library_id.is_some());
         let label = if playing {
@@ -331,20 +344,23 @@ impl Rooms {
                         text(title, 30., t.ink)
                             .font_family(DISPLAY_FONT)
                             .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(38.))
                             .truncate(),
                     )
                     .when_some(last.filter(|s| s.position_ms > 0), |d, s| {
                         d.child(self.hint(format!("{} watched", time(s.position_ms))))
                     })
-                    .child(
-                        row()
-                            .child(dot(if live && !people.is_empty() {
-                                t.success
-                            } else {
-                                t.muted
-                            }))
-                            .child(self.hint(presence).truncate()),
-                    )
+                    .when_some(presence, |d, presence| {
+                        d.child(
+                            row()
+                                .child(dot(if live && !people.is_empty() {
+                                    t.success
+                                } else {
+                                    t.muted
+                                }))
+                                .child(self.hint(presence).truncate()),
+                        )
+                    })
                     .child(
                         row()
                             .mt(px(4.))
@@ -412,6 +428,7 @@ impl Rooms {
             .child(
                 text(room.name.clone(), 20., t.ink)
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(26.))
                     .truncate(),
             )
             .child(
@@ -584,16 +601,15 @@ impl Rooms {
                         )
                         .truncate(),
                     )
-                    .child(self.hint(last.map_or_else(
-                        || "It appears here after someone plays a video.".into(),
-                        |s| {
+                    .when_some(last, |d, s| {
+                        d.child(self.hint(
                             if s.duration_ms > 0 && s.position_ms >= s.duration_ms - 60000 {
                                 "Finished".into()
                             } else {
                                 format!("Stopped at {}", time(s.position_ms))
-                            }
-                        },
-                    ))),
+                            },
+                        ))
+                    }),
             )
     }
     fn people(&self, room: &Saved, cx: &mut Context<Self>) -> Div {
@@ -715,12 +731,7 @@ impl Rooms {
                                 .justify_center()
                                 .child(icon(0xe716, 20., t.accent)),
                         )
-                        .child(
-                            self.hint(
-                                "Nobody has joined yet. Copy the code and send it to your friends.",
-                            )
-                            .text_center(),
-                        ),
+                        .child(self.hint("Nobody has joined yet.").text_center()),
                 )
             })
             .children(rows.into_iter().enumerate().map(
@@ -1033,7 +1044,7 @@ impl Render for Rooms {
             .relative()
             .size_full()
             .text_color(t.ink)
-            .child(self.heading(cx))
+            .children(self.heading(cx))
             .when_some(self.browser.as_ref(), |s, b| {
                 s.child(
                     row()

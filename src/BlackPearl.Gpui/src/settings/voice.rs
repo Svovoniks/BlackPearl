@@ -551,7 +551,7 @@ impl Settings {
             .as_ref()
             .is_some_and(|test| test.speech.load(Ordering::Relaxed));
         let devices=self.card().child(title("Devices"))
-            .child(self.hint("Talk with everyone in your room while you watch. Device and volume changes apply while you are in voice chat."))
+            .child(self.hint("Device and volume changes apply while you are in voice chat."))
             .child(label_text("Microphone").mt(px(14.)).mb(px(6.))).child(self.device_picker(true,cx))
             .child(row().max_w(px(460.)).gap(px(10.)).my(px(10.)).child(icon(0xe720,12.,t.muted))
                 .child(div().flex_1().h(px(6.)).rounded_full().bg(t.well).child(div().w(relative(level)).h_full().rounded_full().bg(if speech {rgb(0x3fb97a).into()}else{t.muted}))))

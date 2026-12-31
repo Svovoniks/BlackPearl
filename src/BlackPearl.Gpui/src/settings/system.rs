@@ -285,9 +285,9 @@ impl Settings {
             .child(icon(0xe72c, 13., t.ink))
             .child("Check for updates");
         let update_hint = if self.updates.installation == Some(Installation::Debian) {
-            "Checks at startup and every six hours. Click Update to download the .deb, then confirm in your system installer. Preferences save immediately."
+            "Checks at startup and every six hours. Click Update to download the .deb, then confirm in your system installer."
         } else {
-            "Checks at startup and every six hours. Updates install only when you click Update. Update preferences save immediately."
+            "Checks at startup and every six hours. Updates install only when you click Update."
         };
         let update = self
             .card()

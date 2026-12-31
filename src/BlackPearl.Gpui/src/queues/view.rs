@@ -56,7 +56,7 @@ pub(super) struct CardHover {
     from: (f32, f32),
 }
 impl CardHover {
-    fn value(&self, window: &Window, cx: &App) -> (f32, f32) {
+    fn value(&self, render_window: Option<&Window>, cx: &App) -> (f32, f32) {
         let (zoom_ms, fade_ms, target) = if self.entered {
             (260., 150., 1.)
         } else {
@@ -66,7 +66,10 @@ impl CardHover {
             return (target, target);
         }
         let ms = self.start.elapsed().as_secs_f32() * 1000.;
-        if ms < zoom_ms {
+        // A hover reversal samples the current value outside GPUI's render pass.
+        if ms < zoom_ms
+            && let Some(window) = render_window
+        {
             window.request_animation_frame();
         }
         let zoom = 1. - (1. - (ms / zoom_ms).min(1.)).powi(3);
@@ -176,21 +179,21 @@ impl Queues {
         let t = self.theme;
         let header = row()
             .flex_none()
-            .justify_between()
+            .justify_end()
             .mb(px(20.))
             .gap(px(12.))
-            .child(
-                div()
-                    .line_height(px(21.))
-                    .text_color(t.muted)
-                    .child(match &self.host {
-                        Some(h) => format!(
+            .when_some(self.host.as_ref(), |r, h| {
+                r.child(
+                    div()
+                        .flex_1()
+                        .line_height(px(21.))
+                        .text_color(t.muted)
+                        .child(format!(
                             "You're in {}'s room, so changes here go to their queues.",
                             h.name
-                        ),
-                        None => "Line up movies and episodes to play back to back.".into(),
-                    }),
-            )
+                        )),
+                )
+            })
             .child(
                 self.control("queue-create", true, cx, |s, _, w, cx| {
                     s.prompt(Prompt::Create, w, cx)
@@ -263,7 +266,7 @@ impl Queues {
         let (zoom, fill) = self
             .hovers
             .get(&i)
-            .map(|h| h.value(w, cx))
+            .map(|h| h.value(Some(w), cx))
             .unwrap_or_default();
         let scale = 1. + zoom * 0.06;
         let name = queue
@@ -271,7 +274,7 @@ impl Queues {
             .unwrap_or_else(|| "New queue".into());
         let (caption, watched) = queue
             .map(|q| self.media().summary(q, false))
-            .unwrap_or_else(|| ("Start an empty queue".into(), 0));
+            .unwrap_or_default();
         let count = queue.map_or(0, |q| q.media_ids.len());
         let playing = queue.is_some_and(|q| self.current_entry(q).is_some());
         let mut frame = row()
@@ -387,8 +390,12 @@ impl Queues {
             .focus_visible(|d| d.border_color(t.accent))
             .bg(t.surface.opacity(fill))
             .active(|d| d.bg(t.elevated))
-            .on_hover(cx.listener(move |s, entered: &bool, w, cx| {
-                let from = s.hovers.get(&i).map(|h| h.value(w, cx)).unwrap_or_default();
+            .on_hover(cx.listener(move |s, entered: &bool, _, cx| {
+                let from = s
+                    .hovers
+                    .get(&i)
+                    .map(|h| h.value(None, cx))
+                    .unwrap_or_default();
                 s.hovers.insert(
                     i,
                     CardHover {
@@ -432,17 +439,19 @@ impl Queues {
                     .truncate()
                     .child(name),
             )
-            .child(
-                div()
-                    .mt(px(3.))
-                    .mb(px(4.))
-                    .mx(px(2.))
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.muted)
-                    .truncate()
-                    .child(caption),
-            )
+            .when(queue.is_some(), |d| {
+                d.child(
+                    div()
+                        .mt(px(3.))
+                        .mb(px(4.))
+                        .mx(px(2.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(t.muted)
+                        .truncate()
+                        .child(caption),
+                )
+            })
     }
 
     pub(super) fn detail(&self, q: &SavedQueue, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -680,15 +689,17 @@ impl Queues {
         let t = self.theme;
         let body = column().flex_1().mb(px(16.)).overflow_hidden();
         if q.media_ids.is_empty() {
-            return body.justify_center().items_center().child(column().max_w(px(360.)).mx(px(16.)).items_center()
-                .child(icon(0xe8fd,40.,t.accent).mb(px(20.)))
-                .child(div().text_size(px(21.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Nothing queued yet"))
-                .child(div().mt(px(10.)).text_color(t.muted).text_center()
-                    .child(if self.host.is_some() {
-                        "Open a title in the host’s library and choose Add to queue."
-                    } else {
-                        "Choose Add videos to search your library, or right-click any title in the library and add it to this queue."
-                    })));
+            return body
+                .justify_center()
+                .items_center()
+                .child(icon(0xe8fd, 40., t.accent).mb(px(20.)))
+                .child(
+                    div()
+                        .text_size(px(21.))
+                        .line_height(px(28.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Nothing queued yet"),
+                );
         }
         let list = uniform_list(
             "queue-entries",
