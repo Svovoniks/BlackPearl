@@ -59,8 +59,12 @@ static class OpenFileChecks
             // A second launch hands its file to this window instead of opening another app.
             OpenFileHandoff.Claim();
             using var listening = new CancellationTokenSource();
+            // This process owns the mutex, so Forward stops after the first connection
+            // timeout. Wait for the listener to open its pipe before testing delivery.
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            OpenFileHandoff.Listen(path => received.TrySetResult(path), listening.Token);
+            OpenFileHandoff.Listen(path => received.TrySetResult(path), listening.Token, ready);
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
             check(OpenFileHandoff.FileArgument(["--updated", copyPath]) == copyPath && OpenFileHandoff.FileArgument([Path.Combine(downloads, "missing.avi")]) is null,
                 "only an existing file argument is opened");
             check(OpenFileHandoff.Forward(copyPath) && await received.Task.WaitAsync(TimeSpan.FromSeconds(10)) == copyPath,

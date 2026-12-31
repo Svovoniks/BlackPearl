@@ -80,7 +80,9 @@ public static class OpenFileHandoff
     }
 
     private static CancellationTokenSource? listening;
-    public static void Listen(Action<string> open, CancellationToken stop)
+    public static void Listen(Action<string> open, CancellationToken stop) => Listen(open, stop, null);
+
+    internal static void Listen(Action<string> open, CancellationToken stop, TaskCompletionSource? ready)
     {
         listening = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var cancellation = listening.Token;
@@ -92,7 +94,9 @@ public static class OpenFileHandoff
                 {
                     await using var pipe = new NamedPipeServerStream(Name, PipeDirection.In, NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                    await pipe.WaitForConnectionAsync(cancellation);
+                    var connection = pipe.WaitForConnectionAsync(cancellation);
+                    ready?.TrySetResult();
+                    await connection;
                     using var reader = new StreamReader(pipe, Encoding.UTF8);
                     var buffer = new char[32768];
                     var read = await reader.ReadBlockAsync(buffer, cancellation);
