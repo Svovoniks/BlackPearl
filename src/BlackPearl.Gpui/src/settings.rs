@@ -553,13 +553,41 @@ impl Settings {
                     .child(label_text(label).mt(px(8.)).ml(px(2.))),
             );
         }
-        col().child(self.card().child(row().gap(px(14.)).flex_wrap()
-            .child(self.badge(0xe790,40.))
-            .child(col().flex_1().min_w(px(118.)).child(label_text("Mode"))
-                .child(self.hint(if light{"Current mode: Light"}else{"Current mode: Dark"}))
-                .child(self.hint("Saved immediately.")))
-            .child(self.button("mode","Switch light / dark",true,cx,move |s,_,cx|s.save("theme",if light{"dark"}else{"light"},cx)))))
-            .child(self.card().child(title("Color theme")).child(self.hint("Every theme has a light and a dark version. The player stays dark and uses the theme's accent. Saved immediately.")).child(tiles))
+        col()
+            .child(
+                self.card().child(
+                    row()
+                        .gap(px(14.))
+                        .flex_wrap()
+                        .child(self.badge(0xe790, 40.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(118.))
+                                .child(label_text("Mode"))
+                                .child(self.hint(if light {
+                                    "Current mode: Light"
+                                } else {
+                                    "Current mode: Dark"
+                                })),
+                        )
+                        .child(self.button(
+                            "mode",
+                            "Switch light / dark",
+                            true,
+                            cx,
+                            move |s, _, cx| {
+                                s.save("theme", if light { "dark" } else { "light" }, cx)
+                            },
+                        )),
+                ),
+            )
+            .child(
+                self.card()
+                    .child(title("Color theme"))
+                    .child(self.hint("The player stays dark and uses the theme's accent."))
+                    .child(tiles),
+            )
     }
 }
 

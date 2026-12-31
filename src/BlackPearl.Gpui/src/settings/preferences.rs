@@ -170,8 +170,7 @@ impl Settings {
             );
         }
         let mut main=self.card().child(title("Phone remote").mb(px(12.)))
-            .child(self.hint("Control playback on this PC from BlackPearl Mobile on your phone, at home or away, or browse this library and watch it on the phone, then carry on here from the same moment."))
-            .child(self.toggle("phoneRemote","Allow paired phones to control BlackPearl",true,cx).mt(px(14.)))
+            .child(self.toggle("phoneRemote","Allow paired phones to control BlackPearl",true,cx))
             .child(self.toggle("phoneRemoteCanStart","Phones can start videos and change queues on their own",enabled,cx).mt(px(10.)))
             .child(self.toggle("phoneRemoteWhileClosed","Phones can browse and watch while BlackPearl is closed",enabled,cx).mt(px(10.)))
             .child(self.toggle("phoneRemoteAtSignIn",if cfg!(windows){"Also when I sign in to Windows, before BlackPearl is opened"}else{"Also when I sign in, before BlackPearl is opened"},enabled&&self.checked("phoneRemoteWhileClosed"),cx).mt(px(8.)).ml(px(28.)))
@@ -437,39 +436,35 @@ impl Settings {
                 },
             ));
         }
-        let manual = self
-            .card()
-            .child(title("Manual refresh"))
-            .child(self.hint("Uses saved preferences."))
-            .child(
-                row()
-                    .mt(px(12.))
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(self.picker(
-                        "mode",
-                        338.,
-                        MODES[self.mode],
-                        true,
-                        cx,
-                        |_| MODES.iter().map(|s| s.to_string()).collect(),
-                        |s, i, _| {
-                            s.mode = i;
-                            Ok(())
-                        },
-                    ))
-                    .child(self.button(
-                        "fetch",
-                        "Fetch artwork and metadata",
-                        true,
-                        cx,
-                        |s, _, cx| {
-                            s.save_metadata_fields(cx)?;
-                            cx.emit(SettingsEvent::RefreshMetadata(s.mode));
-                            Ok(())
-                        },
-                    )),
-            );
+        let manual = self.card().child(title("Manual refresh")).child(
+            row()
+                .mt(px(12.))
+                .flex_wrap()
+                .gap(px(10.))
+                .child(self.picker(
+                    "mode",
+                    338.,
+                    MODES[self.mode],
+                    true,
+                    cx,
+                    |_| MODES.iter().map(|s| s.to_string()).collect(),
+                    |s, i, _| {
+                        s.mode = i;
+                        Ok(())
+                    },
+                ))
+                .child(self.button(
+                    "fetch",
+                    "Fetch artwork and metadata",
+                    true,
+                    cx,
+                    |s, _, cx| {
+                        s.save_metadata_fields(cx)?;
+                        cx.emit(SettingsEvent::RefreshMetadata(s.mode));
+                        Ok(())
+                    },
+                )),
+        );
         col()
             .child(sources)
             .child(self.card().child(title("Region")).child(region))
