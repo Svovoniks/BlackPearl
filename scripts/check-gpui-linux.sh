@@ -467,7 +467,7 @@ media="$GPUI_CHECK_DIR/roll"
 mkdir "$data" "$media"
 ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 \
     -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
-ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02.png"
+ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02-person.png"
 python3 - "$data" "$media" <<'PY'
 import json, pathlib, sqlite3, sys
 root, media = map(pathlib.Path, sys.argv[1:])
@@ -476,10 +476,110 @@ with sqlite3.connect(root / 'library.db') as db:
     db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.execute("insert into settings values('folders',?)", (json.dumps([dict(path=str(media),kind='Camera')]),))
 PY
-launch
+keyboard="$GPUI_CHECK_DIR/keyboard"
+mkdir "$keyboard"
+printf '[Shortcuts]\nClear=Alt+Del\n' >"$keyboard/kdeglobals"
+XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$keyboard" XDG_CONFIG_DIRS="$keyboard" launch
 focus_app
 click 90 218
-click 1190 70
+# Clear from the middle using the desktop shortcut, undo, then redo.
+# Only "02" should reach filename search and open the photo.
+xdotool key ctrl+f
+xdotool type 'missing text'
+xdotool key ctrl+Left alt+Delete ctrl+z ctrl+shift+z
+xdotool type 02
+# A desktop remapper can send two ordinary editing commands in quick
+# succession. Deleting to the start must preserve the suffix at the caret.
+xdotool key Home
+xdotool type 'prefix '
+xdotool key shift+Home BackSpace
+sleep 0.4
+click 330 218
+capture photo-fit
+xdotool key 1
+capture photo-native
+xdotool key 0 i
+capture photo-info
+click 1245 93 # closing the panel must leave Escape and Ctrl+F working
+xdotool key Escape
+# Without a downloaded model the checker still offers a correction. The
+# typed query stays intact until a click and Undo restores it.
+xdotool key ctrl+f ctrl+a
+xdotool type persno
+capture camera-typo
+xdotool key Tab
+capture camera-typo-tab
+click 365 123
+capture camera-corrected
+xdotool key ctrl+z
+capture camera-undo
+xdotool key ctrl+a
+# Only the highlighted completion should match 02-person.png. The
+# alternate "personal" has no matches. Undo should restore the preview.
+xdotool type pers
+capture camera-prefix
+click 456 124
+capture camera-alternate
+xdotool key ctrl+z
+capture camera-restored
+# Tab commits the preview, keeps focus in the field and is a single edit.
+xdotool key Tab
+capture camera-tab
+xdotool key ctrl+z
+capture camera-tab-undo
+xdotool key Tab
+xdotool type al
+capture camera-tab-typing
+xdotool key ctrl+a
+xdotool type pers
+sleep 0.4
+click 365 124
+capture camera-accepted
+# KConfig replaces the file when saving. The new shortcut should restore
+# the full roll for the slideshow without restarting BlackPearl.
+printf '[Shortcuts]\nClear=Alt+Backspace\n' >"$keyboard/new"
+mv "$keyboard/new" "$keyboard/kdeglobals"
+sleep 0.35
+xdotool key ctrl+f alt+BackSpace
+sleep 0.4
+# Focus stays in My Camera as the selected folder tile leaves the grid.
+click 330 218
+sleep 0.35
+xdotool key ctrl+f
+xdotool type pers
+capture camera-in-folder
+xdotool key Escape
+sleep 0.4
+# Browse wraps from the last photo to the video and back. Switching back
+# to Zoom must keep the photo selected on the next wheel event.
+click 530 218
+click 932 28
+move 490 400
+xdotool click 5
+sleep 0.6
+capture wheel-video
+xdotool click 4
+capture wheel-photo
+click 872 28
+move 640 424
+xdotool click 5
+capture wheel-zoom
+xdotool key Escape
+sleep 0.4
+# Inspect the video in the same panel and use the resized timeline.
+click 330 218
+sleep 0.8
+click 1182 30
+click 94 816
+move 240 816
+xdotool mousedown 1
+move 480 816
+xdotool mouseup 1
+move 600 730
+capture video-info
+capture video-still
+# Starting a slideshow here should leave Info and restart playback.
+click 1080 28
 sleep 0.6
 move 640 28; capture moving 1
 sleep 1; capture idle 1
@@ -511,6 +611,74 @@ capture playing
 sleep 0.75; capture later
 sleep 4; capture advanced
 launch -Stop
+
+# Test the single viewer independently of slideshow playback. A portrait
+# video has wide side bars. Neither zooming over a bar nor dragging to a
+# pan limit should allow the picture to leave the viewport.
+ffmpeg -v error -f lavfi -i color=red:size=270x480:rate=12 -t 30 -c:v mpeg4 -an "$media/03-upright.mp4"
+ffmpeg -v error -f lavfi -i color=lime:size=1280x850 -frames:v 1 -threads 1 "$media/04-upright.png"
+launch
+focus_app
+click 90 218
+xdotool key ctrl+f
+xdotool type upright
+sleep 0.5
+click 330 218
+sleep 0.8
+move 200 350
+capture single-moving 1
+sleep 3
+capture single-idle 1
+move 215 350
+capture single-reveal
+xdotool key space
+move 1190 320
+xdotool click --repeat 7 --delay 100 4
+capture single-edge
+xdotool key 0
+sleep 0.4
+move 640 424
+xdotool click --repeat 7 --delay 100 4
+for drag in 1 2; do
+    move 110 315
+    xdotool mousedown 1
+    sleep 0.12
+    move 1110 315
+    sleep 0.12
+    xdotool mouseup 1
+    sleep 0.6
+done
+capture single-pan
+xdotool key Right
+move 640 420
+sleep 3.5
+capture single-photo-idle 1
+move 600 400
+capture single-photo-reveal
+# A clicked button owns keyboard focus until its toolbar goes away. Check
+# navigation, playback and closing after idle in both viewer layouts.
+click 640 816
+move 640 420
+sleep 3.2
+xdotool key Right
+sleep 0.8
+capture single-after-zoom
+click 935 28
+move 640 420
+sleep 3.2
+xdotool key space
+sleep 3
+capture single-after-browse
+click 1080 28
+sleep 0.8
+move 640 420
+xdotool key Tab
+sleep 3.2
+capture slideshow-after-tab
+xdotool key Escape
+capture grid-after-idle
+launch -Stop
+
 python3 - "$data" <<'PY'
 import pathlib, subprocess, sys
 def pixels(name, crop):
@@ -518,6 +686,28 @@ def pixels(name, crop):
         str(pathlib.Path(sys.argv[1]) / (name+'.png')), '-vf', 'crop='+crop,
         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
 center = '2:2:640:424'
+assert pixels('photo-fit', '2:2:180:424')[1] > 220, 'Search did not open the matching photo'
+assert pixels('photo-native', center)[1] > 220, 'Lost the photo during zoom'
+assert pixels('photo-native', '2:2:180:424')[1] < 30, '1:1 did not restore the small image'
+assert pixels('photo-info', '2:2:180:424')[1] > 220, 'Fit did not restore the photo'
+assert max(pixels('photo-info', '140:40:998:76')) > 180, 'Missing file info heading'
+for name in ['camera-typo', 'camera-typo-tab', 'camera-undo', 'camera-alternate']:
+    assert pixels(name, '2:2:330:243')[1] < 100, 'An unselected suggestion affected search'
+for name in ['camera-prefix', 'camera-restored', 'camera-tab-undo', 'camera-in-folder']:
+    assert pixels(name, '2:2:330:243')[1] > 220, 'No automatic filename match for the top completion'
+    assert max(pixels(name, '74:20:250:114')) > 100, 'Missing completion row'
+for name in ['camera-corrected', 'camera-accepted', 'camera-tab']:
+    assert pixels(name, '2:2:330:186')[1] > 220, 'Suggestion did not commit and close the row'
+assert pixels('camera-tab-typing', '2:2:330:243')[1] < 100, 'Typing after Tab did not update the query'
+assert pixels('wheel-video', center)[0] > 220, 'Scroll down did not wrap to the video'
+assert pixels('wheel-photo', center)[1] > 220, 'Scroll up did not return to the photo'
+assert pixels('wheel-zoom', center)[1] > 220, 'Zoom changed the selected photo'
+assert pixels('wheel-photo', '2:2:70:260')[1] > 220, 'Photo did not reset to fit after browsing'
+assert pixels('wheel-zoom', '2:2:70:260')[1] < 30, 'Scroll down did not zoom out'
+assert max(pixels('video-info', '140:40:998:76')) > 180, 'Missing video info heading'
+assert pixels('video-info', '2:2:492:421')[0] > 220, 'Video does not fit beside Info'
+assert pixels('video-info', '2:2:394:816')[1] > 140, 'Video seek missed the resized timeline'
+assert pixels('video-info', '600:300:200:250') == pixels('video-still', '600:300:200:250'), 'Paused video resumed after seek'
 assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
 assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
 picture = '960:480:160:160'
@@ -528,6 +718,23 @@ pointer = '60:54:620:0'
 assert max(pixels('moving', pointer)) > 100, 'Missing camera cursor after motion'
 assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'
 assert max(pixels('hover', '130:40:24:788')) > 100, 'Controls disappeared over Pause'
+pointer = '48:50:188:338'
+assert max(pixels('single-moving', pointer)) > 100, 'Missing cursor in single viewer'
+assert max(pixels('single-idle', pointer)) < 30, 'Single viewer kept the idle cursor'
+top = '2:2:640:28'
+assert pixels('single-idle', top)[0] > 220, 'Video did not reclaim the toolbar area'
+assert pixels('single-reveal', top)[0] < 60, 'Video toolbar stayed hidden on movement'
+for name in ['single-edge', 'single-pan']:
+    for x in (150, 640, 1130):
+        assert pixels(name, f'2:2:{x}:424')[0] > 220, f'Lost zoomed video in {name}'
+assert pixels('single-photo-idle', top)[1] > 220, 'Photo kept the idle toolbar'
+assert pixels('single-photo-idle', '2:2:640:820')[1] > 220, 'Photo kept the idle footer'
+assert pixels('single-photo-reveal', top)[1] < 60, 'Photo toolbar stayed hidden on movement'
+assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom hid'
+assert pixels('single-after-browse', top)[0] < 60, 'Space did not pause after Browse hid'
+assert pixels('slideshow-after-tab', top)[0] > 220, 'Slideshow did not enter the full viewport'
+assert max(pixels('slideshow-after-tab', '120:32:26:794')) < 30, 'Slideshow controls did not hide'
+assert max(pixels('grid-after-idle', center)) < 80, 'Escape stopped working after slideshow controls hid'
 PY
 
 # Move a real file during Up next. The watch folder must be separate from

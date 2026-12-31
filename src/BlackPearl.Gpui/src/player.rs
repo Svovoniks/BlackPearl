@@ -1425,7 +1425,10 @@ impl Player {
 
 // Limit the software framebuffer while preserving the viewport's aspect ratio.
 pub(crate) fn output_size(window: &Window) -> (u32, u32) {
-    let viewport = window.viewport_size();
+    output_size_for(window, window.viewport_size())
+}
+
+pub(crate) fn output_size_for(window: &Window, viewport: gpui::Size<gpui::Pixels>) -> (u32, u32) {
     let w = f32::from(viewport.width).max(1.);
     let h = f32::from(viewport.height).max(1.);
     let scale = window.scale_factor().min(3840. / w).min(2160. / h);

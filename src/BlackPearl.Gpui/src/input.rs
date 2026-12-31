@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
     point, prelude::*, px, relative, size,
@@ -34,11 +34,26 @@ actions!(
         Right,
         SelectLeft,
         SelectRight,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectHome,
+        SelectEnd,
+        DeleteWordLeft,
+        DeleteWordRight,
+        ClearLine,
+        DeleteToStart,
+        DeleteToEnd,
+        Undo,
+        Redo,
         SelectAll,
+        Deselect,
         Home,
         End,
         ShowCharacterPalette,
         Paste,
+        PasteSelection,
         Cut,
         Copy,
         Submit,
@@ -55,26 +70,40 @@ pub enum InputEvent {
 
 impl EventEmitter<InputEvent> for TextInput {}
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("delete", Delete, Some("TextInput")),
-        KeyBinding::new("left", Left, Some("TextInput")),
-        KeyBinding::new("right", Right, Some("TextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
-        KeyBinding::new("home", Home, Some("TextInput")),
-        KeyBinding::new("end", End, Some("TextInput")),
-        KeyBinding::new("enter", Submit, Some("TextInput")),
-        KeyBinding::new("escape", Escape, Some("TextInput")),
-    ]);
+mod shortcuts;
+pub use shortcuts::bind_keys;
+
+// All desktop fields are single-line. Keep byte offsets on Unicode word
+// boundaries, including when the caret is in the middle of a word.
+fn word_left(text: &str, caret: usize) -> usize {
+    text[..caret]
+        .unicode_word_indices()
+        .next_back()
+        .map_or(0, |(i, _)| i)
+}
+
+fn word_right(text: &str, caret: usize) -> usize {
+    text.unicode_word_indices()
+        .find(|(i, _)| *i > caret)
+        .map_or(text.len(), |(i, _)| i)
+}
+
+fn word_end(text: &str, caret: usize) -> usize {
+    text[caret..]
+        .unicode_word_indices()
+        .next()
+        .map_or(text.len(), |(i, word)| caret + i + word.len())
+}
+
+struct Snapshot {
+    content: SharedString,
+    selection: Range<usize>,
+    reversed: bool,
 }
 
 pub struct TextInput {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
     theme: Theme,
     borderless: bool,
     masked: bool,
@@ -93,6 +122,8 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
             theme,
             borderless: false,
             masked: false,
@@ -109,6 +140,10 @@ impl TextInput {
         }
     }
 
+    pub fn set_placeholder(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -119,6 +154,8 @@ impl TextInput {
     }
 
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.undo.clear();
+        self.redo.clear();
         self.masked = masked;
         cx.notify();
     }
@@ -129,6 +166,8 @@ impl TextInput {
         &self.content
     }
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.undo.clear();
+        self.redo.clear();
         self.content = value.into();
         self.selected_range = self.content.len()..self.content.len();
         self.marked_range = None;
@@ -136,6 +175,75 @@ impl TextInput {
         self.scroll = px(0.);
         self.selection_reversed = false;
         cx.notify();
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selection: self.selected_range.clone(),
+            reversed: self.selection_reversed,
+        }
+    }
+
+    fn remember_edit(&mut self) {
+        // An IME composition is one edit. Never retain password history.
+        if self.marked_range.is_some() || self.masked {
+            return;
+        }
+        self.redo.clear();
+        if self.content.len() > 64 * 1024 {
+            self.undo.clear();
+            return;
+        }
+        if self.undo.len() == 64 {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.snapshot());
+    }
+
+    fn history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old) = (if undo {
+            self.undo.pop()
+        } else {
+            self.redo.pop()
+        }) else {
+            return;
+        };
+        let current = self.snapshot();
+        if undo {
+            self.redo.push(current);
+        } else {
+            self.undo.push(current);
+        }
+        self.content = old.content;
+        self.selected_range = old.selection;
+        self.selection_reversed = old.reversed;
+        self.marked_range = None;
+        self.edited(window, cx);
+    }
+
+    fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed(self.content.to_string()));
+        cx.notify();
+    }
+
+    fn erase(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if !range.is_empty() {
+            self.replace_text_in_range(Some(self.range_to_utf16(&range)), "", window, cx);
+        }
+    }
+
+    fn erase_word(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let i = self.cursor_offset();
+        let range = if !self.selected_range.is_empty() {
+            self.selected_range.clone()
+        } else if left {
+            word_left(&self.content, i)..i
+        } else {
+            i..word_end(&self.content, i)
+        };
+        self.erase(range, window, cx);
     }
 
     fn drawn_offset(&self, byte: usize) -> usize {
@@ -201,7 +309,7 @@ impl TextInput {
                 window.play_system_bell();
                 return;
             }
-            self.select_to(prev, window, cx)
+            return self.erase(prev..self.cursor_offset(), window, cx);
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -213,7 +321,7 @@ impl TextInput {
                 window.play_system_bell();
                 return;
             }
-            self.select_to(next, window, cx)
+            return self.erase(self.cursor_offset()..next, window, cx);
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -260,7 +368,16 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        self.paste_item(cx.read_from_clipboard(), window, cx);
+    }
+
+    fn paste_item(
+        &mut self,
+        item: Option<ClipboardItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = item.and_then(|item| item.text()) {
             self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
         }
     }
@@ -456,6 +573,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember_edit();
         let sanitized = new_text.replace(['\r', '\n'], " ");
         let new_text = sanitized.as_str();
         self.content =
@@ -464,9 +582,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(InputEvent::Changed(self.content.to_string()));
-        cx.notify();
+        self.edited(window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -483,6 +599,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember_edit();
         let sanitized = new_text.replace(['\r', '\n'], " ");
         let new_text = sanitized.as_str();
         self.content =
@@ -505,9 +622,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
 
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(InputEvent::Changed(self.content.to_string()));
-        cx.notify();
+        self.edited(window, cx);
     }
 
     fn bounds_for_range(
@@ -766,10 +881,42 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(|s, _: &Deselect, w, cx| s.move_to(s.cursor_offset(), w, cx)))
+            .on_action(cx.listener(|s, _: &WordLeft, w, cx| {
+                s.move_to(word_left(&s.content, s.cursor_offset()), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &WordRight, w, cx| {
+                s.move_to(word_right(&s.content, s.cursor_offset()), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SelectWordLeft, w, cx| {
+                s.select_to(word_left(&s.content, s.cursor_offset()), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SelectWordRight, w, cx| {
+                s.select_to(word_right(&s.content, s.cursor_offset()), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SelectHome, w, cx| s.select_to(0, w, cx)))
+            .on_action(cx.listener(|s, _: &SelectEnd, w, cx| s.select_to(s.content.len(), w, cx)))
+            .on_action(cx.listener(|s, _: &DeleteWordLeft, w, cx| s.erase_word(true, w, cx)))
+            .on_action(cx.listener(|s, _: &DeleteWordRight, w, cx| s.erase_word(false, w, cx)))
+            .on_action(cx.listener(|s, _: &ClearLine, w, cx| s.erase(0..s.content.len(), w, cx)))
+            .on_action(
+                cx.listener(|s, _: &DeleteToStart, w, cx| s.erase(0..s.cursor_offset(), w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &DeleteToEnd, w, cx| {
+                s.erase(s.cursor_offset()..s.content.len(), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &Undo, w, cx| s.history(true, w, cx)))
+            .on_action(cx.listener(|s, _: &Redo, w, cx| s.history(false, w, cx)))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|s, _: &PasteSelection, w, cx| {
+                #[cfg(target_os = "linux")]
+                s.paste_item(cx.read_from_primary(), w, cx);
+                #[cfg(not(target_os = "linux"))]
+                let _ = (s, w, cx);
+            }))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -806,5 +953,26 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_commands_use_utf8_offsets_and_skip_separators() {
+        let text = "été,  Москва / 猫";
+        let start = text.find('М').unwrap();
+        let end = text.find(" /").unwrap();
+        assert_eq!(word_left(text, start), 0);
+        assert_eq!(word_right(text, 0), start);
+        assert_eq!(word_end(text, "été".len()), end);
+        assert_eq!(word_left(text, end), start);
+        assert_eq!(word_right(text, start + 2), text.find('猫').unwrap());
+        assert_eq!(word_end(text, end), text.len());
+        assert_eq!(word_right(text, text.len()), text.len());
+        assert_eq!(word_left(text, 0), 0);
+        assert_eq!(word_end("a\u{301}b ", 0), 4);
     }
 }

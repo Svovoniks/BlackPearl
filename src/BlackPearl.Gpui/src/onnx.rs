@@ -1,10 +1,8 @@
-//! The CPU subset of ONNX Runtime 1.31.1's C API used by Silero VAD.
+//! The CPU subset of ONNX Runtime 1.31.1's C API shared by voice and camera search.
 //! Run synchronously with known tensor shapes and caller-owned storage.
-//! No inference threads or audio buffers survive a call to infer().
-use super::{CHUNK, CONTEXT, STATE};
 use libloading::{Library, library_filename};
 use std::{
-    ffi::{c_char, c_void},
+    ffi::{CStr, c_char, c_void},
     mem::size_of_val,
     ptr::{NonNull, null, null_mut},
     sync::OnceLock,
@@ -116,21 +114,23 @@ impl Api {
     }
 }
 
-pub(super) struct Session {
+pub(crate) struct Session {
     api: &'static Api,
     session: Handle,
     memory: Handle,
     _environment: Handle,
 }
 
-// SAFETY: CPU sessions can move between threads. Only the DSP worker can
-// call infer(), which has exclusive access for the entire synchronous run.
+// SAFETY: CPU sessions can move between threads. Each synchronous run
+// borrows the session exclusively.
 unsafe impl Send for Session {}
 
 impl Session {
-    pub fn open() -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let model = std::fs::read(exe.parent()?.join("Models/silero_vad.onnx")).ok()?;
+    pub fn available() -> bool {
+        Api::load().is_some()
+    }
+
+    pub fn open(model: &[u8]) -> Option<Self> {
         let api = Api::load()?;
         // SAFETY: The model bytes are valid for session creation and the
         // options remain alive until it finishes. Use the sequential CPU
@@ -162,60 +162,75 @@ impl Session {
             })
         }
     }
-    pub fn infer(
+    // Fixed arrays also keep the speech detector's audio path allocation-free
+    // on the Rust side. OrtValue handles must die before the borrowed slices.
+    pub fn run<const I: usize, const O: usize>(
         &mut self,
-        samples: &mut [f32; CONTEXT + CHUNK],
-        state: &mut [f32; STATE],
-    ) -> Option<f32> {
-        let mut rate = [16000_i64];
-        let mut probability = [0_f32];
-        let mut next = [0_f32; STATE];
-        let api = self.api;
-        // SAFETY: The input and output tensors have disjoint storage with
-        // the declared dimensions, element types and byte lengths. These
-        // five arrays remain live until all OrtValue handles have dropped.
+        mut inputs: [Tensor<'_>; I],
+        mut outputs: [Tensor<'_>; O],
+    ) -> Option<()> {
+        let inputs = self.bind(&mut inputs)?;
+        let mut outputs = self.bind(&mut outputs)?;
+        // SAFETY: Both arrays have exactly the advertised lengths. Each
+        // handle borrows a distinct mutable slice until this run returns.
         unsafe {
-            let tensor = |data: Ptr, bytes, shape: &[i64], kind| {
-                api.create(api.release_value, |out| {
-                    (api.tensor)(
-                        self.memory.raw(),
-                        data,
-                        bytes,
-                        shape.as_ptr(),
-                        shape.len(),
-                        kind,
-                        out,
-                    )
-                })
-            };
-            let floats = |data: &mut [f32], shape: &[i64]| {
-                tensor(data.as_mut_ptr().cast(), size_of_val(data), shape, 1)
-            };
-            let input = floats(samples, &[1, (CONTEXT + CHUNK) as i64])?;
-            let hidden = floats(state, &[2, 1, 128])?;
-            let sr = tensor(rate.as_mut_ptr().cast(), size_of_val(&rate), &[], 7)?;
-            let score = floats(&mut probability, &[1, 1])?;
-            let updated = floats(&mut next, &[2, 1, 128])?;
-            let inputs = [c"input".as_ptr(), c"state".as_ptr(), c"sr".as_ptr()];
-            let outputs = [c"output".as_ptr(), c"stateN".as_ptr()];
-            let values = [input.raw(), hidden.raw(), sr.raw()];
-            let mut results = [score.raw(), updated.raw()];
-            api.check((api.run)(
+            self.api.check((self.api.run)(
                 self.session.raw(),
                 null(),
-                inputs.as_ptr(),
-                values.as_ptr(),
-                inputs.len(),
-                outputs.as_ptr(),
-                outputs.len(),
-                results.as_mut_ptr(),
-            ))?;
+                inputs.names.as_ptr(),
+                inputs.values.as_ptr(),
+                I,
+                outputs.names.as_ptr(),
+                O,
+                outputs.values.as_mut_ptr(),
+            ))
         }
-        let score = probability[0];
-        if !score.is_finite() || next.iter().any(|x| !x.is_finite()) {
-            return None;
-        }
-        *state = next;
-        Some(score.clamp(0., 1.))
     }
+
+    fn bind<'a, const N: usize>(
+        &self,
+        tensors: &'a mut [Tensor<'_>; N],
+    ) -> Option<Bindings<'a, N>> {
+        let mut bound = Bindings {
+            names: [null(); N],
+            values: [null_mut(); N],
+            handles: std::array::from_fn(|_| None),
+            borrow: std::marker::PhantomData,
+        };
+        for (i, tensor) in tensors.iter_mut().enumerate() {
+            let (name, shape, data, bytes, kind) = match tensor {
+                Tensor::Floats(n, v, s) => (n, s, v.as_mut_ptr().cast(), size_of_val(*v), 1),
+                Tensor::Integers(n, v, s) => (n, s, v.as_mut_ptr().cast(), size_of_val(*v), 7),
+            };
+            // SAFETY: ORT checks the byte count against the shape, copies
+            // dimensions and borrows the typed buffer retained by Bindings.
+            let handle = self.api.create(self.api.release_value, |out| unsafe {
+                (self.api.tensor)(
+                    self.memory.raw(),
+                    data,
+                    bytes,
+                    shape.as_ptr(),
+                    shape.len(),
+                    kind,
+                    out,
+                )
+            })?;
+            bound.names[i] = name.as_ptr();
+            bound.values[i] = handle.raw();
+            bound.handles[i] = Some(handle);
+        }
+        Some(bound)
+    }
+}
+
+pub(crate) enum Tensor<'a> {
+    Floats(&'static CStr, &'a mut [f32], &'a [i64]),
+    Integers(&'static CStr, &'a mut [i64], &'a [i64]),
+}
+
+struct Bindings<'a, const N: usize> {
+    names: [*const c_char; N],
+    values: [Ptr; N],
+    handles: [Option<Handle>; N],
+    borrow: std::marker::PhantomData<&'a mut ()>,
 }

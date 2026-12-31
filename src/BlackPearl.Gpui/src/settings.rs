@@ -20,6 +20,7 @@ use std::{
 };
 
 mod accounts;
+mod camera;
 mod controls;
 mod folders;
 mod home_network;
@@ -52,6 +53,7 @@ pub enum SettingsEvent {
     ForgetDevice(String),
     ThemeChanged,
     CameraFoldersChanged,
+    CameraSearchChanged,
     Rescan,
     CancelScan,
     RefreshMetadata(usize),
@@ -145,6 +147,7 @@ pub struct Settings {
     pending: Option<Task<()>>,
     menu: Option<controls::Menu>,
     folders: folders::Folders,
+    camera_search: camera::CameraSearch,
     metadata: Metadata,
     providers: Vec<String>,
     mode: usize,
@@ -255,6 +258,7 @@ impl Settings {
             fields.insert(key, input);
         }
         Self {
+            camera_search: camera::CameraSearch::new(&library),
             library,
             theme,
             section: Section::Folders,
@@ -363,6 +367,10 @@ impl Settings {
             field.update(cx, |field, cx| field.set_theme(theme, cx));
         }
         cx.notify();
+    }
+    pub fn open_camera_search(&mut self, cx: &mut Context<Self>) {
+        self.open_folders(cx);
+        self.scroll[Section::Folders as usize].scroll_to_bottom();
     }
     pub fn open_folders(&mut self, cx: &mut Context<Self>) {
         self.show(Section::Folders, cx);

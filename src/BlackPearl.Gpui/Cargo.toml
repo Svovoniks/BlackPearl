@@ -56,6 +56,8 @@ zeroize = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 tempfile = "3"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+kamadak-exif = "0.6.1"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
