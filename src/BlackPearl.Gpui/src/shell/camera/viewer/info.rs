@@ -14,6 +14,13 @@ pub(super) type Fields = Vec<(&'static str, String)>;
 pub(super) struct Details {
     pub file: Fields,
     pub metadata: Fields,
+    pub location: Option<Location>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Location {
+    pub lat: f64,
+    pub lon: f64,
 }
 
 // Keep an unusually long comment or a control character out of the side panel.
@@ -30,38 +37,46 @@ fn field(fields: &mut Fields, name: &'static str, text: &str) {
 
 // Some JPEGs retain GPS tags with empty directions and 0/0 for every
 // component. Validate the stored fractions before EXIF formats them as NaN.
-fn usable_photo_field(exif: &exif::Exif, field: &exif::Field) -> bool {
+fn usable_photo_field(field: &exif::Field) -> bool {
     use exif::Value;
     match &field.value {
-        Value::Rational(values) if values.iter().any(|r| r.denom == 0) => return false,
-        Value::SRational(values) if values.iter().any(|r| r.denom == 0) => return false,
-        _ => {}
+        Value::Rational(values) => values.iter().all(|r| r.denom != 0),
+        Value::SRational(values) => values.iter().all(|r| r.denom != 0),
+        _ => true,
     }
+}
 
+fn photo_coordinate(exif: &exif::Exif, field: &exif::Field) -> Option<f64> {
+    use exif::Value;
     let (reference, directions, limit) = match field.tag {
         Tag::GPSLatitude => (Tag::GPSLatitudeRef, b"NS", 90.),
         Tag::GPSLongitude => (Tag::GPSLongitudeRef, b"EW", 180.),
-        _ => return true,
+        _ => return None,
     };
     let Value::Rational(parts) = &field.value else {
-        return false;
+        return None;
     };
     let [degrees, minutes, seconds] = parts.as_slice() else {
-        return false;
+        return None;
     };
-    let Some(Value::Ascii(hemisphere)) = exif.get_field(reference, In::PRIMARY).map(|f| &f.value)
-    else {
-        return false;
+    let Value::Ascii(hemisphere) = &exif.get_field(reference, In::PRIMARY)?.value else {
+        return None;
     };
+    let [direction] = hemisphere.first()?.as_slice() else {
+        return None;
+    };
+    let sign = directions.iter().position(|d| d == direction)?;
     let minutes = minutes.to_f64();
     let seconds = seconds.to_f64();
-    matches!(hemisphere.first().map(Vec::as_slice), Some([c]) if directions.contains(c))
-        && minutes < 60.
-        && seconds < 60.
-        && degrees.to_f64() + minutes / 60. + seconds / 3600. <= limit
+    let value = degrees.to_f64() + minutes / 60. + seconds / 3600.;
+    (minutes < 60. && seconds < 60. && value <= limit).then_some(if sign == 0 {
+        value
+    } else {
+        -value
+    })
 }
 
-fn photo_metadata(path: &Path) -> Option<Fields> {
+fn photo_metadata(path: &Path) -> Option<(Fields, Option<Location>)> {
     let mut file = BufReader::new(File::open(path).ok()?);
     // Standalone TIFF stores the photo in the same container as its EXIF.
     // Avoid reading a potentially huge pixel payload to display a few tags.
@@ -79,6 +94,7 @@ fn photo_metadata(path: &Path) -> Option<Fields> {
     }
     .ok()?;
     let mut fields = Fields::new();
+    let (mut lat, mut lon) = (None, None);
     for (tag, label) in [
         (Tag::DateTimeOriginal, "Date taken"),
         (Tag::Make, "Camera make"),
@@ -98,10 +114,20 @@ fn photo_metadata(path: &Path) -> Option<Fields> {
     ] {
         let Some(f) = exif
             .get_field(tag, In::PRIMARY)
-            .filter(|f| usable_photo_field(&exif, f))
+            .filter(|f| usable_photo_field(f))
         else {
             continue;
         };
+        if matches!(tag, Tag::GPSLatitude | Tag::GPSLongitude) {
+            let Some(value) = photo_coordinate(&exif, f) else {
+                continue;
+            };
+            if tag == Tag::GPSLatitude {
+                lat = Some(value);
+            } else {
+                lon = Some(value);
+            }
+        }
         let text = match &f.value {
             exif::Value::Ascii(parts) if tag != Tag::DateTimeOriginal => {
                 String::from_utf8_lossy(parts.first().map_or(&[], Vec::as_slice)).into_owned()
@@ -110,7 +136,7 @@ fn photo_metadata(path: &Path) -> Option<Fields> {
         };
         field(&mut fields, label, &text);
     }
-    Some(fields)
+    Some((fields, lat.zip(lon).map(|(lat, lon)| Location { lat, lon })))
 }
 
 fn probe(path: &Path) -> Option<Value> {
@@ -147,7 +173,19 @@ fn display_dimensions(stream: &Value) -> Option<(u32, u32)> {
     })
 }
 
-fn video_metadata(data: &Value, stream: &Value) -> Fields {
+// Phones store signed decimal degrees, sometimes followed by altitude and a
+// trailing slash. Never pass an arbitrary location string to the map provider.
+fn video_location(text: &str) -> Option<Location> {
+    static ISO6709: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^([+-][0-9]{2}(?:\.[0-9]+)?)([+-][0-9]{3}(?:\.[0-9]+)?)(?:[+-][0-9]+(?:\.[0-9]+)?)?/?$").unwrap()
+    });
+    let captures = ISO6709.captures(text.trim())?;
+    let lat = captures[1].parse::<f64>().ok()?;
+    let lon = captures[2].parse::<f64>().ok()?;
+    (lat.abs() <= 90. && lon.abs() <= 180.).then_some(Location { lat, lon })
+}
+
+fn video_metadata(data: &Value, stream: &Value) -> (Fields, Option<Location>) {
     let mut fields = Fields::new();
     let format = &data["format"];
     let tags = &format["tags"];
@@ -168,15 +206,20 @@ fn video_metadata(data: &Value, stream: &Value) -> Fields {
     for (label, key, alt) in [
         ("Camera make", "make", "com.apple.quicktime.make"),
         ("Camera model", "model", "com.apple.quicktime.model"),
-        (
-            "Location",
-            "location",
-            "com.apple.quicktime.location.ISO6709",
-        ),
     ] {
         if let Some(value) = tags[key].as_str().or_else(|| tags[alt].as_str()) {
             field(&mut fields, label, value);
         }
+    }
+    let mut locations = ["com.apple.quicktime.location.ISO6709", "location"]
+        .into_iter()
+        .filter_map(|key| tags[key].as_str())
+        .filter(|text| !text.trim().is_empty());
+    let gps = locations
+        .clone()
+        .find_map(|text| Some((text, video_location(text)?)));
+    if let Some(text) = gps.map(|(text, _)| text).or_else(|| locations.next()) {
+        field(&mut fields, "Location", text);
     }
     if let Some(codec) = stream["codec_name"].as_str() {
         field(&mut fields, "Video codec", &codec.to_uppercase());
@@ -222,7 +265,7 @@ fn video_metadata(data: &Value, stream: &Value) -> Fields {
             field(&mut fields, label, text);
         }
     }
-    fields
+    (fields, gps.map(|(_, location)| location))
 }
 
 pub(super) fn read(entry: &Entry, library: &Library) -> Option<Details> {
@@ -262,7 +305,7 @@ pub(super) fn read(entry: &Entry, library: &Library) -> Option<Details> {
                     crate::player::playback_time((seconds * 1000.).round() as i64),
                 ));
             }
-            info.metadata = video_metadata(&data, stream);
+            (info.metadata, info.location) = video_metadata(&data, stream);
         }
     }
     if let Some((width, height)) = dimensions {
@@ -289,14 +332,14 @@ pub(super) fn read(entry: &Entry, library: &Library) -> Option<Details> {
         fields.push(("Folder", parent.display().to_string()));
     }
     if photo {
-        info.metadata = photo_metadata(&entry.path).unwrap_or_default();
+        (info.metadata, info.location) = photo_metadata(&entry.path).unwrap_or_default();
     }
     Some(info)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{display_dimensions, photo_metadata, video_metadata};
+    use super::{Location, display_dimensions, photo_metadata, video_location, video_metadata};
     use serde_json::json;
 
     #[test]
@@ -310,7 +353,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            photo_metadata(&path).unwrap(),
+            photo_metadata(&path).unwrap().0,
             [("Camera model", "Pearl".to_owned())]
         );
         std::fs::write(&path, b"no header").unwrap();
@@ -350,7 +393,7 @@ mod tests {
 
         let empty = || Value::Rational(vec![(0, 0).into(); 3]);
         let model = ("Camera model", "Camera".to_string());
-        for fields in [
+        for (fields, location) in [
             read(empty(), "", empty(), ""),
             read(empty(), "N", empty(), "E"),
             read(dms(1, 2, 3), "", dms(4, 5, 6), "N"),
@@ -358,15 +401,67 @@ mod tests {
             read(dms(0, 60, 0), "N", dms(0, 0, 60), "E"),
         ] {
             assert_eq!(fields.as_slice(), std::slice::from_ref(&model));
+            assert_eq!(location, None);
         }
+        assert_eq!(read(dms(1, 2, 3), "N", empty(), "W").1, None);
+        let (fields, location) = read(dms(0, 0, 0), "N", dms(120, 30, 5), "W");
         assert_eq!(
-            read(dms(0, 0, 0), "N", dms(120, 30, 5), "W"),
+            fields,
             [
                 model,
                 ("Latitude", "0 deg 0 min 0 sec N".to_string()),
                 ("Longitude", "120 deg 30 min 5 sec W".to_string())
             ]
         );
+        assert_eq!(
+            location,
+            Some(Location {
+                lat: 0.,
+                lon: -120.5 - 5. / 3600.
+            })
+        );
+        assert_eq!(
+            read(dms(12, 30, 0), "S", dms(43, 15, 0), "E").1,
+            Some(Location {
+                lat: -12.5,
+                lon: 43.25
+            })
+        );
+    }
+
+    #[test]
+    fn video_gps_accepts_phone_coordinates_but_not_free_form_text() {
+        for (key, value) in [
+            ("location", "-33.875+151.2500/"),
+            (
+                "com.apple.quicktime.location.ISO6709",
+                "-33.875+151.25+001.12/",
+            ),
+        ] {
+            let data = json!({"format":{"tags":{key:value}}});
+            let (fields, location) = video_metadata(&data, &json!({}));
+            assert_eq!(fields, [("Location", value.to_owned())]);
+            assert_eq!(
+                location,
+                Some(Location {
+                    lat: -33.875,
+                    lon: 151.25
+                })
+            );
+        }
+        assert_eq!(
+            video_location("+00.00-000.0"),
+            Some(Location { lat: 0., lon: 0. })
+        );
+        for invalid in [
+            "London",
+            "+90.01+010.0",
+            "+10.0-181.0/",
+            "+20/",
+            "+02+009/bad",
+        ] {
+            assert_eq!(video_location(invalid), None);
+        }
     }
 
     #[test]
@@ -389,7 +484,8 @@ mod tests {
         let data = json!({"format":{"tags":{"com.apple.quicktime.model":"Phone","title":"  Home\0 "}},
             "streams":[{"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"}]});
         let mut stream = json!({"avg_frame_rate":"30000/1001","codec_name":"h264"});
-        let fields = video_metadata(&data, &stream);
+        let (fields, location) = video_metadata(&data, &stream);
+        assert_eq!(location, None);
         for (key, value) in [
             ("Frame rate", "29.97 fps"),
             ("Video codec", "H264"),
@@ -402,6 +498,7 @@ mod tests {
         stream["avg_frame_rate"] = json!("0/0");
         assert!(
             !video_metadata(&data, &stream)
+                .0
                 .iter()
                 .any(|(label, _)| *label == "Frame rate")
         );

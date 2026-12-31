@@ -15,7 +15,9 @@ pub(super) struct Single {
     drag: Option<Point<Pixels>>,
     info: bool,
     details: Option<info::Details>,
+    map: Option<Entity<map::Map>>,
     scroll: ScrollHandle,
+    info_offset: Pixels,
     track: Rc<Cell<Bounds<Pixels>>>,
     reading: Option<Task<()>>,
     copied: bool,
@@ -165,15 +167,8 @@ impl Viewer {
         }
     }
 
-    pub(super) fn single_pinned(&self) -> bool {
-        self.single.info || self.single.drag.is_some() || self.seeking
-    }
-
     fn single_area(&self, w: &Window) -> Size<Pixels> {
         let window = w.viewport_size();
-        if !self.visible {
-            return window;
-        }
         let panel = if self.single.info { DETAILS } else { 0. };
         size(
             (window.width - px(panel)).max(px(1.)),
@@ -195,10 +190,20 @@ impl Viewer {
 
     pub(super) fn read_single_info(&mut self, db: &Library, cx: &mut Context<Shell>) {
         self.single.reading = None;
-        self.single.details = None;
-        self.single.scroll = ScrollHandle::new();
+        self.single.map = None;
+        // The loading row has no scroll range. Save the position only from
+        // a populated panel, even when several files are skipped quickly.
+        if self.single.details.take().is_some() {
+            let scroll = &self.single.scroll;
+            self.single.info_offset = info_offset(
+                self.single.info_offset,
+                scroll.offset().y,
+                scroll.max_offset().y,
+            );
+        }
         self.single.copied = false;
         if self.show || !self.single.info {
+            self.single.info_offset = px(0.);
             return;
         }
         let entry = self.files[self.order[self.at]].clone();
@@ -216,6 +221,13 @@ impl Viewer {
                     .as_mut()
                     .filter(|v| v.revision == rev && v.single.info)
                 {
+                    v.single
+                        .scroll
+                        .set_offset(point(px(0.), v.single.info_offset));
+                    v.single.map = details
+                        .as_ref()
+                        .and_then(|info| info.location)
+                        .and_then(|location| map::Map::create(location, &s.library, cx));
                     v.single.details = details;
                     v.single.reading = None;
                     cx.notify();
@@ -231,10 +243,19 @@ impl Viewer {
     }
 }
 
+// GPUI clamps the position to the end of a shorter list. Keep the original
+// offset for the next long list unless the user scrolled in the meantime.
+fn info_offset(saved: Pixels, current: Pixels, max: Pixels) -> Pixels {
+    if current == saved.max(-max) {
+        saved
+    } else {
+        current
+    }
+}
+
 impl Shell {
     fn toggle_single_info(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(v) = self.camera.viewer.as_mut().filter(|v| !v.show) {
-            v.reveal();
             v.single.info = !v.single.info;
             if !v.single.info {
                 // The focused close button is about to leave the focus tree.
@@ -253,7 +274,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(v) = self.camera.viewer.as_mut().filter(|v| !v.show) {
-            v.reveal();
             if let Some(view) = v.view(w) {
                 v.single.zoom.change(&view, by, at);
             }
@@ -267,6 +287,15 @@ impl Shell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(expanded) = self
+            .camera
+            .viewer
+            .as_ref()
+            .and_then(|v| v.single.map.as_ref())
+            .and_then(|map| map.read(cx).expanded.clone())
+        {
+            return expanded.update(cx, |map, cx| map.key(key, w, cx));
+        }
         if self.camera.viewer.as_ref().is_none_or(|v| v.show)
             || key.modifiers.alt
             || key.modifiers.platform
@@ -374,7 +403,8 @@ impl Shell {
             .bg(t.canvas)
             .border_b_1()
             .border_color(t.line)
-            .px(px(16.))
+            .pl(px(16.))
+            .when(w.is_fullscreen(), |d| d.pr(px(16.)))
             .gap(px(10.))
             .child(
                 button("viewer-back", t)
@@ -446,6 +476,9 @@ impl Shell {
                     .tooltip(hint("Toggle fullscreen (F)", t))
                     .on_click(cx.listener(|_, _, w, _| w.toggle_fullscreen())),
             )
+            .when(!w.is_fullscreen(), |d| {
+                d.child(self.caption_buttons(w, t, cx))
+            })
     }
 
     fn single_details(&self, v: &Viewer, t: Theme, cx: &Context<Self>) -> Div {
@@ -508,7 +541,14 @@ impl Shell {
                         .child("No embedded metadata found."),
                 );
             } else {
-                list = list.children(details.metadata.iter().map(row));
+                for field in &details.metadata {
+                    list = list.child(row(field));
+                    if matches!(field.0, "Longitude" | "Location")
+                        && let Some(map) = &v.single.map
+                    {
+                        list = list.child(map.clone());
+                    }
+                }
             }
         } else {
             list = list.child(
@@ -773,7 +813,6 @@ impl Shell {
     pub(super) fn single_viewer(&self, v: &Viewer, w: &Window, cx: &Context<Self>) -> Div {
         let t = Theme::new("", false);
         let area = v.single_area(w);
-        v.over_controls.clear();
         if let Some(video) = &v.video {
             let picture = View::video(area, v.aspect);
             let (width, height) = crate::player::output_size_for(w, picture.native);
@@ -832,13 +871,9 @@ impl Shell {
                             .object_fit(ObjectFit::Fill),
                     ),
             );
-            column = column.child(stage).when(v.visible, |d| {
-                d.child(
-                    self.single_footer(v, &view, t, cx)
-                        .relative()
-                        .child(v.over_controls.area()),
-                )
-            });
+            column = column
+                .child(stage)
+                .child(self.single_footer(v, &view, t, cx));
         } else {
             column = column.child(stage.child(if v.error {
                 "Could not open this file."
@@ -846,7 +881,7 @@ impl Shell {
                 "Opening…"
             }));
         }
-        if v.visible && v.order.len() > 1 {
+        if v.order.len() > 1 {
             for (id, dir, glyph, tip) in [
                 ("viewer-prev", -1, 0xe76b, "Previous (←)"),
                 ("viewer-next", 1, 0xe76c, "Next (→)"),
@@ -863,7 +898,6 @@ impl Shell {
                         .bg(black().opacity(0.66))
                         .border_1()
                         .border_color(white().opacity(0.22))
-                        .child(v.over_controls.area())
                         .child(icon(glyph, 18., white()))
                         .tooltip(hint(tip, t))
                         .on_click(cx.listener(move |s, _, w, cx| s.camera_step(dir, w, cx))),
@@ -878,13 +912,7 @@ impl Shell {
             .relative()
             .bg(rgb(0x090b0a))
             .text_color(t.ink)
-            .when(v.visible, |d| {
-                d.child(
-                    self.single_header(v, w, t, cx)
-                        .relative()
-                        .child(v.over_controls.area()),
-                )
-            })
+            .child(self.single_header(v, w, t, cx))
             .child(
                 div()
                     .w_full()
@@ -894,26 +922,16 @@ impl Shell {
                     .child(column.relative())
                     .when(v.single.info, |d| d.child(self.single_details(v, t, cx))),
             )
-            .when(
-                v.cursor_idle
-                    && !v.single_pinned()
-                    && w.is_window_hovered()
-                    && cx.is_cursor_visible(),
-                |d| d.child(v.over_controls.idle_cursor()),
+            .children(
+                v.single
+                    .map
+                    .as_ref()
+                    .and_then(|map| map.read(cx).expanded.clone()),
             )
-            .on_mouse_exit(cx.listener(|s, _, _, _| {
-                if let Some(v) = &s.camera.viewer {
-                    v.over_controls.clear();
-                }
-            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let Some(v) = s.camera.viewer.as_mut() else {
                     return;
                 };
-                if !v.visible || v.cursor_idle {
-                    cx.notify();
-                }
-                v.reveal();
                 if v.seeking {
                     v.seeking = e.dragging();
                     if v.seeking {
@@ -950,6 +968,16 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{Change, HEADER, Point, View, Zoom, point, px, size};
+
+    #[test]
+    fn info_scroll_survives_a_shorter_file_until_the_user_scrolls() {
+        let saved = super::info_offset(px(0.), px(-190.), px(330.));
+        assert_eq!(saved, px(-190.));
+        assert_eq!(super::info_offset(saved, px(0.), px(0.)), saved);
+        assert_eq!(super::info_offset(saved, px(-80.), px(80.)), saved);
+        assert_eq!(super::info_offset(saved, px(-40.), px(80.)), px(-40.));
+        assert_eq!(super::info_offset(saved, px(0.), px(330.)), px(0.));
+    }
 
     #[test]
     fn browse_wheel_steps_once_and_trackpad_motion_expires() {

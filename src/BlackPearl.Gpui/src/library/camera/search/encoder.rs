@@ -151,9 +151,9 @@ pub(super) struct Vision {
     clip: Session,
 }
 impl Vision {
-    pub(super) fn open(dir: &Path) -> Result<Self> {
+    pub(super) fn open(weights: &[u8]) -> Result<Self> {
         Ok(Self {
-            clip: Session::open(&download::VISION.read(dir)?).context("Image model unavailable")?,
+            clip: Session::open(weights).context("Image model unavailable")?,
         })
     }
 

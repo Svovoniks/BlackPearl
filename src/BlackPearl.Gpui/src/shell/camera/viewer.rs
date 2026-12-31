@@ -1,4 +1,5 @@
 mod info;
+mod map;
 mod single;
 use super::*;
 use crate::player::{
@@ -403,10 +404,11 @@ impl Viewer {
                 }
             }
         }
-        if !self.show && (self.single_pinned() || self.error || self.ready.is_none()) {
+        // Only the slideshow hides its overlay and advances on a timer.
+        if !self.show {
             return false;
         }
-        if self.show && (self.ready.is_some() || self.ended) && !self.paused {
+        if (self.ready.is_some() || self.ended) && !self.paused {
             self.elapsed += self.sample.elapsed();
         }
         let idle = self.controls.elapsed();
@@ -424,7 +426,7 @@ impl Viewer {
             cx.notify();
         }
         self.sample = Instant::now();
-        if !self.show || self.paused {
+        if self.paused {
             return false;
         }
         if self.ended {
@@ -544,8 +546,7 @@ impl Shell {
                     let v = c.viewer.as_mut().filter(|v| v.revision == rev)?;
                     let was_visible = v.visible;
                     let advance = v.tick(SECONDS[c.prefs.duration], cx);
-                    // Both layouts remove their buttons on idle. Keep the
-                    // key event path alive before the focused button leaves.
+                    // Keep slideshow shortcuts alive when the focused button leaves.
                     if was_visible
                         && !v.visible
                         && s.confirmation.is_none()

@@ -250,6 +250,21 @@ impl Shell {
                         })),
                 )
             })
+            .when_some(settings.camera_speed_action(), |d, (label, tip)| {
+                d.child(
+                    button("camera-speed", t)
+                        .h(px(30.))
+                        .text_size(px(13.))
+                        .tooltip(crate::theme::hint(tip, t))
+                        .child(label)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings
+                                .update(cx, |settings, cx| settings.toggle_camera_speed(cx));
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 

@@ -6,7 +6,7 @@ unset BLACKPEARL_SENTRY_DSN WATCHROOM_SENTRY_DSN BLACKPEARL_DIAGNOSTICS WATCHROO
 cd "$(dirname "$0")/.."
 project=src/BlackPearl.Gpui
 if [[ ${1:-} != --on-display ]]; then
-    for tool in cargo pwsh Xvfb xvfb-run xcompmgr xdotool ffmpeg python3; do
+    for tool in cargo pwsh Xvfb xvfb-run xcompmgr xdotool xprop ffmpeg python3; do
         command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
     done
     cargo build --locked --manifest-path "$project/Cargo.toml"
@@ -466,8 +466,10 @@ data="$GPUI_CHECK_DIR/camera"
 media="$GPUI_CHECK_DIR/roll"
 mkdir "$data" "$media"
 ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 \
-    -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
+    -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an \
+    -metadata location="+00.0000+000.0000/" "$media/01.mp4"
 ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02-person.png"
+ffmpeg -v error -f lavfi -i color=cyan:size=256x256 -frames:v 1 -threads 1 "$data/map.png"
 python3 - "$data" "$media" <<'PY'
 import json, pathlib, sqlite3, sys
 root, media = map(pathlib.Path, sys.argv[1:])
@@ -475,11 +477,18 @@ with sqlite3.connect(root / 'library.db') as db:
     db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')
     db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.execute("insert into settings values('folders',?)", (json.dumps([dict(path=str(media),kind='Camera')]),))
+# Centre at a tile junction and include enough tiles to pan the larger map.
+with sqlite3.connect(root / 'camera-map-tiles.db') as db:
+    db.execute("CREATE TABLE tiles(id TEXT PRIMARY KEY, fetched INTEGER, etag TEXT, png BLOB)")
+    tile = (root / 'map.png').read_bytes()
+    for x in range(16382, 16386):
+        for y in range(16382, 16386):
+            db.execute("INSERT INTO tiles VALUES(?, strftime('%s','now'), NULL, ?)", (f'15/{x}/{y}.png', tile))
 PY
 keyboard="$GPUI_CHECK_DIR/keyboard"
 mkdir "$keyboard"
 printf '[Shortcuts]\nClear=Alt+Del\n' >"$keyboard/kdeglobals"
-XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$keyboard" XDG_CONFIG_DIRS="$keyboard" launch
+HTTPS_PROXY=http://127.0.0.1:1 XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$keyboard" XDG_CONFIG_DIRS="$keyboard" launch
 focus_app
 click 90 218
 # Clear from the middle using the desktop shortcut, undo, then redo.
@@ -553,14 +562,14 @@ sleep 0.4
 # Browse wraps from the last photo to the video and back. Switching back
 # to Zoom must keep the photo selected on the next wheel event.
 click 530 218
-click 932 28
+click 800 28
 move 490 400
 xdotool click 5
 sleep 0.6
 capture wheel-video
 xdotool click 4
 capture wheel-photo
-click 872 28
+click 740 28
 move 640 424
 xdotool click 5
 capture wheel-zoom
@@ -569,7 +578,7 @@ sleep 0.4
 # Inspect the video in the same panel and use the resized timeline.
 click 330 218
 sleep 0.8
-click 1182 30
+click 1050 30
 click 94 816
 move 240 816
 xdotool mousedown 1
@@ -578,8 +587,50 @@ xdotool mouseup 1
 move 600 730
 capture video-info
 capture video-still
+move 1160 380
+xdotool click --repeat 10 5
+sleep 0.3
+move 600 730
+move 640 730
+capture video-map
+click 1120 420
+move 600 400
+capture map-expanded
+xdotool mousedown 1
+move 655 430
+sleep 0.2
+move 710 460
+xdotool mouseup 1
+capture map-dragged
+# Zoom into an uncached level while offline. Retry unmounts its own button.
+# Right must still pan the map and Escape must return to the same file.
+xdotool key 0 equal
+sleep 0.8
+click 330 708
+sleep 0.5
+xdotool key Right
+capture map-retried
+xdotool key Escape
+capture map-closed
+# Force the compact preview through its independent offline retry path.
+python3 - "$data/camera-map-tiles.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('DELETE FROM tiles')
+PY
+xdotool key --delay 180 i i
+sleep 0.5
+move 1160 380
+xdotool click --repeat 10 5
+sleep 0.8
+click 1130 448
+sleep 0.6
+xdotool key Right
+capture preview-retried
+xdotool key Left
+sleep 0.8
 # Starting a slideshow here should leave Info and restart playback.
-click 1080 28
+click 948 28
 sleep 0.6
 move 640 28; capture moving 1
 sleep 1; capture idle 1
@@ -617,6 +668,8 @@ launch -Stop
 # pan limit should allow the picture to leave the viewport.
 ffmpeg -v error -f lavfi -i color=red:size=270x480:rate=12 -t 30 -c:v mpeg4 -an "$media/03-upright.mp4"
 ffmpeg -v error -f lavfi -i color=lime:size=1280x850 -frames:v 1 -threads 1 "$media/04-upright.png"
+cp -p "$media/04-upright.png" "$media/05-details.png"
+cp -p "$media/04-upright.png" "$media/06-details.png"
 launch
 focus_app
 click 90 218
@@ -655,21 +708,21 @@ sleep 3.5
 capture single-photo-idle 1
 move 600 400
 capture single-photo-reveal
-# A clicked button owns keyboard focus until its toolbar goes away. Check
-# navigation, playback and closing after idle in both viewer layouts.
+# Check shortcuts after a button has taken focus and the pointer goes idle.
 click 640 816
 move 640 420
 sleep 3.2
 xdotool key Right
 sleep 0.8
 capture single-after-zoom
-click 935 28
+click 800 28
 move 640 420
 sleep 3.2
 xdotool key space
+capture single-paused
 sleep 3
 capture single-after-browse
-click 1080 28
+click 948 28
 sleep 0.8
 move 640 420
 xdotool key Tab
@@ -677,6 +730,30 @@ sleep 3.2
 capture slideshow-after-tab
 xdotool key Escape
 capture grid-after-idle
+# These two files have identical details below their filenames. A short
+# window forces scrolling even without any embedded camera metadata.
+xdotool key ctrl+f ctrl+a
+xdotool type details
+sleep 0.5
+click 330 218
+xdotool windowsize "$wid" 900 480
+xdotool key i
+capture details-top
+move 760 230
+xdotool click --repeat 2 5
+capture details-scrolled
+xdotool key Right
+capture details-next
+# Xvfb has no window manager. Acknowledge the fullscreen request with the
+# same X11 property the window manager sets, removing the focused caption.
+click 831 28
+xdotool key F11
+xprop -id "$wid" -f _NET_WM_STATE 32a -set _NET_WM_STATE _NET_WM_STATE_FULLSCREEN
+capture caption-full
+xdotool key Right
+capture caption-right
+xdotool key Escape
+capture caption-back
 launch -Stop
 
 python3 - "$data" <<'PY'
@@ -708,6 +785,17 @@ assert max(pixels('video-info', '140:40:998:76')) > 180, 'Missing video info hea
 assert pixels('video-info', '2:2:492:421')[0] > 220, 'Video does not fit beside Info'
 assert pixels('video-info', '2:2:394:816')[1] > 140, 'Video seek missed the resized timeline'
 assert pixels('video-info', '600:300:200:250') == pixels('video-still', '600:300:200:250'), 'Paused video resumed after seek'
+for name in ['video-map', 'map-closed']:
+    panel = pixels(name, '260:600:1000:124')
+    colors = list(zip(panel[::3], panel[1::3], panel[2::3]))
+    assert sum(r < 30 and g > 220 and b > 220 for r,g,b in colors) > 30000, 'Missing map tiles in Info'
+    assert sum(r > 180 and g < 80 and b < 90 for r,g,b in colors) > 80, 'Missing location marker'
+for name, x, y in [('map-expanded', 640, 434), ('map-dragged', 750, 494), ('map-retried', 544, 434)]:
+    r, g, b = pixels(name, f'2:2:{x}:{y}')[:3]
+    assert r > 200 and g < 70 and b < 90, 'Map marker did not follow the drag'
+    r, g, b = pixels(name, '2:2:530:430')[:3]
+    assert r < 30 and g > 220 and b > 220, 'Larger map missing'
+assert pixels('preview-retried', '2:2:492:421')[1] > 220, 'Right stopped working after retrying the preview'
 assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
 assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
 picture = '960:480:160:160'
@@ -720,22 +808,89 @@ assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'
 assert max(pixels('hover', '130:40:24:788')) > 100, 'Controls disappeared over Pause'
 pointer = '48:50:188:338'
 assert max(pixels('single-moving', pointer)) > 100, 'Missing cursor in single viewer'
-assert max(pixels('single-idle', pointer)) < 30, 'Single viewer kept the idle cursor'
+assert max(pixels('single-idle', pointer)) > 100, 'Single viewer hid the idle cursor'
 top = '2:2:640:28'
-assert pixels('single-idle', top)[0] > 220, 'Video did not reclaim the toolbar area'
-assert pixels('single-reveal', top)[0] < 60, 'Video toolbar stayed hidden on movement'
+for kind in ['single', 'single-photo']:
+    idle = kind + '-idle'
+    assert pixels(idle, '1280:56:0:0') == pixels(kind + '-reveal', '1280:56:0:0'), 'Toolbar changed on movement'
+    for x in (1165, 1211, 1257):
+        assert max(pixels(idle, f'18:18:{x-9}:19')) > 100, f'Missing window control at {x}'
+    zoom = '50:22:904:806' if kind == 'single' else '50:22:562:806'
+    assert pixels(idle, zoom) == pixels(kind + '-reveal', zoom) and max(pixels(idle, zoom)) > 100, 'Missing zoom level'
 for name in ['single-edge', 'single-pan']:
     for x in (150, 640, 1130):
         assert pixels(name, f'2:2:{x}:424')[0] > 220, f'Lost zoomed video in {name}'
-assert pixels('single-photo-idle', top)[1] > 220, 'Photo kept the idle toolbar'
-assert pixels('single-photo-idle', '2:2:640:820')[1] > 220, 'Photo kept the idle footer'
-assert pixels('single-photo-reveal', top)[1] < 60, 'Photo toolbar stayed hidden on movement'
-assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom hid'
-assert pixels('single-after-browse', top)[0] < 60, 'Space did not pause after Browse hid'
+assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom'
+timeline = '460:12:340:810'
+assert pixels('single-paused', timeline) == pixels('single-after-browse', timeline), 'Space did not pause after Browse'
+assert pixels('details-scrolled', '160:36:100:10') != pixels('details-next', '160:36:100:10'), 'Photo did not change'
+details = '240:190:626:126'
+assert pixels('details-top', details) != pixels('details-scrolled', details), 'Info did not scroll'
+assert pixels('details-scrolled', details) == pixels('details-next', details), 'Info lost its position'
+assert pixels('caption-full', '18:18:822:19') != pixels('details-next', '18:18:822:19'), 'Caption still visible'
+assert pixels('caption-right', '160:36:100:10') != pixels('caption-full', '160:36:100:10'), 'Right lost after fullscreen'
+assert pixels('caption-back', '2:2:450:300')[1] < 100, 'Escape lost after fullscreen'
 assert pixels('slideshow-after-tab', top)[0] > 220, 'Slideshow did not enter the full viewport'
 assert max(pixels('slideshow-after-tab', '120:32:26:794')) < 30, 'Slideshow controls did not hide'
 assert max(pixels('grid-after-idle', center)) < 80, 'Escape stopped working after slideshow controls hid'
 PY
+
+# Optional real-model check. Give both surfaces enough pending images to
+# focus the speed action before it disappears at the end of indexing.
+if [[ -n ${BLACKPEARL_TEST_CAMERA_MODEL:-} ]]; then
+    cp "$project/target/debug/libonnxruntime.so" "$GPUI_CHECK_DIR/"
+    roll="$GPUI_CHECK_DIR/index-roll"
+    mkdir "$roll"
+    for i in {1..64}; do cp "$media/02-person.png" "$roll/$i.png"; done
+    for surface in grid settings; do
+        data="$GPUI_CHECK_DIR/index-$surface"
+        mkdir -p "$data/camera-search-v1"
+        cp "$BLACKPEARL_TEST_CAMERA_MODEL/camera-search-v1/"{*.onnx,model.safetensors,tokenizer.json} "$data/camera-search-v1/"
+        python3 - "$data" "$roll" <<'PY'
+import json, pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
+    db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("INSERT INTO settings VALUES('folders',?)", (json.dumps([dict(path=sys.argv[2],kind='Camera')]),))
+PY
+        RAYON_NUM_THREADS=2 launch
+        focus_app
+        xdotool windowsize "$wid" 900 640
+        click 90 218
+        if [[ $surface == grid ]]; then
+            xdotool key --delay 150 ctrl+f Tab Tab
+        else
+            click 730 74
+            click 638 524
+        fi
+        capture indexing
+        python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys, time
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'camera-search-v1/frames.db') as db:
+    for _ in range(120):
+        if db.execute('SELECT count(*) FROM frames').fetchone()[0] == 64:
+            break
+        time.sleep(1)
+    else:
+        sys.exit('Camera indexing did not finish')
+PY
+        capture indexed
+        xdotool key ctrl+f
+        xdotool type 'missing-abcdef'
+        capture searched
+        launch -Stop
+        python3 - "$data" "$surface" <<'PY'
+import pathlib, subprocess, sys
+def region(name, crop):
+    return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i',
+        str(pathlib.Path(sys.argv[1]) / (name+'.png')), '-vf', 'crop='+crop,
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+action = '96:28:776:62' if sys.argv[2] == 'grid' else '100:32:586:506'
+assert region('indexing', action) != region('indexed', action), 'Missed the active speed button'
+field = '140:22:274:64'
+assert region('indexed', field) != region('searched', field), 'Ctrl+F lost after indexing in '+sys.argv[2]
+PY
+    done
+fi
 
 # Move a real file during Up next. The watch folder must be separate from
 # the profile so this exercises the native watcher, scan and controls update.
