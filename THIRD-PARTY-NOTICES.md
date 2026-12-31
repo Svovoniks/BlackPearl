@@ -1,5 +1,7 @@
 # Third-party components
 
+My Camera spelling suggestions use Hermit Dave’s [FrequencyWords 2018](https://github.com/hermitdave/FrequencyWords/tree/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018) English and Russian 50k lists, derived from OpenSubtitles2018. The lists are filtered by alphabet and length, stripped of counts, combined and compressed. The resulting word list is distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The preparation script is in `scripts/camera-search/spelling.py`.
+
 Anime title aliases use AniDB's public title index (https://anidb.net/api/anime-titles.xml.gz), cached locally with a maximum daily download attempt. AniDB metadata and images are not fetched through its registered HTTP API. AniDB does not endorse BlackPearl.
 
 Automatic series artwork uses [TVmaze](https://www.tvmaze.com), whose API data is provided under [CC BY-SA](https://www.tvmaze.com/api#licensing). Movie artwork uses Wikipedia page images. Images retain their individual copyright and license terms; each downloaded poster's source page is shown in the title details. These services do not endorse BlackPearl.

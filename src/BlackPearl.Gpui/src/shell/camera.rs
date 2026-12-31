@@ -1,5 +1,6 @@
 //! My Camera uses live directories, independent of the movie catalog.
 mod options;
+mod search;
 mod viewer;
 use super::*;
 use crate::library::camera::{Entry, Kind, Warm};
@@ -48,6 +49,8 @@ struct Preferences {
     transition: usize,
     order: usize,
     grid_sort: usize,
+    minimum_confidence: u8,
+    scroll_to_browse: bool,
     repeat: bool,
     muted: bool,
 }
@@ -58,6 +61,8 @@ impl Default for Preferences {
             transition: 0,
             order: 0,
             grid_sort: 0,
+            minimum_confidence: crate::library::camera::search::DEFAULT_CONFIDENCE,
+            scroll_to_browse: false,
             repeat: false,
             muted: false,
         }
@@ -197,6 +202,7 @@ fn trim_thumbnails(
 
 pub(super) struct Camera {
     pub enabled: bool,
+    search: search::Search,
     trail: Vec<(Entry, UniformListScrollHandle)>,
     grid: UniformListScrollHandle,
     entries: Arc<[Entry]>,
@@ -226,8 +232,12 @@ impl Camera {
         prefs.transition %= TRANSITIONS.len();
         prefs.order %= ORDERS.len();
         prefs.grid_sort %= GRID_SORTS.len();
+        if !options::CONFIDENCES.contains(&prefs.minimum_confidence) {
+            prefs.minimum_confidence = crate::library::camera::search::DEFAULT_CONFIDENCE;
+        }
         Self {
             enabled: false,
+            search: Default::default(),
             trail: vec![],
             grid: UniformListScrollHandle::new(),
             entries: Arc::default(),
@@ -253,6 +263,16 @@ impl Camera {
     pub fn summary(&self) -> String {
         self.summary.clone()
     }
+    fn order_results(&mut self) {
+        if let Some(ranked) = &self.search.ranked {
+            self.entries = ranked.clone();
+            if let Some(sort) = self.search.sort {
+                let entries = Arc::make_mut(&mut self.entries);
+                crate::library::camera::sort_by_name(entries);
+                order_grid(entries, sort);
+            }
+        }
+    }
     fn checked(&self, folder: &Entry) -> bool {
         self.selected.iter().any(|f| f.id == folder.id)
     }
@@ -269,9 +289,10 @@ impl Camera {
         self.tiles.plan(visible, self.entries.len());
         self.tiles.pending.retain(|&i| {
             let entry = &self.entries[i];
+            let key = entry.preview_key();
             entry.kind != Kind::Folder
-                && self.thumbnails.to_back(&entry.id).is_none()
-                && !self.decoding.contains(&entry.id)
+                && self.thumbnails.to_back(key.as_ref()).is_none()
+                && !self.decoding.contains(key.as_ref())
         });
     }
     fn finish_tile(
@@ -287,7 +308,10 @@ impl Camera {
         // moved an in-flight tile, or a refresh may need a retry.
         let repaint = self.revision != rev
             || self.tiles.visible.contains(&i)
-            || self.entries.get(i).is_none_or(|entry| entry.id != id);
+            || self
+                .entries
+                .get(i)
+                .is_none_or(|entry| entry.preview_key() != id);
         if self.revision != rev {
             // A refresh may have skipped the same ID while it was decoding.
             self.tiles = TileQueue::default();
@@ -333,11 +357,17 @@ fn button(id: impl Into<ElementId>, t: Theme) -> Stateful<Div> {
 
 impl Shell {
     pub(super) fn load_camera(&mut self, cx: &mut Context<Self>) {
+        self.camera.search.listing = None;
+        self.request_camera(false, cx);
+    }
+    fn request_camera(&mut self, typing: bool, cx: &mut Context<Self>) {
         let c = &mut self.camera;
         c.revision += 1;
         let rev = c.revision;
         c.entries = Arc::default();
         c.tiles = TileQueue::default();
+        c.search.ranked = None;
+        c.search.suggestions = Default::default();
         c.preparing = None;
         c.menu = None;
         c.notice = "";
@@ -349,22 +379,102 @@ impl Shell {
         c.error = false;
         let db = self.library.clone();
         let folder = c.trail.last().map(|(e, _)| e.clone());
-        let work = cx
-            .background_executor()
-            .spawn(async move { db.camera_entries(folder.as_ref()) });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
+        let listing = (!c.search.query.is_empty()).then(|| {
+            let executor = cx.background_executor().clone();
+            let db = db.clone();
+            let folder = folder.clone();
+            c.search.list_once(async move {
+                if typing {
+                    executor.timer(Duration::from_millis(55)).await;
+                }
+                executor
+                    .spawn(async move { search::catalog(db, folder).ok() })
+                    .await
+            })
+        });
+        let model = self.settings.read(cx).camera_model();
+        let query = c.search.query.clone();
+        let minimum = c.prefs.minimum_confidence;
+        c.search.task = Some(cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            let files = match listing {
+                Some(walk) => walk.await,
+                None => None,
+            };
+            let term = query.clone();
+            let mut result = cx
+                .background_executor()
+                .spawn(async move { search::lookup(db, folder, &term, files) })
+                .await;
+            if let Some(model) = model
+                && crate::library::camera::search::description(&query)
+                && let Ok(names) = result.as_ref()
+                && names
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|files| !files.is_empty())
+            {
+                // The first encoder load can take much longer than typing.
+                // Publish literal hits first, even on a cold model.
+                let current = this.update(cx, |s, cx| {
+                    let c = &mut s.camera;
+                    if rev != c.revision {
+                        return false;
+                    }
+                    if !names.suggestions.choices().is_empty() {
+                        c.search.suggestions = names.suggestions.clone();
+                        cx.notify();
+                    }
+                    if !names.entries.is_empty() {
+                        let mut entries = names.entries.clone();
+                        order_grid(&mut entries, c.prefs.grid_sort);
+                        c.entries = entries.into();
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+                if typing {
+                    let delay = Duration::from_millis(140).saturating_sub(start.elapsed());
+                    cx.background_executor().timer(delay).await;
+                }
+                result = cx
+                    .background_executor()
+                    .spawn(
+                        async move { result.map(|r| r.with_descriptions(&query, &model, minimum)) },
+                    )
+                    .await;
+            }
             let _ = this.update(cx, |s, cx| {
                 let c = &mut s.camera;
                 if rev != c.revision {
                     return;
                 }
                 c.loading = false;
+                // The ranked order and matching video timestamps can change
+                // even if the new results fill the same rows.
+                c.tiles = TileQueue::default();
                 match result {
-                    Ok(mut entries) => {
-                        order_grid(&mut entries, c.prefs.grid_sort);
+                    Ok(search::Results {
+                        mut entries,
+                        catalog: _,
+                        note,
+                        ranked,
+                        suggestions,
+                    }) => {
+                        c.search.suggestions = suggestions;
+                        c.notice = note;
+                        if ranked {
+                            c.search.ranked = Some(entries.into());
+                            c.order_results();
+                        } else {
+                            order_grid(&mut entries, c.prefs.grid_sort);
+                            c.entries = entries.into();
+                        }
                         let mut counts = [0usize; 3];
-                        for entry in &entries {
+                        for entry in c.entries.iter() {
                             counts[match entry.kind {
                                 Kind::Folder => 0,
                                 Kind::Photo => 1,
@@ -378,18 +488,23 @@ impl Shell {
                             .map(|(n, name)| format!("{n} {name}{}", if n == 1 { "" } else { "s" }))
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        c.entries = entries.into();
                     }
-                    Err(_) => c.error = true,
+                    Err(_) => {
+                        c.search.listing = None;
+                        c.error = true;
+                    }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
-    fn camera_up(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, scroll)) = self.camera.trail.pop() {
+    fn camera_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The Back button can disappear along with the current folder.
+        w.focus(&self.focus, cx);
+        if !self.camera.search.query.is_empty() {
+            self.clear_camera_search(cx);
+        } else if let Some((_, scroll)) = self.camera.trail.pop() {
             self.camera.grid = scroll;
             self.load_camera(cx);
         }
@@ -405,8 +520,8 @@ impl Shell {
         } else if self.camera.selecting {
             self.camera.selecting = false;
             cx.notify();
-        } else if !self.camera.trail.is_empty() {
-            self.camera_up(cx);
+        } else if !self.camera.trail.is_empty() || !self.camera.search.query.is_empty() {
+            self.camera_up(w, cx);
         } else {
             self.navigate(Page::Browse(BrowsePage::Home), w, cx);
         }
@@ -418,6 +533,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_camera_viewer(w, cx);
+        self.clear_camera_search(cx);
         self.camera.trail.clear();
         self.camera.selected.clear();
         self.camera.selecting = false;
@@ -443,6 +559,9 @@ impl Shell {
             }
             let previous = std::mem::replace(&mut self.camera.grid, UniformListScrollHandle::new());
             self.camera.trail.push((entry.clone(), previous));
+            // The focused folder tile leaves the tree while the contents
+            // load. Keep Ctrl+F routed to My Camera through the change.
+            w.focus(&self.focus, cx);
             self.load_camera(cx);
         } else {
             self.start_camera(self.camera.entries.clone(), Some(i), w, cx);
@@ -454,12 +573,12 @@ impl Shell {
         let c = &mut self.camera;
         while let Some(i) = c.tiles.next(c.decoding.len()) {
             let entry = c.entries[i].clone();
-            c.decoding.insert(entry.id.clone());
+            c.decoding.insert(entry.preview_key().into_owned());
             let rev = c.revision;
             let db = self.library.clone();
             let work = cx.background_executor().spawn(async move {
                 let image = decode(&entry, &db, false);
-                (entry.id, image)
+                (entry.preview_key().into_owned(), image)
             });
             cx.spawn(async move |this, cx| {
                 let (id, image) = work.await;
@@ -496,7 +615,7 @@ impl Shell {
             .justify_center()
             .items_center()
             .bg(if folder { t.accent_soft } else { t.well });
-        if let Some(Some(image)) = self.camera.thumbnails.get(&entry.id) {
+        if let Some(Some(image)) = self.camera.thumbnails.get(entry.preview_key().as_ref()) {
             cover = cover.child(
                 img(image.clone())
                     .size_full()
@@ -544,7 +663,16 @@ impl Shell {
                     .rounded_full()
                     .bg(black().opacity(0.75))
                     .p(px(6.))
-                    .child(icon(0xe768, 13., white())),
+                    .flex()
+                    .items_center()
+                    .child(icon(0xe768, 13., white()))
+                    .when_some(entry.match_ms, |d, ms| {
+                        d.gap(px(5.))
+                            .pr(px(9.))
+                            .text_size(px(12.))
+                            .text_color(white())
+                            .child(crate::player::playback_time(ms))
+                    }),
             );
         }
         div().w(relative(1. / cols as f32)).min_w_0().child(
@@ -575,19 +703,36 @@ impl Shell {
             return;
         }
         let db = self.library.clone();
-        // The gallery starts at the selection, the open directory, or all
-        // camera roots. Starting from a single photo stays in its own album.
-        let folders = if !c.viewing() && !c.selected.is_empty() {
-            c.selected.clone()
-        } else if let Some((current, _)) = c.trail.last() {
-            vec![current.clone()]
+        let job = if !c.search.query.is_empty() {
+            // Indexing can change the grid while the viewer is open. Use
+            // the exact results the user opened for this slideshow.
+            let files = c
+                .viewer
+                .as_ref()
+                .map_or(&c.entries, |view| &view.files)
+                .clone();
+            cx.background_executor().spawn(async move {
+                let mut entries = files.to_vec();
+                for file in &mut entries {
+                    file.match_ms = None;
+                }
+                crate::library::camera::sort_by_name(&mut entries);
+                Ok(entries)
+            })
         } else {
-            c.entries.to_vec()
+            // The gallery starts at the selection, the open directory, or all
+            // camera roots. Starting from a single photo stays in its own album.
+            let folders = if !c.viewing() && !c.selected.is_empty() {
+                c.selected.clone()
+            } else if let Some((current, _)) = c.trail.last() {
+                vec![current.clone()]
+            } else {
+                c.entries.to_vec()
+            };
+            cx.background_executor()
+                .spawn(async move { db.camera_slides(&folders) })
         };
         c.notice = "";
-        let job = cx
-            .background_executor()
-            .spawn(async move { db.camera_slides(&folders) });
         c.pause_warming();
         c.preparing = Some(cx.spawn_in(w, async move |this, cx| {
             let result = job.await;
@@ -602,8 +747,15 @@ impl Shell {
                             "No photos or videos found in these folders or their subfolders."
                     }
                     Ok(files) if let Some(view) = &mut s.camera.viewer => {
+                        w.focus(&s.focus, cx);
                         view.begin_slideshow(files, &s.camera.prefs);
-                        view.prepare_neighbors(&s.library, w, cx);
+                        if view.is_video() {
+                            // A manual video can be paused, at EOF, or at a search hit.
+                            // Play the full clip from the beginning in the slideshow.
+                            s.camera_show(w, cx);
+                        } else {
+                            view.prepare_neighbors(&s.library, w, cx);
+                        }
                     }
                     Ok(files) => s.start_camera(files.into(), None, w, cx),
                     Err(_) => {
@@ -688,7 +840,8 @@ impl Shell {
         if let Some(view) = &c.viewer {
             return self.camera_viewer(view, w, cx).into_any_element();
         }
-        let can_start = !c.selected.is_empty() || !c.entries.is_empty();
+        let searching = !c.search.query.is_empty();
+        let can_start = (!searching && !c.selected.is_empty()) || !c.entries.is_empty();
         let width = f32::from(w.viewport_size().width) - 56. - self.rail.width(w);
         let compact = width < 800.;
         let toolbar_button =
@@ -700,12 +853,12 @@ impl Shell {
             .when(compact, |b| b.text_size(px(13.)))
             .gap(px(if compact { 5. } else { 8. }))
             .mb(px(14.));
-        if !c.trail.is_empty() {
+        if !c.trail.is_empty() || searching {
             bar = bar.child(
                 toolbar_button("camera-up")
                     .child(icon(0xe72b, 15., t.ink))
                     .child("Back")
-                    .on_click(cx.listener(|s, _, _, cx| s.camera_up(cx))),
+                    .on_click(cx.listener(|s, _, w, cx| s.camera_up(w, cx))),
             );
         }
         let path = c
@@ -735,7 +888,11 @@ impl Shell {
             .child(
                 toolbar_button("camera-refresh")
                     .child(icon(0xe72c, 15., t.ink))
-                    .on_click(cx.listener(|s, _, _, cx| s.load_camera(cx))),
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.settings
+                            .update(cx, |settings, cx| settings.refresh_camera_search(true, cx));
+                        s.load_camera(cx);
+                    })),
             )
             .child(
                 toolbar_button("camera-select")
@@ -746,6 +903,9 @@ impl Shell {
                     })
                     .when(c.selecting, |d| d.bg(t.accent_soft))
                     .on_click(cx.listener(|s, _, _, cx| {
+                        if !s.camera.search.query.is_empty() {
+                            s.clear_camera_search(cx);
+                        }
                         s.camera.selecting = !s.camera.selecting;
                         cx.notify();
                     })),
@@ -784,19 +944,35 @@ impl Shell {
             .flex_col()
             .min_h_0()
             .min_w_0()
+            .child(self.camera_search_box(w, cx))
+            .when(!c.search.suggestions.choices().is_empty(), |d| {
+                d.child(self.camera_suggestions(cx))
+            })
             .child(bar)
-            .when(c.selecting || !c.selected.is_empty(), |d| {
+            .when(!searching && (c.selecting || !c.selected.is_empty()), |d| {
                 d.child(self.selection_bar(cx))
             })
             .when(!c.notice.is_empty(), |d| {
-                d.child(div().mb(px(8.)).child(c.notice))
+                d.child(
+                    div()
+                        .mb(px(8.))
+                        .text_color(t.muted)
+                        .text_size(px(13.))
+                        .child(c.notice),
+                )
             })
             .when(c.settings, |d| d.child(self.camera_options(cx)));
         if c.entries.is_empty() {
             let message = if c.loading {
-                "Opening folder…"
+                if searching {
+                    "Searching…"
+                } else {
+                    "Opening folder…"
+                }
             } else if c.error {
                 "Folder unavailable. Check the drive or try refreshing."
+            } else if searching {
+                "No matching photos or videos."
             } else if c.trail.is_empty() {
                 "Add a camera folder in Settings › Folders."
             } else {
@@ -911,6 +1087,7 @@ mod tests {
         let mut c = super::Camera::new(&db);
         c.entries = (0..130)
             .map(|i| Entry {
+                match_ms: None,
                 name: i.to_string(),
                 id: i.to_string(),
                 path: PathBuf::new(),
@@ -967,6 +1144,7 @@ mod tests {
             ("F", Video, 3),
         ]
         .map(|(name, kind, modified)| Entry {
+            match_ms: None,
             name: name.into(),
             id: name.into(),
             path: PathBuf::new(),
@@ -1000,6 +1178,7 @@ mod tests {
             (Kind::Photo, 2),
         ]
         .map(|(kind, modified)| Entry {
+            match_ms: None,
             path: PathBuf::new(),
             kind,
             modified,

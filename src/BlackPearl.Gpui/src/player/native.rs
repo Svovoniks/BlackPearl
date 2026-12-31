@@ -33,6 +33,11 @@ struct EndFile {
     error: c_int,
 }
 #[repr(C)]
+struct Hook {
+    name: Str,
+    id: u64,
+}
+#[repr(C)]
 struct FrameInfo {
     flags: u64,
     target_time: i64,
@@ -110,6 +115,8 @@ api! {
     get_property_string: (Handle, Str) -> *mut c_char,
     free: (Handle),
     wait_event: (Handle, f64) -> *const Event,
+    hook_add: (Handle, u64, Str, c_int) -> c_int,
+    hook_continue: (Handle, u64) -> c_int,
     render_context_create: (*mut Handle, Handle, *mut Param) -> c_int,
     render_context_set_update_callback: (Handle, Option<unsafe extern "C" fn(Handle)>, Handle),
     render_context_update: (Handle) -> u64,
@@ -412,6 +419,10 @@ impl Client {
             ("ytdl", "no"),
             ("terminal", "no"),
             ("vo", "libmpv"),
+            // The software renderer can crop in rotated coordinates against
+            // unrotated pixels, aborting inside mp_image_crop. Rotate the
+            // pixels before rendering, including the very first paused frame.
+            ("video-rotate", "no"),
             // On Linux auto-copy probes Vulkan even when VA-API is ultimately
             // selected. Repeated probes can crash the Vulkan loader while
             // GPUI is drawing. Keep copy-back decoding and software fallback.
@@ -450,6 +461,9 @@ impl Client {
             client.option("hwdec", "no")?;
         }
         api.check(unsafe { (api.initialize)(handle) })?;
+        // At on_preloaded the container tracks are known and decoding has
+        // not started. A file-loaded notification would race the renderer.
+        api.check(unsafe { (api.hook_add)(handle, 0, c"on_preloaded".as_ptr(), 50) })?;
         Ok(client)
     }
     fn option(&self, key: &str, value: &str) -> Result<()> {
@@ -494,18 +508,57 @@ impl Client {
             .is_finite()
             .then(|| (value.max(0.) * 1000.).round() as i64)
     }
+    fn track_count(&self) -> usize {
+        self.property("track-list/count")
+            .parse::<usize>()
+            .unwrap_or(0)
+            .min(512)
+    }
+
+    fn orient_video(&self) -> Result<()> {
+        // Track selection is still pending. Prefer the default video, then
+        // the first real video, skipping any embedded album artwork.
+        let mut video = None;
+        for i in 0..self.track_count() {
+            let get = |key: &str| self.property(&format!("track-list/{i}/{key}"));
+            if get("type") != "video" || get("albumart") == "yes" {
+                continue;
+            }
+            video.get_or_insert(i);
+            if get("default") == "yes" {
+                video = Some(i);
+                break;
+            }
+        }
+        let Some(i) = video else {
+            return Ok(());
+        };
+        // mpv expresses demux-rotation in clockwise degrees. Transpose also
+        // swaps the dimensions and pixel aspect ratio before scaling.
+        let degrees = self
+            .property(&format!("track-list/{i}/demux-rotation"))
+            .parse::<i32>()
+            .unwrap_or(0)
+            .rem_euclid(360);
+        let filter = match degrees {
+            0 => return Ok(()),
+            90 => "lavfi=[transpose=clock]",
+            180 => "lavfi=[hflip,vflip]",
+            270 => "lavfi=[transpose=cclock]",
+            other => &format!(
+                "lavfi=[rotate={other}*PI/180:ow=rotw({other}*PI/180):oh=roth({other}*PI/180)]"
+            ),
+        };
+        self.set(c"file-local-options/vf", filter)
+    }
+
     fn tracks(&self, state: &mut Playback, headers: &crate::library::TrackHeaders) {
         let mut channels = Vec::new();
         state.audio.clear();
         state.subtitles.clear();
         state.positioned_subtitles = false;
         state.audio_only = true;
-        let count = self
-            .property("track-list/count")
-            .parse::<usize>()
-            .unwrap_or(0)
-            .min(512);
-        for i in 0..count {
+        for i in 0..self.track_count() {
             let get = |k: &str| self.property(&format!("track-list/{i}/{k}"));
             let kind = get("type");
             let list = match kind.as_str() {
@@ -674,6 +727,15 @@ impl Client {
                             }
                             _ => {}
                         }
+                    }
+                    25 if !event.data.is_null() => {
+                        // MPV_EVENT_HOOK. Copy the id before polling again,
+                        // and always release the hook, even on filter errors.
+                        let id = unsafe { (*event.data.cast::<Hook>()).id };
+                        let result = self.orient_video();
+                        self.api
+                            .check(unsafe { (self.api.hook_continue)(self.handle, id) })?;
+                        result?;
                     }
                     8 => {
                         loaded = true;
@@ -1024,6 +1086,81 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("Timed out waiting for {name}, last playback state {last:?}");
+    }
+
+    #[test]
+    #[ignore = "requires libmpv and ffmpeg"]
+    fn rotates_video_before_rendering_the_first_paused_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        assert!(Tool::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i",
+                "color=red:size=320x180:rate=12,drawbox=x=160:y=0:w=160:h=180:color=blue:t=fill",
+                "-t", "1", "-c:v", "mpeg4"])
+            .arg(&source)
+            .status().unwrap().success());
+
+        // FFmpeg's matrix angles are counterclockwise. A clockwise quarter
+        // turn puts the red left half at the top and the blue half below.
+        for angle in [-90, 90, 180, 0] {
+            let path = dir.path().join(format!("rotated-{angle}.mp4"));
+            assert!(
+                Tool::new("ffmpeg")
+                    .args(["-v", "error", "-display_rotation", &angle.to_string(), "-i"])
+                    .arg(&source)
+                    .args(["-c", "copy"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let session = Session::start(Options {
+                path,
+                paused: true,
+                start_ms: 0,
+                volume: 0,
+                muted: true,
+                width: 320,
+                height: 240,
+                audio_languages: String::new(),
+                subtitle_languages: String::new(),
+                subtitles: false,
+                silent: true,
+            })
+            .unwrap();
+            let check = |w, h| {
+                wait(&session, &format!("rotation {angle} at {w}x{h}"), |u| {
+                    let Some(f) = &u.frame else {
+                        return false;
+                    };
+                    if f.width != w || f.height != h {
+                        return false;
+                    }
+                    let color = |x, y| {
+                        let i = ((y * w + x) * 4) as usize;
+                        (f.bgra[i + 2] > 220, f.bgra[i] > 220)
+                    };
+                    let red = (true, false);
+                    let blue = (false, true);
+                    let black = (false, false);
+                    let halves = if angle == -90 || angle == 0 {
+                        (red, blue)
+                    } else {
+                        (blue, red)
+                    };
+                    if angle == -90 || angle == 90 {
+                        color(8, h / 2) == black
+                            && (color(w / 2, h / 4), color(w / 2, 3 * h / 4)) == halves
+                    } else {
+                        color(w / 2, 8) == black
+                            && (color(w / 4, h / 2), color(3 * w / 4, h / 2)) == halves
+                    }
+                });
+            };
+            check(320, 240);
+            session.resize(240, 320);
+            check(240, 320);
+        }
     }
 
     // Uses a generated MKV and a null audio output. Run with --ignored --exact

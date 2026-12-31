@@ -577,6 +577,11 @@ impl Shell {
                 "f" if self.page == Page::Rooms && self.rooms.read(cx).guest_title().is_some() => {
                     self.rooms.update(cx, |r, cx| r.guest_search(window, cx));
                 }
+                "f" if self.page == Page::Camera && !self.camera.viewing() => self
+                    .camera_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx),
                 "f" => self.navigate(Page::Browse(BrowsePage::Search), window, cx),
                 "o" => self.prompt_file(window, cx),
                 _ => return,

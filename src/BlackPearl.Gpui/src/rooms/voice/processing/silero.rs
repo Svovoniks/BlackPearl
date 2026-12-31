@@ -1,14 +1,39 @@
 //! Silero VAD 6. The detector before gain learns the microphone level and
 //! guides noise removal. The second detector hears the actual cleaned audio
 //! and decides when to send the queued 300 ms of Opus pre-roll.
-mod ort;
 use super::super::Block;
 use super::{Filter, power};
-use ort::Session;
+use crate::onnx::{Session, Tensor};
 
 const CONTEXT: usize = 64;
 const CHUNK: usize = 512;
 const STATE: usize = 2 * 128;
+
+fn infer(
+    engine: &mut Session,
+    samples: &mut [f32; CONTEXT + CHUNK],
+    state: &mut [f32; STATE],
+) -> Option<f32> {
+    let mut probability = [0.];
+    let mut next = [0.; STATE];
+    engine.run(
+        [
+            Tensor::Floats(c"input", samples, &[1, (CONTEXT + CHUNK) as i64]),
+            Tensor::Floats(c"state", state, &[2, 1, 128]),
+            Tensor::Integers(c"sr", &mut [16000], &[]),
+        ],
+        [
+            Tensor::Floats(c"output", &mut probability, &[1, 1]),
+            Tensor::Floats(c"stateN", &mut next, &[2, 1, 128]),
+        ],
+    )?;
+    let score = probability[0];
+    if !score.is_finite() || next.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    *state = next;
+    Some(score.clamp(0., 1.))
+}
 
 struct Channel {
     low: Filter,
@@ -45,7 +70,7 @@ impl Channel {
             self.samples[CONTEXT + self.filled] = sample;
             self.filled += 1;
             if self.filled == CHUNK {
-                self.probability = engine.infer(&mut self.samples, &mut self.state)?;
+                self.probability = infer(engine, &mut self.samples, &mut self.state)?;
                 self.samples.copy_within(CHUNK.., 0);
                 self.filled = 0;
                 changed = true;
@@ -117,7 +142,9 @@ pub(super) struct Speech {
 }
 impl Speech {
     pub fn open(clean: bool) -> Option<Box<Self>> {
-        let mut engine = Session::open()?;
+        let exe = std::env::current_exe().ok()?;
+        let model = std::fs::read(exe.parent()?.join("Models/silero_vad.onnx")).ok()?;
+        let mut engine = Session::open(&model)?;
         let mut settled = Channel::new();
         for _ in 0..100 {
             settled.write(&mut engine, &[0.; super::super::BLOCK])?;

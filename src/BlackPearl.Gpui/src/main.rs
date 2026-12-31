@@ -10,6 +10,7 @@ mod interop;
 mod library;
 mod lookup;
 mod media_tools;
+mod onnx;
 mod phone;
 mod player;
 mod profile;
@@ -336,7 +337,7 @@ fn run(mut options: Options) -> Result<()> {
         theme::initialize_fonts(cx);
         #[cfg(any(windows, target_os = "linux"))]
         theme::initialize_motion(cx);
-        input::bind_keys(cx);
+        input::bind_keys(&options.data, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(850.)), cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

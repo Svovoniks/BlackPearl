@@ -181,6 +181,11 @@ mod tests {
             .unwrap()
             .unwrap();
         for window in [&mut first, &mut second] {
+            // A new sender can itself become the owner if it runs before
+            // the successor's first poll. Finish the takeover before testing
+            // delivery to an existing window, including owner-file replacement.
+            assert_eq!(window.receive().expect("claim the profile inbox"), None);
+            assert!(window.inbox.is_some());
             let path = clip.clone();
             let dir = root.path().to_path_buf();
             let sender = std::thread::spawn(move || {

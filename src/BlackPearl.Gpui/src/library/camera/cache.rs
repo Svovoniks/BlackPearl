@@ -169,7 +169,7 @@ impl Cache {
     }
 }
 
-fn is_directory(path: &Path) -> bool {
+pub(super) fn is_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !link(&m))
 }
 

@@ -181,6 +181,7 @@ impl Settings {
         );
         self.save("exclusions", serde_json::to_string(&paths)?, cx)?;
         self.folders.skipped = paths;
+        self.refresh_camera_search(true, cx);
         Ok(())
     }
     fn add_paths(
@@ -687,14 +688,17 @@ impl Settings {
                     ),
             );
         }
-        col().child(head).child(
-            self.card()
-                .p_0()
-                .flex_row()
-                .flex_wrap()
-                .child(left)
-                .child(right),
-        )
+        col()
+            .child(head)
+            .child(
+                self.card()
+                    .p_0()
+                    .flex_row()
+                    .flex_wrap()
+                    .child(left)
+                    .child(right),
+            )
+            .child(self.camera_search_card(cx))
     }
 }
 

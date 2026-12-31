@@ -118,6 +118,39 @@ Run `python3 scripts/prepare-gpui-language.py linux <media-folder>` or use `wind
 
 Run the preparation command a second time with `--voice` to stage the pinned WebRTC echo canceller, Silero speech model and ONNX Runtime. The packagers also recognize `rnnoise.dll` and `deepfilter.dll` on Windows, or `librnnoise.so` and `libdeepfilter.so` on Linux. Build the desktop project's pinned RNNoise 0.2 sources with `src/native/rnnoise/build.cmd` on Windows or the upstream shared-library build on Linux. For DeepFilterNet use `cargo build --release --locked --manifest-path src/native/deepfilter/Cargo.toml`. Copy the resulting libraries into the media folder before packaging. The app uses portable processing if the native filters are unavailable.
 
+### My Camera viewer and keyboard shortcuts
+
+Open a photo or video in My Camera. Under **Scroll**, choose **Zoom** (default) to zoom around the pointer or **Browse** to step through photos and videos in grid order. The viewer remembers this choice. In either mode, pinch to zoom, double-click to zoom or fit, and drag to pan. Use **+**, **−**, **0** (fit), **1** (one display pixel per decoded photo pixel, or 100% on video), **F** (fullscreen) and **←** or **→** to step. The viewer decodes previews up to 3840 × 2160.
+
+Open **Info** (**I**) to inspect the original file, copy its path or show it in the file manager. The panel reads photo EXIF and video metadata locally on demand. Fields depend on what the file contains.
+
+For a video, press **Space** to pause or resume, drag the timeline, use **↑** or **↓** to seek ten seconds, or press **M** to toggle sound. Choose **Slideshow** from either viewer or press **Space** on a photo. Slideshows keep their simpler controls and start videos from the beginning.
+
+All text fields use the same editing shortcuts. On KDE Plasma, BlackPearl follows changes to the standard shortcuts for clipboard actions, selection, undo and redo, word movement and deletion, line navigation, and Clear. **Ctrl+U** clears the field on KDE and deletes to the start elsewhere. **Ctrl+K** deletes to the end. Masked fields keep no undo history.
+
+On Linux, you can add fallback shortcuts to `shortcuts.conf` in the BlackPearl data directory. For example, to clear a field with **Alt+Backspace**, use the following lines. Explicit KDE shortcuts take priority, including shortcuts you have disabled. Changes apply while the app is open.
+
+```ini
+[Shortcuts]
+Clear=Alt+Backspace
+```
+
+### Optional My Camera search
+
+The desktop downloads [CLIP ViT-B/32 vision weights](https://huggingface.co/Xenova/clip-vit-base-patch32) (MIT) and the [multilingual Sentence Transformers text encoder](https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1) (Apache 2.0) only when requested in Settings. The 228 MB download is verified against pinned hashes. The app uses the ONNX Runtime staged for voice processing. For a development build, place that runtime beside the executable.
+
+The weights and SQLite index live under `camera-search-v1` in the profile. The index stores camera IDs, sample times and embeddings separately from the movie library. Existing downloads work offline. On refresh the app converts version 3 and 4 indexes in one transaction, retaining each timestamp and all five CLIP views. Older two-model installs keep their unused files until **Remove model** clears them.
+
+Filename search matches whole words while typing and preserves literal searches for camera IDs, numbers and extensions. If no filename matches, My Camera offers up to three English or Russian completions for a final word of three or more letters. It prioritizes common photo subjects, then dictionary frequency. The highlighted completion drives filename and description search immediately. Press **Tab** in the search box to accept the highlighted completion, or click any suggestion. **Shift+Tab** still moves focus backward. A spelling correction under **Did you mean** leaves the original search in place until you accept it. The dictionaries are bundled independently of the optional model. Rebuild them with `python3 scripts/camera-search/spelling.py` from the repository root.
+
+The **Min. confidence** picker saves a single percentage in the camera preferences. It filters visual matches across all languages and subjects, including video scenes. Filename results bypass this filter. The text query blends the literal description (40%) and a photo prompt (60%), then subtracts a generic description. The score for each frame blends the combined whole and center view (40%) with the best of that view and the four quadrants (60%). The highest-scoring frame represents a video. A logistic fit on labelled examples estimates confidence using the score, the gap to the best file, the gallery’s lower quartile and the query’s projection onto the generic description. The penalty for trailing the top result fades when the lower quartile approaches zero, so a standout file is less likely to hide other good matches in a similar album. The estimate is approximate and can change with the gallery. Short people queries still expand to contrasting descriptions. No term supplies its own cutoff. Changing the minimum only filters the ranking, so it never requires another model download or reindex.
+
+The regular test suite runs without downloading model files. To exercise the pinned models, stage the runtime beside the test binary and set `BLACKPEARL_TEST_CAMERA_MODEL` to a scratch profile. Run `cargo test --locked download_camera_model -- --ignored` once or use Settings in that profile. Set `BLACKPEARL_TEST_CAMERA_IMAGES` to the sample album and run `cargo test --locked camera_scores -- --ignored` to test retrieval, timestamps and index reuse.
+
+For a labelled benchmark, use [the offline replay script](../../scripts/camera-search/benchmark.py) with a fixture containing `cases.json` and one directory per album under `corpus`. Supply a results file to score an existing run or add `--profile <scratch-model-profile> --binary <unit-test-executable>` to create new results. Use `--final` to score the separate `final.json` fixture. Set `BLACKPEARL_BENCHMARK_MODE` to a whole percentage from 1 to 100 for a particular cutoff. The aliases `balanced` and `broad` select 25% and 15% respectively. The [pooled runner](../../scripts/camera-search/pooled.py) repeats positive description tests with all four albums combined.
+
+The sample album uses the scikit-image 0.24 data files `astronaut.png`, `brick.png`, `camera.png`, `chelsea.png`, `clock_motion.png`, `coffee.png`, `coins.png`, `grass.png`, `gravel.png`, `horse.png`, `hubble_deep_field.jpg`, `moon.png`, `motorcycle_left.png`, `page.png`, `retina.jpg` and `rocket.jpg`, plus PyTorch Hub’s `dog.jpg` and Wikimedia Commons’ `RaindropsOnWindow.jpg` saved as `rain.jpg`. Include a 12-second, 640×360 video with four seconds each of the coffee, rain and dog images in that order. Keep the album and model files outside the repository.
+
 ## Installers and diagnostics
 
 The separate preview installer builders use the version from `Directory.Build.props`. Use `scripts/installer-gpui-windows.ps1 -MediaDirectory <media-folder> -Compiler <path-to-ISCC.exe>` with Inno Setup 7, or `bash scripts/installer-gpui-linux.sh <executable> <media-folder>`. The install paths are `%LOCALAPPDATA%\Programs\BlackPearl-GPUI` and `~/.local/opt/BlackPearl-GPUI`. The Linux installer accepts `--no-launch`. The installed release build checks for matching GPUI installers, prompts before installation and verifies the published file size and SHA-256. Development, portable and custom-profile launches leave updates disabled. These preview installations have a separate update channel from the stable desktop.
