@@ -75,6 +75,7 @@ pub struct Shell {
     welcome_scroll: ScrollHandle,
     music: bool,
     camera: camera::Camera,
+    camera_input: Entity<crate::input::TextInput>,
     library_status: String,
     browse: Entity<Browse>,
     queues: Entity<Queues>,
@@ -246,6 +247,7 @@ impl Shell {
         .detach();
         let mut shell = Self {
             camera: camera::Camera::new(&library),
+            camera_input: Self::camera_input(theme, window, cx),
             library,
             theme,
             focus,
@@ -347,7 +349,11 @@ impl Shell {
         }
         window.focus(&self.focus, cx);
         match to {
-            Page::Camera => self.load_camera(cx),
+            Page::Camera => {
+                self.settings
+                    .update(cx, |s, cx| s.refresh_camera_search(false, cx));
+                self.load_camera(cx);
+            }
             Page::Browse(page) => self.browse.update(cx, |b, cx| b.navigate(page, window, cx)),
             Page::Queues => self.queues.update(cx, |q, cx| q.refresh(cx)),
             Page::Player => self.player.update(cx, |p, cx| p.focus(window, cx)),
@@ -442,6 +448,7 @@ impl Shell {
                 let t = palette(&self.library);
                 self.theme = t;
                 self.rail.set_theme(t);
+                self.camera_input.update(cx, |i, cx| i.set_theme(t, cx));
                 self.acquisition.update(cx, |a, cx| a.set_theme(t, cx));
                 self.browse.update(cx, |b, cx| b.set_theme(t, cx));
                 self.queues.update(cx, |q, cx| q.set_theme(t, cx));
@@ -451,7 +458,12 @@ impl Shell {
                 self.lookup.update(cx, |l, cx| l.set_theme(t, cx));
             }
             SettingsEvent::Status(s) => self.status = s.clone(),
-            SettingsEvent::CameraFoldersChanged => self.camera_folders_changed(window, cx),
+            SettingsEvent::CameraSearchChanged => self.camera_model_changed(cx),
+            SettingsEvent::CameraFoldersChanged => {
+                self.settings
+                    .update(cx, |s, cx| s.refresh_camera_search(true, cx));
+                self.camera_folders_changed(window, cx);
+            }
             SettingsEvent::Rescan => {
                 self.folder_watch.settings_changed();
                 self.rescan(window, cx);

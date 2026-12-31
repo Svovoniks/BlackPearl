@@ -5,6 +5,7 @@ use scan::Plan;
 use std::fs;
 
 mod cache;
+pub(crate) mod search;
 pub(super) use cache::Cache;
 pub(crate) use cache::Warm;
 
@@ -53,6 +54,8 @@ pub struct Entry {
     pub kind: Kind,
     pub modified: i64,
     pub id: String,
+    // Only present for video results from a description search.
+    pub match_ms: Option<i64>,
 }
 
 fn file_kind(path: &Path) -> Option<Kind> {
@@ -60,6 +63,11 @@ fn file_kind(path: &Path) -> Option<Kind> {
     if ext == "ts" && names::transport_stream(path) == Some(false) {
         return None;
     }
+    extension_kind(path)
+}
+
+fn extension_kind(path: &Path) -> Option<Kind> {
+    let ext = names::extension(path);
     if names::video(path) || matches!(ext.as_str(), "mts" | "3gp" | "3g2") {
         Some(Kind::Video)
     } else if matches!(
@@ -99,6 +107,7 @@ impl Entry {
             kind,
             modified,
             id,
+            match_ms: None,
         }
     }
 
@@ -161,7 +170,7 @@ impl Entry {
     pub fn picture(&self, library: &Library, full: bool) -> Result<Vec<u8>> {
         // The TV reads compressed JPEGs over the network.
         if full {
-            return self.render(true, &["-q:v", "2", "-c:v", "mjpeg"]);
+            return self.render(true, 0., &["-q:v", "2", "-c:v", "mjpeg"]);
         }
         let photo = self.grid_thumbnail(library)?;
         let mut bytes = Vec::new();
@@ -180,7 +189,7 @@ impl Entry {
         if let Some(photo) = self.thumbnail() {
             return Ok(photo.into_rgba8());
         }
-        let mut pixels = self.frame(false)?;
+        let mut pixels = self.frame(false, 0.)?;
         swap_red_blue(&mut pixels);
         Ok(pixels)
     }
@@ -248,19 +257,33 @@ impl Entry {
         Some(photo)
     }
 
+    pub fn preview_key(&self) -> std::borrow::Cow<'_, str> {
+        match self.match_ms {
+            Some(ms) => format!("{}-{ms}", self.id).into(),
+            None => self.id.as_str().into(),
+        }
+    }
+
     /// GPUI uses BGRA. Avoid a lossy JPEG round trip.
     pub fn desktop_picture(&self, library: &Library, full: bool) -> Result<image::RgbaImage> {
         if full {
-            return self.frame(true);
+            return self.frame(true, 0.);
         }
         self.validate(library)?;
+        if let Some(ms) = self.match_ms {
+            return self.frame(false, ms as f64 / 1000.);
+        }
         let mut pixels = self.grid_thumbnail(library)?;
         swap_red_blue(&mut pixels);
         Ok(pixels)
     }
 
-    fn frame(&self, full: bool) -> Result<image::RgbaImage> {
-        let mut data = self.render(full, &["-c:v", "targa", "-rle", "0", "-pix_fmt", "bgra"])?;
+    fn frame(&self, full: bool, seconds: f64) -> Result<image::RgbaImage> {
+        let mut data = self.render(
+            full,
+            seconds,
+            &["-c:v", "targa", "-rle", "0", "-pix_fmt", "bgra"],
+        )?;
         // FFmpeg's uncompressed, top-left TGA carries the scaled frame size
         // in its 18-byte header. Only accept this exact output format.
         let header = data.get(..18).context("Missing frame header")?;
@@ -279,14 +302,18 @@ impl Entry {
         image::RgbaImage::from_raw(width, height, data).context("Incomplete frame")
     }
 
-    fn render(&self, full: bool, encoding: &[&str]) -> Result<Vec<u8>> {
+    fn render(&self, full: bool, seconds: f64, encoding: &[&str]) -> Result<Vec<u8>> {
         ensure!(self.kind != Kind::Folder, "Choose a file");
         let (w, h) = if full {
             (3840, 2160)
         } else {
             (THUMB_WIDTH, THUMB_HEIGHT)
         };
-        let output = crate::media_tools::command("ffmpeg")
+        let mut command = crate::media_tools::command("ffmpeg");
+        if seconds > 0. {
+            command.args(["-ss", &format!("{seconds:.3}")]);
+        }
+        let output = command
             .args([
                 "-nostdin",
                 "-v",
@@ -322,7 +349,7 @@ impl Entry {
 }
 
 fn swap_red_blue(pixels: &mut image::RgbaImage) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 }

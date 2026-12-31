@@ -1,3 +1,5 @@
+mod info;
+mod single;
 use super::*;
 use crate::player::{
     ControlHover, HIDE_CONTROLS, HIDE_CURSOR,
@@ -59,7 +61,7 @@ impl Preloads {
             })
             .collect::<Vec<_>>();
         self.items
-            .retain(|id, _| nearby.iter().any(|e| &e.id == id));
+            .retain(|id, _| nearby.iter().any(|e| e.preview_key().as_ref() == id));
         if current.kind == Kind::Photo
             && let Some(frame) = frame
         {
@@ -73,7 +75,7 @@ impl Preloads {
         }
         for entry in nearby {
             self.items
-                .entry(entry.id.clone())
+                .entry(entry.preview_key().into_owned())
                 .or_insert_with(|| load(entry));
         }
     }
@@ -103,7 +105,7 @@ fn load_slide(
             let session = Session::start(Options {
                 path: entry.path,
                 paused: true,
-                start_ms: 0,
+                start_ms: entry.match_ms.unwrap_or(0),
                 volume: 0,
                 muted: true,
                 width: size.0,
@@ -170,10 +172,11 @@ struct Advance {
 }
 
 pub(super) struct Viewer {
-    files: Arc<[Entry]>,
+    pub(super) files: Arc<[Entry]>,
     order: Vec<usize>,
     at: usize,
     show: bool,
+    single: single::Single,
     paused: bool,
     muted: bool,
     frame: Preview,
@@ -204,7 +207,7 @@ impl Viewer {
         if let Some(start) = order.iter().position(|&i| files[i].id == selected.id) {
             order.rotate_left(start);
         } else {
-            // The photo disappeared during the scan. Keep its displayed frame.
+            // The file disappeared during the scan. Keep its displayed frame.
             order.insert(0, files.len());
             files.push(selected.clone());
         }
@@ -212,6 +215,8 @@ impl Viewer {
         self.order = order;
         self.at = 0;
         self.show = true;
+        self.single = single::Single::default();
+        self.sample = Instant::now();
         self.elapsed = Duration::ZERO;
         self.reveal();
     }
@@ -234,7 +239,7 @@ impl Viewer {
         let job = self
             .preloads
             .items
-            .remove(&entry.id)
+            .remove(entry.preview_key().as_ref())
             .unwrap_or_else(|| load_slide(&entry, db, output_size(w), Priority::High, cx));
         let db = db.clone();
         cx.background_executor()
@@ -301,8 +306,8 @@ impl Viewer {
     fn defer_advance(&mut self) {
         // Reuse the decode on resume, but pass through the file check again.
         if let Some(next) = self.advance.take() {
-            let id = &self.files[self.order[next.at]].id;
-            self.preloads.items.insert(id.clone(), next.load);
+            let key = self.files[self.order[next.at]].preview_key();
+            self.preloads.items.insert(key.into_owned(), next.load);
         }
     }
 
@@ -354,6 +359,11 @@ impl Viewer {
                 if let Some(state) = &changes.state
                     && state.ready
                 {
+                    if self.duration != state.duration
+                        || (!self.seeking && self.position != state.position && !state.ended)
+                    {
+                        cx.notify();
+                    }
                     self.duration = state.duration;
                     if !self.seeking {
                         // The last frame starts just before the actual end of the clip.
@@ -378,6 +388,9 @@ impl Viewer {
                 }
             }
         }
+        if !self.show {
+            return false;
+        }
         if (self.ready.is_some() || self.ended) && !self.paused {
             self.elapsed += self.sample.elapsed();
         }
@@ -396,7 +409,7 @@ impl Viewer {
             cx.notify();
         }
         self.sample = Instant::now();
-        if !self.show || self.paused {
+        if self.paused {
             return false;
         }
         if self.ended {
@@ -448,6 +461,7 @@ impl Shell {
             order,
             at,
             show: selected.is_none(),
+            single: single::Single::default(),
             paused: false,
             muted: c.prefs.muted,
             frame: None,
@@ -474,7 +488,7 @@ impl Shell {
         self.camera_show(w, cx);
     }
 
-    fn camera_show(&mut self, w: &Window, cx: &mut Context<Self>) {
+    pub(super) fn camera_show(&mut self, w: &Window, cx: &mut Context<Self>) {
         let c = &mut self.camera;
         let Some(v) = c.viewer.as_mut() else {
             return;
@@ -485,12 +499,13 @@ impl Shell {
         let cached = v
             .preloads
             .items
-            .get(&v.files[v.order[v.at]].id)
+            .get(v.files[v.order[v.at]].preview_key().as_ref())
             .is_some_and(Task::is_ready);
         let open = v.load(v.at, &self.library, w, cx);
         v.reset_slide(v.at, false, cx);
         c.slide += 1;
         v.revision = c.slide;
+        v.reset_single(&self.library, cx);
         let rev = v.revision;
         // Replacing this task stops waiting for skipped slides on rapid key presses.
         v.playback = Some(cx.spawn_in(w, async move |this, cx| {
@@ -564,6 +579,8 @@ impl Shell {
         };
         v.reveal();
         v.at = (v.at as isize + dir).rem_euclid(v.order.len() as isize) as usize;
+        // Switching file types can remove the focused playback or zoom button.
+        w.focus(&self.focus, cx);
         self.camera_show(w, cx);
     }
 
@@ -572,11 +589,12 @@ impl Shell {
             return;
         };
         v.reveal();
-        if v.ended && !v.show {
+        if v.ended && !v.show && v.duration > 0 {
+            v.paused = false;
+            v.seek(0);
+        } else if v.ended && !v.show {
             self.camera_show(w, cx);
-            return;
-        }
-        if !v.show && v.files[v.order[v.at]].kind == Kind::Photo {
+        } else if !v.show && !v.is_video() {
             self.camera_slideshow(w, cx);
         } else {
             v.paused = !v.paused;
@@ -606,7 +624,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.camera.menu.is_some() {
-            return self.camera_menu_key(key, cx);
+            return self.camera_menu_key(key, w, cx);
+        }
+        if self.single_key(key, w, cx) {
+            return true;
         }
         if !self.camera.viewing() || key.modifiers.modified() {
             return false;
@@ -636,6 +657,9 @@ impl Shell {
     }
 
     pub(super) fn camera_viewer(&self, v: &Viewer, w: &Window, cx: &Context<Self>) -> Div {
+        if !v.show {
+            return self.single_viewer(v, w, cx);
+        }
         let t = Theme::new("", false);
         let entry = &v.files[v.order[v.at]];
         let size = output_size(w);
@@ -721,7 +745,7 @@ impl Shell {
         if !v.visible && !v.paused && !v.error {
             return page;
         }
-        let playing = !v.paused && (v.show || entry.kind == Kind::Video);
+        let playing = !v.paused;
         let timeline = v.video.is_some() && v.duration > 0;
         if timeline {
             let ratio = (v.position as f32 / v.duration as f32).clamp(0., 1.);
@@ -809,17 +833,7 @@ impl Shell {
             .child(
                 button("viewer-toggle", t)
                     .child(icon(if playing { 0xe769 } else { 0xe768 }, 16., white()))
-                    .child(if self.camera.preparing.is_some() {
-                        "Loading…"
-                    } else if playing {
-                        "Pause"
-                    } else if v.ended && !v.show {
-                        "Replay"
-                    } else if !v.show && entry.kind == Kind::Photo {
-                        "Slideshow"
-                    } else {
-                        "Play"
-                    })
+                    .child(if playing { "Pause" } else { "Play" })
                     .on_click(cx.listener(|s, _, w, cx| s.camera_toggle(w, cx))),
             )
             .child(
@@ -869,6 +883,7 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(i, kind)| Entry {
+            match_ms: None,
             path: PathBuf::new(),
             name: String::new(),
             kind,
@@ -912,9 +927,32 @@ mod tests {
     }
 
     #[test]
+    fn slideshow_does_not_reuse_a_decoder_opened_at_a_search_match() {
+        let mut files = [Kind::Photo, Kind::Video].map(|kind| Entry {
+            id: format!("{kind:?}"),
+            name: String::new(),
+            kind,
+            path: PathBuf::new(),
+            modified: 0,
+            match_ms: (kind == Kind::Video).then_some(4500),
+        });
+        let mut cache = Preloads::default();
+        let mut started = Vec::new();
+        for time in [Some(4500), None, None] {
+            files[1].match_ms = time;
+            cache.prepare(&files, &[0, 1], 0, &None, |e| {
+                started.push(e.match_ms);
+                Task::ready(None)
+            });
+        }
+        assert_eq!(started, [Some(4500), None]);
+    }
+
+    #[test]
     fn only_the_nearest_video_reserves_a_decoder_and_sliding_replenishes_it() {
         let files = (0..6)
             .map(|i| Entry {
+                match_ms: None,
                 path: PathBuf::new(),
                 name: String::new(),
                 kind: if i == 3 { Kind::Photo } else { Kind::Video },
