@@ -478,7 +478,7 @@ impl Settings {
         let mut list = col().p(px(8.)).min_h(px(136.)).flex_grow(1.);
         if folders.rows.is_empty() {
             list = list.justify_center().child(
-                self.hint("No folders yet. Add a folder to discover your videos.")
+                self.hint("No folders yet.")
                     .text_center()
                     .text_size(px(14.))
                     .line_height(px(21.))

@@ -587,12 +587,9 @@ impl Rooms {
         let width = self.guest.width;
         let main = match self.page.as_ref() {
             None => text("Loading library…", 14., t.muted).into_any_element(),
-            Some(p) if p.entries.is_empty() => text(
-                "No matching titles. Try another search or category.",
-                14.,
-                t.muted,
-            )
-            .into_any_element(),
+            Some(p) if p.entries.is_empty() => {
+                text("No matching titles.", 14., t.muted).into_any_element()
+            }
             Some(page) if let Some(c) = self.guest.detail.and_then(|i| page.entries.get(i)) => {
                 self.guest_details(c, cx)
             }

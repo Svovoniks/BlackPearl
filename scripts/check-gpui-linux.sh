@@ -75,15 +75,18 @@ for GPUI_X11_SCALE_FACTOR in 1 1.25 1.5 1.75; do
     launch
     focus_app
     capture welcome
-    move 596 536; capture hover
+    move 596 518; capture hover
     xdotool mousedown 1; capture pressed
     xdotool mouseup 1; sleep 0.35; capture folders
     click 74 92; capture home
     click 74 134; xdotool type Moon; capture search
     click 74 176; capture library
-    click 741 566; capture invitation
+    click 741 540; capture invitation
     xdotool key Escape; sleep 0.35
     click 74 232; capture queues
+    # Open the card while its hover animation is still running.
+    click 335 205; capture create-queue
+    xdotool key Escape; sleep 0.35
     click 74 271; capture rooms
     click 32 32; capture folded
     move 64 316; xdotool mousedown 1; move 64 134; sleep 0.25
@@ -117,7 +120,7 @@ assert not rows.execute("select value from settings where key='gpui-follow-deskt
 rules = json.loads(rows.execute("select value from settings where key='subtitleLanguageRules'").fetchone()[0])
 assert rules == [dict(audioLanguage=code, languages=[]) for code in ('en', 'fr')], rules
 screens = list(root.glob('*.png'))
-assert len(screens)==19
+assert len(screens)==20
 events = [json.loads(line) for line in (root / 'logs' / 'diagnostics.jsonl').read_text().splitlines()]
 assert any(e["kind"] == "app.ready" for e in events)
 assert all(str(root) not in json.dumps(e) for e in events)
@@ -149,9 +152,39 @@ brand_right = max(x for y in range(round(12*scale), round(42*scale))
                   for x in range(round(90*scale), round(211*scale))
                   if min(rgb[3*(width*y+x):3*(width*y+x+1)]) > 155)
 assert brand_right < round(197*scale), (screen, brand_right)
+# Below the icon, each empty state has just the heading and the action labels.
+# Count painted lines at a common scale. The button rim peaks at 107 in
+# grayscale and the former muted text reaches 163.
+for name in ('welcome', 'library', 'rooms', 'queues'):
+    gray = subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/(name+'.png')),
+        '-vf','scale=1280:850,format=gray','-f','rawvideo','-'])
+    def ink(y):
+        return max(gray[y*1280+240:y*1280+1050]) > 130
+    if name in ('rooms', 'queues'):
+        assert not any(ink(y) for y in range(52, 86)), (name, scale, 'extra introduction')
+    if name != 'queues':
+        rows = [y for y in range(420, 600) if ink(y)]
+        lines = 1 + sum(b - a > 5 for a, b in zip(rows, rows[1:]))
+        assert lines == 2, (name, scale, rows)
+assert (root/'queues.png').read_bytes() != (root/'create-queue.png').read_bytes()
 assert len({(root/(name+'.png')).read_bytes() for name in ('library','invitation','rooms')})==3
 assert len({(root / (state+'.png')).read_bytes() for state in ['welcome','hover','pressed']})==3
 assert len({hashlib.sha256(p.read_bytes()).digest() for p in screens}) >= 15, 'Some pages did not change'
+PY
+    # The live room fixture shows "Borrowed Light". A truncated title used
+    # to inherit a 20 DIP line height that clipped the bottom of the g.
+    data="$GPUI_CHECK_DIR/room-$GPUI_X11_SCALE_FACTOR"
+    mkdir "$data"
+    BLACKPEARL_GPUI_GUEST_FIXTURE=1 BLACKPEARL_GPUI_FOLLOW_FIXTURE=rate launch
+    focus_app
+    click 74 271; capture live
+    launch -Stop
+    python3 - "$data/live.png" <<'PY'
+import subprocess, sys
+gray = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', sys.argv[1],
+    '-vf', 'scale=1280:850,format=gray,crop=300:48:410:166', '-f', 'rawvideo', '-'])
+rows = [i // 300 for i, pixel in enumerate(gray) if pixel > 190]
+assert rows and max(rows) - min(rows) + 1 >= 24, (sys.argv[1], 'clipped room title')
 PY
 done
 

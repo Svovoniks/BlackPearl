@@ -474,6 +474,7 @@ impl Shell {
             .flex_wrap()
             .justify_center()
             .gap(px(8.))
+            .mt(px(28.))
             .mb(px(8.));
         for (id, glyph) in [
             ("Add folder", 0xe710),
@@ -505,11 +506,25 @@ impl Shell {
                     })),
             );
         }
-        let stack = div().w_full().min_h_full().py(px(24.)).flex().flex_col().items_center().justify_center()
+        let stack = div()
+            .w_full()
+            .min_h_full()
+            .py(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
             .child(img(self.logo.clone()).size(px(72.)).mb(px(24.)))
-            .child(div().relative().top(px(32.) - display_baseline(window, 36., 46.)).font_family(DISPLAY_FONT).text_size(px(36.)).line_height(px(46.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to BlackPearl"))
-            .child(div().max_w(px(560.)).mt(px(10.)).mb(px(28.)).text_size(px(15.)).line_height(px(21.)).text_color(t.muted).text_center()
-                .child("Add your videos or join a friend. Only whoever plays a video needs its file."))
+            .child(
+                div()
+                    .relative()
+                    .top(px(32.) - display_baseline(window, 36., 46.))
+                    .font_family(DISPLAY_FONT)
+                    .text_size(px(36.))
+                    .line_height(px(46.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Welcome to BlackPearl"),
+            )
             .child(actions);
         div()
             .size_full()

@@ -574,21 +574,10 @@ impl Browse {
             CatalogState::Ready => {}
         }
         let mut page = col().w_full().pr(px(8.)).pb(px(16.));
-        if self.db.items.is_empty() {
-            page = page.child(
-                text("Add a folder to find something to watch.", 14., t.muted)
-                    .line_height(px(21.))
-                    .mb(px(14.)),
-            );
-        }
         if let Some(&i) = self.home.continuing.first() {
             page = page.child(self.hero(i, window, cx));
-        } else {
-            let intro = if self.home.removed {
-                "You removed everything from Continue watching. A title comes back here once you play it."
-            } else {
-                "Your unfinished movies and shows will appear here once you start watching."
-            };
+        } else if self.home.removed {
+            let intro = "You removed everything from Continue watching. A title comes back here once you play it.";
             page = page.child(text(intro, 14., t.muted).line_height(px(21.)).mb(px(22.)));
         }
         if self.home.continuing.len() > 1 {
@@ -646,24 +635,17 @@ impl Browse {
                 );
         }
         page = page.child(self.mystery(window, cx)).child(
-            row()
-                .mb(px(16.))
-                .flex_wrap()
-                .items_end()
-                .child(semibold("Recommended for you", 22., t.ink).line_height(px(29.)))
-                .child(space())
-                .child(text("From your library, not started yet", 12., t.muted).mb(px(3.))),
+            semibold("Recommended for you", 22., t.ink)
+                .line_height(px(29.))
+                .mb(px(16.)),
         );
         if self.home.rows.iter().all(Vec::is_empty) {
-            page = page.child(
-                text(
-                    "Everything here has been started. Try a mystery pick or browse your library.",
-                    14.,
-                    t.muted,
-                )
-                .line_height(px(21.))
-                .mb(px(16.)),
-            );
+            let message = if self.db.items.is_empty() {
+                "Add a folder to find something to watch."
+            } else {
+                "Everything here has been started."
+            };
+            page = page.child(text(message, 14., t.muted).line_height(px(21.)).mb(px(16.)));
         }
         for (n, indices) in self.home.rows.iter().enumerate() {
             let Some(&spot) = indices.first() else {
