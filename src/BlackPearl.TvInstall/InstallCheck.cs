@@ -2,7 +2,7 @@ using BlackPearl.Core;
 using System.Text.Json;
 
 // Exercise the packaged, trimmed helper and Windows vault without touching a
-// real enrollment, fetching an offer, or connecting to any device.
+// real TV profile, fetching an offer, or connecting to any device.
 internal static class InstallCheck
 {
     internal static async Task Run(ITvKeyProtection protection)
@@ -11,6 +11,8 @@ internal static class InstallCheck
         try
         {
             const string id = "0123456789abcdef0123456789abcdef";
+            var old = Path.Combine(temp.FullName, id + ".json");
+            File.WriteAllText(old, "invalid old settings");
             var profiles = new TvProfiles(temp.FullName, protection);
             var settings = new TvLocalSettings("192.168.1.2", "TEST-TV", "test", false);
             profiles.SaveSettings(id, settings, CancellationToken.None);
@@ -23,6 +25,7 @@ internal static class InstallCheck
                 {"op":"info","hostVersion":"1.0.0","id":"../invalid"}
                 {"op":"remove","hostVersion":"1.0.0","id":"{{id}}"}
                 {"op":"info","hostVersion":"1.0.0","id":"{{id}}"}
+                {"op":"update","hostVersion":"1.0.0","id":"{{id}}","address":"192.168.1.2","current":"1.0.0","manual":true}
                 """);
             using var output = new StringWriter();
             var helper = new LocalTv(temp.FullName, protection, input, output);
@@ -46,7 +49,8 @@ internal static class InstallCheck
                 throw new InvalidDataException("TV helper accepted an invalid pairing ID.");
             Expect("""{"ok":true}""");
             Expect("""{"ok":true,"local":false,"automatic":false}""");
-            if (lines.ReadLine() != null || profiles.LocalSettings(id) != null)
+            Expect("""{"ok":false,"error":"Set up local signing for this TV first."}""");
+            if (lines.ReadLine() != null || profiles.LocalSettings(id) != null || File.ReadAllText(old) != "invalid old settings")
                 throw new InvalidDataException("TV helper self-check failed.");
         }
         finally { temp.Delete(true); }

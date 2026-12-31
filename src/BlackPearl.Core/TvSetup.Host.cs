@@ -34,7 +34,7 @@ public sealed partial class PhoneRemoteHost
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException or JsonException)
                 {
-                    lock (gate) tvStatus[id] = "Could not read the local TV enrollment. Check the Windows account and profile.";
+                    lock (gate) tvStatus[id] = "Could not read the saved TV settings. Check the Windows account and profile.";
                 }
             }
             if (!lifetime.IsCancellationRequested) Changed?.Invoke();
@@ -111,9 +111,10 @@ public sealed partial class PhoneRemoteHost
         {
             if (tvAvailable.GetValueOrDefault(id) != version) return;
             installRequests[id] = version;
+            checkRequests.Add(id);
             nextCheck.Remove(id);
         }
-        StatusForTv(id, "Waiting for the TV library to be idle before installing.");
+        StatusForTv(id, "Return to the TV library to install. Older TV apps need 90 seconds without input.");
     }
 
     public async Task<TvDeviceInfo> IdentifyTv(string address, CancellationToken ct)

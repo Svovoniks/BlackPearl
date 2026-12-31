@@ -3,9 +3,10 @@
 //! The setup window keeps one helper alive until it is cancelled or closed.
 use super::*;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
+use zeroize::Zeroizing;
 
 const STOPPED: &str = "Phone access is off or has restarted. Reopen TV setup.";
 const RECONNECT: &str = "Open this paired TV’s app on your home network first.";
@@ -72,8 +73,12 @@ impl TvController {
         };
         if device.local_automatic == Some(false) && device.available.as_deref() == Some(version) {
             device.requested = Some(version.into());
+            device.manual = true;
             device.next = None;
-            device.status = Some("Waiting for the TV library to be idle before installing.".into());
+            device.status = Some(
+                "Return to the TV library to install. Older TV apps need 90 seconds without input."
+                    .into(),
+            );
             self.0.event(PhoneEvent::Changed);
         }
     }
@@ -406,9 +411,13 @@ impl Updates {
                 let mut devices = host.updates.devices.lock().unwrap();
                 let device = devices.entry(tv.id.clone()).or_default();
                 match response {
-                    Ok(info) if info["local"]==true => device.local_automatic=info["automatic"].as_bool(),
-                    Err(_) => device.status=Some("Could not read the local TV enrollment. Check the Windows account and profile.".into()),
-                    _=>(),
+                    Ok(info) if info["local"] == true => {
+                        device.local_automatic = info["automatic"].as_bool();
+                    }
+                    Err(_) => {
+                        device.status = Some("Could not read the saved TV settings. Check the Windows account and profile.".into());
+                    }
+                    _ => (),
                 }
                 host.event(PhoneEvent::Changed);
             }
@@ -465,30 +474,30 @@ impl Update {
         folder: &Path,
         current: &str,
     ) -> Result<(), String> {
-        let (manual, requested, automatic, revision) = {
-            let mut devices = self.host.updates.devices.lock().unwrap();
-            let device = devices.entry(self.id.clone()).or_default();
-            (
-                std::mem::take(&mut device.manual),
-                device.requested.take(),
-                device.local_automatic,
-                device.enrollment_revision,
-            )
-        };
-        // Never fall back to a private installer if a protected profile exists
-        // but is unreadable. Only a missing enrollment selects the older path.
+        let CheckRequest {
+            manual,
+            ref requested,
+            automatic,
+            revision,
+        } = self.request;
         if !fs::try_exists(folder.join(format!("{}.local", self.id)))
             .await
             .map_err(|_| INSTALLER)?
         {
-            if automatic.is_some() {
+            if automatic.is_some() || manual || requested.is_some() {
                 let mut devices = self.host.updates.devices.lock().unwrap();
-                let device = devices.entry(self.id.clone()).or_default();
-                device.local_automatic = None;
-                device.available = None;
-                self.host.event(PhoneEvent::Changed);
+                if let Some(device) = devices.get_mut(&self.id)
+                    && device.enrollment_revision == revision
+                {
+                    device.local_automatic = None;
+                    device.available = None;
+                    device.requested = None;
+                    device.status =
+                        Some("Choose Manage TV to set up local signing on this PC first.".into());
+                    self.host.event(PhoneEvent::Changed);
+                }
             }
-            return self.run(folder, current).await.map_err(String::from);
+            return Ok(());
         }
         let receipt = folder.join(format!("{}.installed", self.id));
         match fs::read_to_string(&receipt).await {
@@ -515,21 +524,14 @@ impl Update {
             return Ok(());
         }
         if !self.same_target(current, revision) {
-            self.defer_manual(current, revision, requested);
+            self.defer_manual(current, revision, requested.clone());
             return Ok(());
         }
         self.status(format!("TV confirmed {current}. Checking for updates…"));
         let mut helper = Helper::start()?;
         timeout(
             LIMIT,
-            self.run_local(
-                &receipt,
-                current,
-                manual,
-                requested,
-                revision,
-                (&mut helper.input, &mut helper.output),
-            ),
+            self.run_local(&receipt, current, (&mut helper.input, &mut helper.output)),
         )
         .await
         .map_err(|_| INSTALLER)?
@@ -593,14 +595,17 @@ impl Update {
         &self,
         receipt: &Path,
         current: &str,
-        manual: bool,
-        requested: Option<String>,
-        revision: u64,
         (input, output): (
             &mut (impl tokio::io::AsyncWrite + Unpin),
             &mut (impl tokio::io::AsyncBufRead + Unpin),
         ),
     ) -> Result<(), String> {
+        let CheckRequest {
+            manual,
+            ref requested,
+            revision,
+            ..
+        } = self.request;
         let request = json!({
             "op": "update", "id": self.id, "address": self.address.to_string(),
             "hostVersion": crate::VERSION, "current": current, "manual": manual, "requested": requested
@@ -623,7 +628,7 @@ impl Update {
                 self.status(format!("Installing {offered} on the TV."));
                 authorized = Some(offered.to_owned());
             } else if !automatic && requested.as_deref() == Some(offered) {
-                deferred = requested;
+                deferred = requested.clone();
             }
             reply = exchange(input, output, &json!({"allow":allowed})).await?;
         }
@@ -669,6 +674,8 @@ impl Update {
 #[cfg(test)]
 mod tests {
     use super::super::tests::target;
+    use std::net::Ipv4Addr;
+    const DEFERRED: &str = "Update deferred until the TV is idle.";
     use super::*;
 
     #[tokio::test]
@@ -735,10 +742,16 @@ mod tests {
             .unwrap()
             .available = Some("1.2.4".into());
         updates.request(id);
+        // A local check can show an offer immediately even on an older
+        // client. It carries no consent to install the offered version.
+        let legacy = json!({"idle":false});
+        let (_, offer) = updates.reserve(id, &legacy).unwrap();
+        assert!(offer.manual && offer.requested.is_none());
         assert_eq!(controller.info(id).available.as_deref(), Some("1.2.4"));
         controller.install(id, "1.2.5");
         assert!(updates.devices.lock().unwrap()[id].requested.is_none());
         controller.install(id, "1.2.4");
+        assert!(updates.reserve(id, &legacy).is_none());
         let requested = updates.devices.lock().unwrap()[id].requested.clone();
         assert_eq!(requested.as_deref(), Some("1.2.4"));
         let consent = |v: &str| check.permits("1.2.3", 1, v, false, requested.as_deref());
@@ -764,8 +777,25 @@ mod tests {
         Ok(())
     }
 
+    enum Attempt {
+        Timeout,
+        LostWhileStaging,
+        LostDuringPrepare,
+        Ready,
+    }
+
+    #[tokio::test]
+    async fn manual_install_can_finish_on_a_non_idle_library_report() -> Result<()> {
+        exercise_install([Attempt::Ready]).await
+    }
+
     #[tokio::test]
     async fn manual_install_retries_after_tv_ready_timeout_without_another_click() -> Result<()> {
+        use Attempt::*;
+        exercise_install([Timeout, LostWhileStaging, LostDuringPrepare, Ready]).await
+    }
+
+    async fn exercise_install(attempts: impl IntoIterator<Item = Attempt>) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut check = target(dir.path())?;
         check.address = Ipv4Addr::LOCALHOST.into();
@@ -791,27 +821,21 @@ mod tests {
             .available = Some("1.2.4".into());
         TvController(check.host.clone()).install(id, "1.2.4");
         let receipt = dir.path().join("tv.installed");
-        enum Attempt {
-            Timeout,
-            LostWhileStaging,
-            LostDuringPrepare,
-            Ready,
-        }
         use Attempt::*;
-        for attempt in [Timeout, LostWhileStaging, LostDuringPrepare, Ready] {
+        for (index, attempt) in attempts.into_iter().enumerate() {
             let ready = matches!(attempt, Ready);
-            let slot = updates.reserve(id).unwrap();
+            let clicked = index == 0;
+            let open = json!({"idle":false,"manualUpdateReady":true});
+            if !clicked {
+                assert!(updates.reserve(id, &open).is_none());
+            }
+            let (slot, request) = updates
+                .reserve(id, &json!({"idle":!clicked,"manualUpdateReady":true}))
+                .unwrap();
+            check.request = request;
             if matches!(attempt, LostWhileStaging) {
                 assert!(check.host.tv.disconnect(id, &check.session));
             }
-            let requested = updates
-                .devices
-                .lock()
-                .unwrap()
-                .get_mut(id)
-                .unwrap()
-                .requested
-                .take();
             let prompt = json!({"confirm":"install","version":"1.2.4","automatic":false});
             let response = if ready {
                 json!({"ok":true,"installed":"1.2.4","automatic":false})
@@ -821,14 +845,7 @@ mod tests {
             let replies = format!("{prompt}\n{response}\n");
             let mut commands = Vec::new();
             let mut output = replies.as_bytes();
-            let run = check.run_local(
-                &receipt,
-                "1.2.3",
-                false,
-                requested,
-                1,
-                (&mut commands, &mut output),
-            );
+            let run = check.run_local(&receipt, "1.2.3", (&mut commands, &mut output));
             let respond = async {
                 if matches!(attempt, LostWhileStaging) {
                     assert!(tv.try_recv().is_err());
@@ -839,6 +856,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(msg["type"], "tv-prepare");
+                assert_eq!(msg["manual"], clicked);
                 if matches!(attempt, LostDuringPrepare) {
                     assert!(check.host.tv.disconnect(id, &check.session));
                 }
@@ -862,7 +880,7 @@ mod tests {
             }
             if !ready {
                 assert!(!receipt.exists());
-                assert!(updates.reserve(id).is_none());
+                assert!(updates.reserve(id, &json!({"idle":true})).is_none());
                 let mut devices = updates.devices.lock().unwrap();
                 let device = devices.get_mut(id).unwrap();
                 assert_eq!(device.status.as_deref(), Some(DEFERRED));
@@ -878,9 +896,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_enrollment_precedes_legacy_config_and_preserves_receipts() -> Result<()> {
+    async fn manage_tv_profile_preserves_receipts_and_never_falls_back_after_removal() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
-        let check = target(dir.path())?;
+        let mut check = target(dir.path())?;
         let id = &check.id;
         let folder = dir.path();
         fs::write(
@@ -896,16 +915,16 @@ mod tests {
             .unwrap();
         let receipt = folder.join(format!("{id}.installed"));
         check.record_install(&receipt, "1.2.4").await.unwrap();
+        check.request = updates.reserve(id, &json!({"idle":true})).unwrap().1;
         check.check_enrollment(folder, "1.2.3").await.unwrap();
         let status = || updates.devices.lock().unwrap()[id].status.clone().unwrap();
         assert!(status().contains("still reports 1.2.3"));
         check.check_enrollment(folder, "1.2.4").await.unwrap();
         assert_eq!(status(), "TV confirmed 1.2.4.");
         fs::remove_file(folder.join(format!("{id}.local"))).await?;
-        assert_eq!(
-            check.check_enrollment(folder, "1.2.4").await.unwrap_err(),
-            REJECTED
-        );
+        check.check_enrollment(folder, "1.2.4").await.unwrap();
+        assert!(status().contains("Manage TV"));
+        assert!(!TvController(check.host.clone()).info(id).local);
         Ok(())
     }
 

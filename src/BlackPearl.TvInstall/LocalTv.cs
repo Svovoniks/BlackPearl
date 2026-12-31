@@ -170,13 +170,13 @@ internal sealed class LocalTv(string folder, ITvKeyProtection protection, TextRe
                 throw new TvSetupException("TV settings changed. Check for updates again.");
         }
         if (local.Address != address)
-            throw new TvSetupException("The TV address changed. Check its network settings and enroll the new address.");
+            throw new TvSetupException("The TV address changed. Reconnect the TV and save its address in Manage TV.");
         if (!local.Automatic && !manual && requested == null)
             return new(Automatic: false, Status: $"TV confirmed {current}.");
         if (requested != null) TvRelease.ParseVersion(requested);
 
-        var feed = new TvUpdateFeed(TvUpdateFeed.Downloads, new Uri(TvUpdateFeed.Portable));
-        var offer = await feed.Offer(TvSetup.Publisher, "portable", host, CancellationToken.None);
+        var feed = TvUpdateFeed.Official;
+        var offer = await feed.Offer(host, CancellationToken.None);
         CheckSettings();
         if (TvRelease.ParseVersion(offer.Version) <= current)
             return new(Automatic: local.Automatic, Status: $"TV confirmed {current}. Up to date.");
@@ -187,7 +187,7 @@ internal sealed class LocalTv(string folder, ITvKeyProtection protection, TextRe
         var signer = profiles.SavedProfile(new(address, local.DeviceId));
         if (signer == null || signer.AuthorId != local.Author)
             throw new TvSetupException("Import this TV's original author and distributor profile again.");
-        var zip = await feed.Widget(offer, null, CancellationToken.None);
+        var zip = await feed.Archive(offer, CancellationToken.None);
         var widget = await signer.Sign(offer, zip, CancellationToken.None);
         // The Rust host checks the pairing, TV session, requested version and idle
         // nonce. Recheck the protected enrollment on both sides of that wait.
@@ -201,7 +201,7 @@ internal sealed class LocalTv(string folder, ITvKeyProtection protection, TextRe
         CheckSettings();
         SdbTcpDevice.KeyDirectory = Path.Combine(folder, "device-key");
         await using var device = new SdbTcpDevice(ip);
-        if (!await PhoneRemoteHost.InstallPrivateWidget(device, widget, Prepare, CancellationToken.None, local.DeviceId))
+        if (!await PhoneRemoteHost.InstallWidget(device, widget, Prepare, CancellationToken.None, local.DeviceId))
             return new(Automatic: local.Automatic, Available: offer.Version, Status: "Update deferred until the TV is idle.");
         return new(Automatic: local.Automatic, Installed: offer.Version,
             Status: $"Installer reported {offer.Version}. Waiting for the TV to confirm.");

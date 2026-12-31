@@ -6,7 +6,7 @@ namespace BlackPearl.Core;
 // and the conditions for accepting an install identical between both hosts.
 public sealed partial class PhoneRemoteHost
 {
-    internal static async Task<bool> InstallPrivateWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct, string? expectedDevice = null)
+    internal static async Task<bool> InstallWidget(ISdbDevice tv, byte[] widget, Func<Task<bool>> prepare, CancellationToken ct, string expectedDevice)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = timeout.Token;
@@ -15,9 +15,9 @@ public sealed partial class PhoneRemoteHost
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             await tv.ConnectAsync(token);
             // Samsung TV web-widget staging area. Only a fixed BlackPearl installation request
-            // can be sent, regardless of feed, settings or device-provided strings.
+            // can be sent, regardless of settings or device-provided strings.
             var capabilities = await tv.CapabilityAsync(token);
-            if (expectedDevice != null && await TvSetup.DeviceId(tv, capabilities, token) != expectedDevice)
+            if (await TvSetup.DeviceId(tv, capabilities, token) != expectedDevice)
                 throw new TvSetupException("A different TV answered at this address. Reconnect the original TV.");
             var path = capabilities.GetValueOrDefault("sdk_toolpath")?.TrimEnd('\r', '\0') switch
             {

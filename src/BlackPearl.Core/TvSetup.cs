@@ -88,12 +88,12 @@ public static class TvSetup
     internal static async Task InstallNew(IPAddress ip, string folder, string hostVersion, TvSigningProfile profile,
         Func<Task<bool>> prepare, CancellationToken ct)
     {
-        var feed = new TvUpdateFeed(TvUpdateFeed.Downloads, new Uri(TvUpdateFeed.Portable));
-        var release = await feed.Offer(Publisher, "portable", hostVersion, ct);
-        var widget = await profile.Sign(release, await feed.Widget(release, null, ct), ct);
+        var feed = TvUpdateFeed.Official;
+        var release = await feed.Offer(hostVersion, ct);
+        var widget = await profile.Sign(release, await feed.Archive(release, ct), ct);
         SdbTcpDevice.KeyDirectory = Path.Combine(folder, "device-key");
         await using var device = new SdbTcpDevice(ip);
-        if (!await PhoneRemoteHost.InstallPrivateWidget(device, widget, prepare, ct, profile.DeviceId))
+        if (!await PhoneRemoteHost.InstallWidget(device, widget, prepare, ct, profile.DeviceId))
             throw new TvSetupException("The TV connected during setup. Use Manage TV to update it.");
     }
 

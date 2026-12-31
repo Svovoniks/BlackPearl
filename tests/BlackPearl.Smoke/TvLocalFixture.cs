@@ -98,6 +98,8 @@ internal static class TvLocalFixture
         {
             var tv = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Display", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, true);
             var id = tv.Id;
+            var legacy = Path.Combine(temp.FullName, id + ".json");
+            File.WriteAllText(legacy, "unreadable old settings");
             var vault = new FixtureProtection();
             var enrollment = new TvLocalSettings("192.168.1.25", "SAMPLEDISPLAY", "fixture", false);
             var binding = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("BlackPearl TV profile v1 paired-" + id));
@@ -117,22 +119,56 @@ internal static class TvLocalFixture
 
             int attempts = 0;
             var missingAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            await remote.ScheduleTvCheck(id, async () =>
+            await remote.ScheduleTvCheck(id, true, true, async request =>
             {
+                check(!request.Manual, "automatic checks use the normal idle handshake");
                 attempts++;
                 check(!await remote.WaitForTvReady(id, missingAck.Task, () => true, default), "missing tv-ready defers installation");
             })!;
-            Task Count() { attempts++; return Task.CompletedTask; }
+            Task Count(PhoneRemoteHost.TvCheck request) { attempts++; return Task.CompletedTask; }
             for (int i = 0; i < 5; i++)
-                if (remote.ScheduleTvCheck(id, Count) is { } repeat) await repeat;
+                if (remote.ScheduleTvCheck(id, true, true, Count) is { } repeat) await repeat;
             check(attempts == 1, "repeated idle reports after a readiness timeout retain the download cooldown");
             remote.CheckTvUpdate(id);
-            await remote.ScheduleTvCheck(id, Count)!;
+            await remote.ScheduleTvCheck(id, false, false, request =>
+            {
+                check(request is { Manual: true, OfferOnly: true, Requested: null },
+                    "a local offer check needs no idle time or install consent");
+                return Count(request);
+            })!;
             check(attempts == 2, "an explicit check can bypass a deferred update cooldown");
+            await remote.EnableTvUpdatesAsync(id, true);
+            check(remote.ScheduleTvCheck(id, false, true, Count) == null, "automatic updates still need full idle");
+            remote.CheckTvUpdate(id);
+            check(remote.ScheduleTvCheck(id, false, false, Count) == null, "a busy or older TV cannot skip idle for installation");
+            await remote.ScheduleTvCheck(id, false, true, request =>
+            {
+                check(request is { Manual: true, OfferOnly: false }, "a pending manual check runs as soon as the TV library opens");
+                return Count(request);
+            })!;
+            await remote.EnableTvUpdatesAsync(id, false);
             remote.Dispose();
             await CheckHostRestart(check, temp.FullName, tv, vault);
+            check(new TvProfiles(temp.FullName, vault).LocalSettings(id) == enrollment &&
+                File.ReadAllText(legacy) == "unreadable old settings",
+                "the existing Manage TV settings survive restarts and the old settings file stays untouched");
         }
         finally { temp.Delete(true); }
+    }
+
+    internal static byte[] Archive(string? extra = null)
+    {
+        using var memory = new MemoryStream();
+        using (var zip = new ZipArchive(memory, ZipArchiveMode.Create, true))
+        {
+            foreach (var name in new[] { "NOTICE.txt", "OFL.txt", "SourceSerif4.ttf", "config.xml", "icon.png", "index.html", "tv.css", "tv.js", extra })
+            {
+                if (name == null) continue;
+                using var file = new StreamWriter(zip.CreateEntry(name).Open());
+                file.Write(name == "config.xml" ? """<widget xmlns:tizen="http://tizen.org/ns/widgets" version="1.2.3"><tizen:application id="BPearlTV01.BlackPearl" package="BPearlTV01"/></widget>""" : name);
+            }
+        }
+        return memory.ToArray();
     }
 
     internal static async Task Run(Action<bool, string> check)
@@ -176,7 +212,28 @@ internal static class TvLocalFixture
         var vault = new FixtureProtection();
         var blob = profile.Protect(vault, [1]);
         check(Reject(() => TvSigningProfile.Restore(samsungId, blob, vault, [2])), "a profile is bound to the device in protected storage");
-        var reopened = TvSigningProfile.Restore(samsungId, blob, vault, [1]);
+        var saved = Directory.CreateTempSubdirectory("tv-saved-profile-");
+        TvSigningProfile reopened;
+        try
+        {
+            var tv = new PairedPhone(PhoneRemoteProtocol.NewHex(16), "Display", PhoneRemoteProtocol.NewHex(32), Wire.Now, Wire.Now, true);
+            var target = new TvDeviceInfo("192.168.1.25", samsungId);
+            var profiles = new TvProfiles(saved.FullName, vault);
+            profiles.SaveProfile(target, profiles.Protect(target, profile), default);
+            profiles.SaveSettings(tv.Id, TvProfiles.Enrollment(target, profile, null), default);
+            File.WriteAllText(Path.Combine(saved.FullName, tv.Id + ".json"), "invalid old settings");
+            using var host = new PhoneRemoteHost(new()
+            {
+                Store = new Store(tv), HostKey = PersistentRooms.NewKey(), Server = "http://127.0.0.1:1", PcName = "Test", AppVersion = "1.0.0",
+                TvUpdateDirectory = saved.FullName, TvProtection = vault
+            });
+            await host.TvSettingsLoaded;
+            reopened = host.SavedProfile(target) ?? throw new Exception("Missing saved profile");
+            check(host.Phones.Single() == tv && host.TvInfo(tv.Id) is { Local: true, Automatic: false }
+                && reopened.AuthorId == profile.AuthorId && reopened.DeviceId == target.DeviceId,
+                "a paired TV reopens with the same credentials, signing identity and update setting");
+        }
+        finally { saved.Delete(true); }
         var dir = Directory.CreateTempSubdirectory("tv-backup-test-");
         try
         {
@@ -189,21 +246,6 @@ internal static class TvLocalFixture
         }
         finally { dir.Delete(true); }
 
-        byte[] Archive(string? extra = null)
-        {
-            using var memory = new MemoryStream();
-            using (var zip = new ZipArchive(memory, ZipArchiveMode.Create, true))
-            {
-                foreach (var name in new[] { "NOTICE.txt", "OFL.txt", "SourceSerif4.ttf", "config.xml", "icon.png", "index.html", "tv.css", "tv.js", extra })
-                {
-                    if (name == null) continue;
-                    using var file = new StreamWriter(zip.CreateEntry(name).Open());
-                    file.Write(name == "config.xml" ? """<widget xmlns:tizen="http://tizen.org/ns/widgets" version="1.2.3"><tizen:application id="BPearlTV01.BlackPearl" package="BPearlTV01"/></widget>""" : name);
-                }
-            }
-            return memory.ToArray();
-        }
-
         var bytes = Archive();
         static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
         var offer = new TvRelease(TvRelease.Id, "portable", "1.2.3", "0.3.198", now.AddDays(2), "BlackPearl-1.2.3-portable.zip", Digest(bytes));
@@ -211,14 +253,13 @@ internal static class TvLocalFixture
         var payload = JsonSerializer.SerializeToUtf8Bytes(offer);
         var manifest = JsonSerializer.SerializeToUtf8Bytes(new { payload, signature = publisher.SignData(payload, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1) });
         var pem = publisher.ExportSubjectPublicKeyInfoPem();
-        var verified = TvRelease.Verify(manifest, pem, "portable", "0.3.198");
+        var verified = TvRelease.Verify(manifest, pem, "0.3.198");
         var extraFile = Archive("extra.p12");
-        check(Reject(() => TvRelease.Verify(manifest, TvSetup.Publisher, "portable", "0.3.198")) &&
-            Reject(() => TvRelease.Verify(manifest, pem, "private", "0.3.198")) &&
-            Reject(() => verified.OpenPackage(bytes[..^1], null)) &&
-            Reject(() => (verified with { Sha256 = Digest(extraFile) }).OpenPackage(extraFile, null)) &&
-            Reject(() => (verified with { Version = "1.2.4" }).OpenPackage(bytes, null)), "the local signer refuses untrusted publishers, private feeds, changed bytes, unexpected files and wrong identity");
-        var signedWidget = await reopened.Sign(verified, verified.OpenPackage(bytes, null), CancellationToken.None);
+        check(Reject(() => TvRelease.Verify(manifest, TvSetup.Publisher, "0.3.198")) &&
+            Reject(() => verified.ValidatePortable(bytes[..^1])) &&
+            Reject(() => (verified with { Sha256 = Digest(extraFile) }).ValidatePortable(extraFile)) &&
+            Reject(() => (verified with { Version = "1.2.4" }).ValidatePortable(bytes)), "the local signer refuses untrusted publishers, changed bytes, unexpected files and wrong identity");
+        var signedWidget = await reopened.Sign(verified, bytes, CancellationToken.None);
         using var widget = new ZipArchive(new MemoryStream(signedWidget), ZipArchiveMode.Read);
         check(widget.Entries.Count == 10 && widget.GetEntry("author-signature.xml") != null && widget.GetEntry("signature1.xml") != null,
             "local signing verifies two Samsung signatures and preserves every TV file");
