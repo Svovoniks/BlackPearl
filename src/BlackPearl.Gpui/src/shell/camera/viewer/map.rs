@@ -20,6 +20,7 @@ pub(super) struct Map {
     origin: (i64, i64),
     root: PathBuf,
     state: State,
+    focus: FocusHandle,
     trigger: FocusHandle,
     pub(super) expanded: Option<Entity<Expanded>>,
     cancelled: Arc<AtomicBool>,
@@ -45,6 +46,7 @@ impl Map {
                 origin,
                 root: library.root.clone(),
                 state: State::Waiting,
+                focus: cx.focus_handle(),
                 trigger: cx.focus_handle().tab_stop(true),
                 expanded: None,
                 cancelled: Arc::default(),
@@ -141,7 +143,11 @@ impl Render for Map {
                     .text_color(t.ink)
                     .child(icon(0xe72c, 13., t.ink))
                     .child("Try again")
-                    .on_click(cx.listener(|map, _, _, cx| map.load(cx))),
+                    .on_click(cx.listener(|map, _, window, cx| {
+                        // The retry button can disappear before its first focused frame.
+                        window.focus(&map.focus, cx);
+                        map.load(cx);
+                    })),
             ),
             State::Ready(frame) => area.child(
                 button("camera-map", t)
@@ -176,6 +182,8 @@ impl Render for Map {
         // Give the focus rings space inside the scroller's clip, with an
         // opaque surface between the credit text and its focus shadow.
         div()
+            .track_focus(&self.focus)
+            .tab_stop(false)
             .mx(px(2.))
             .pb(px(6.))
             .child(area)

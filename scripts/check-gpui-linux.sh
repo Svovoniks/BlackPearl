@@ -6,7 +6,7 @@ unset BLACKPEARL_SENTRY_DSN WATCHROOM_SENTRY_DSN BLACKPEARL_DIAGNOSTICS WATCHROO
 cd "$(dirname "$0")/.."
 project=src/BlackPearl.Gpui
 if [[ ${1:-} != --on-display ]]; then
-    for tool in cargo pwsh Xvfb xvfb-run xcompmgr xdotool ffmpeg python3; do
+    for tool in cargo pwsh Xvfb xvfb-run xcompmgr xdotool xprop ffmpeg python3; do
         command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
     done
     cargo build --locked --manifest-path "$project/Cargo.toml"
@@ -602,8 +602,33 @@ sleep 0.2
 move 710 460
 xdotool mouseup 1
 capture map-dragged
+# Zoom into an uncached level while offline. Retry unmounts its own button.
+# Right must still pan the map and Escape must return to the same file.
+xdotool key 0 equal
+sleep 0.8
+click 330 708
+sleep 0.5
+xdotool key Right
+capture map-retried
 xdotool key Escape
 capture map-closed
+# Force the compact preview through its independent offline retry path.
+python3 - "$data/camera-map-tiles.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('DELETE FROM tiles')
+PY
+xdotool key --delay 180 i i
+sleep 0.5
+move 1160 380
+xdotool click --repeat 10 5
+sleep 0.8
+click 1130 448
+sleep 0.6
+xdotool key Right
+capture preview-retried
+xdotool key Left
+sleep 0.8
 # Starting a slideshow here should leave Info and restart playback.
 click 948 28
 sleep 0.6
@@ -719,6 +744,16 @@ xdotool click --repeat 2 5
 capture details-scrolled
 xdotool key Right
 capture details-next
+# Xvfb has no window manager. Acknowledge the fullscreen request with the
+# same X11 property the window manager sets, removing the focused caption.
+click 831 28
+xdotool key F11
+xprop -id "$wid" -f _NET_WM_STATE 32a -set _NET_WM_STATE _NET_WM_STATE_FULLSCREEN
+capture caption-full
+xdotool key Right
+capture caption-right
+xdotool key Escape
+capture caption-back
 launch -Stop
 
 python3 - "$data" <<'PY'
@@ -755,11 +790,12 @@ for name in ['video-map', 'map-closed']:
     colors = list(zip(panel[::3], panel[1::3], panel[2::3]))
     assert sum(r < 30 and g > 220 and b > 220 for r,g,b in colors) > 30000, 'Missing map tiles in Info'
     assert sum(r > 180 and g < 80 and b < 90 for r,g,b in colors) > 80, 'Missing location marker'
-for name, x, y in [('map-expanded', 640, 434), ('map-dragged', 750, 494)]:
+for name, x, y in [('map-expanded', 640, 434), ('map-dragged', 750, 494), ('map-retried', 544, 434)]:
     r, g, b = pixels(name, f'2:2:{x}:{y}')[:3]
     assert r > 200 and g < 70 and b < 90, 'Map marker did not follow the drag'
     r, g, b = pixels(name, '2:2:530:430')[:3]
     assert r < 30 and g > 220 and b > 220, 'Larger map missing'
+assert pixels('preview-retried', '2:2:492:421')[1] > 220, 'Right stopped working after retrying the preview'
 assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
 assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
 picture = '960:480:160:160'
@@ -791,10 +827,70 @@ assert pixels('details-scrolled', '160:36:100:10') != pixels('details-next', '16
 details = '240:190:626:126'
 assert pixels('details-top', details) != pixels('details-scrolled', details), 'Info did not scroll'
 assert pixels('details-scrolled', details) == pixels('details-next', details), 'Info lost its position'
+assert pixels('caption-full', '18:18:822:19') != pixels('details-next', '18:18:822:19'), 'Caption still visible'
+assert pixels('caption-right', '160:36:100:10') != pixels('caption-full', '160:36:100:10'), 'Right lost after fullscreen'
+assert pixels('caption-back', '2:2:450:300')[1] < 100, 'Escape lost after fullscreen'
 assert pixels('slideshow-after-tab', top)[0] > 220, 'Slideshow did not enter the full viewport'
 assert max(pixels('slideshow-after-tab', '120:32:26:794')) < 30, 'Slideshow controls did not hide'
 assert max(pixels('grid-after-idle', center)) < 80, 'Escape stopped working after slideshow controls hid'
 PY
+
+# Optional real-model check. Give both surfaces enough pending images to
+# focus the speed action before it disappears at the end of indexing.
+if [[ -n ${BLACKPEARL_TEST_CAMERA_MODEL:-} ]]; then
+    cp "$project/target/debug/libonnxruntime.so" "$GPUI_CHECK_DIR/"
+    roll="$GPUI_CHECK_DIR/index-roll"
+    mkdir "$roll"
+    for i in {1..64}; do cp "$media/02-person.png" "$roll/$i.png"; done
+    for surface in grid settings; do
+        data="$GPUI_CHECK_DIR/index-$surface"
+        mkdir -p "$data/camera-search-v1"
+        cp "$BLACKPEARL_TEST_CAMERA_MODEL/camera-search-v1/"{*.onnx,model.safetensors,tokenizer.json} "$data/camera-search-v1/"
+        python3 - "$data" "$roll" <<'PY'
+import json, pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'library.db') as db:
+    db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("INSERT INTO settings VALUES('folders',?)", (json.dumps([dict(path=sys.argv[2],kind='Camera')]),))
+PY
+        RAYON_NUM_THREADS=2 launch
+        focus_app
+        xdotool windowsize "$wid" 900 640
+        click 90 218
+        if [[ $surface == grid ]]; then
+            xdotool key --delay 150 ctrl+f Tab Tab
+        else
+            click 730 74
+            click 638 524
+        fi
+        capture indexing
+        python3 - "$data" <<'PY'
+import pathlib, sqlite3, sys, time
+with sqlite3.connect(pathlib.Path(sys.argv[1]) / 'camera-search-v1/frames.db') as db:
+    for _ in range(120):
+        if db.execute('SELECT count(*) FROM frames').fetchone()[0] == 64:
+            break
+        time.sleep(1)
+    else:
+        sys.exit('Camera indexing did not finish')
+PY
+        capture indexed
+        xdotool key ctrl+f
+        xdotool type 'missing-abcdef'
+        capture searched
+        launch -Stop
+        python3 - "$data" "$surface" <<'PY'
+import pathlib, subprocess, sys
+def region(name, crop):
+    return subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i',
+        str(pathlib.Path(sys.argv[1]) / (name+'.png')), '-vf', 'crop='+crop,
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+action = '96:28:776:62' if sys.argv[2] == 'grid' else '100:32:586:506'
+assert region('indexing', action) != region('indexed', action), 'Missed the active speed button'
+field = '140:22:274:64'
+assert region('indexed', field) != region('searched', field), 'Ctrl+F lost after indexing in '+sys.argv[2]
+PY
+    done
+fi
 
 # Move a real file during Up next. The watch folder must be separate from
 # the profile so this exercises the native watcher, scan and controls update.

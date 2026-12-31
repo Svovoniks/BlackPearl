@@ -131,6 +131,17 @@ impl Shell {
         let theme = palette(&library);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A caption, map retry or indexing action can disappear while it
+        // owns keyboard focus. Restore the closest surviving ancestor (the
+        // map when expanded, otherwise the shell) only if focus was lost.
+        cx.on_focus_lost(window, |s, window, cx| {
+            if matches!(s.page, Page::Camera | Page::Settings)
+                && let Some(target) = window.focus_lost_restore_target(cx)
+            {
+                window.focus(&target, cx);
+            }
+        })
+        .detach();
         let queues = cx.new(|cx| Queues::new(library.clone(), queues, theme, window, cx));
         let browse = cx.new(|cx| Browse::new(theme, library.clone(), queues.clone(), window, cx));
         browse.update(cx, |b, _| b.set_root(options.data.clone()));

@@ -462,7 +462,8 @@ impl Render for Expanded {
                                     .text_color(t.ink)
                                     .child(icon(0xe72c, 12., t.ink))
                                     .child("Retry missing tiles")
-                                    .on_click(cx.listener(|map, _, _, cx| {
+                                    .on_click(cx.listener(|map, _, w, cx| {
+                                        w.focus(&map.focus, cx);
                                         map.frames.retain(|_, image| image.is_some());
                                         cx.notify();
                                     })),

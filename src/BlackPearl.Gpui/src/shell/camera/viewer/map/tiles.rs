@@ -142,7 +142,10 @@ fn tile(db: Option<&Connection>, Tile { zoom, x, y }: Tile) -> Option<RgbaImage>
         validator = etag;
         stale = Some(image);
     }
-    let mut request = client()?.get(format!("https://tile.openstreetmap.org/{id}"));
+    let Some(client) = client() else {
+        return stale;
+    };
+    let mut request = client.get(format!("https://tile.openstreetmap.org/{id}"));
     if let Some(tag) = validator {
         request = request.header(header::IF_NONE_MATCH, tag);
     }
@@ -163,12 +166,25 @@ fn tile(db: Option<&Connection>, Tile { zoom, x, y }: Tile) -> Option<RgbaImage>
         .get(header::ETAG)
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned);
+    replace_tile(db, &id, etag, response, stale)
+}
+
+// A successful HTTP status can still precede a truncated or invalid PNG.
+// Keep serving the cached pixels until a replacement has fully decoded.
+fn replace_tile(
+    db: Option<&Connection>,
+    id: &str,
+    etag: Option<String>,
+    response: impl Read,
+    stale: Option<RgbaImage>,
+) -> Option<RgbaImage> {
     let mut png = Vec::new();
-    response.take(MAX_BYTES + 1).read_to_end(&mut png).ok()?;
-    if png.len() as u64 > MAX_BYTES {
+    if response.take(MAX_BYTES + 1).read_to_end(&mut png).is_err() || png.len() as u64 > MAX_BYTES {
         return stale;
     }
-    let image = decode(&png)?;
+    let Some(image) = decode(&png) else {
+        return stale;
+    };
     if let Some(db) = db {
         let _ = db.execute(
             "INSERT OR REPLACE INTO tiles VALUES(?1, unixepoch(), ?2, ?3)",
@@ -284,6 +300,16 @@ mod tests {
         assert!(decode(b"not an image").is_none());
         assert!(decode(&png(257)).is_none());
         assert!(decode(&png(255)).is_none());
+        let cached = decode(&png(256));
+        let truncated = png(256);
+        assert_eq!(
+            replace_tile(None, "tile", None, &truncated[..32], cached.clone()),
+            cached
+        );
+        assert_eq!(
+            replace_tile(None, "tile", None, &b"invalid"[..], cached.clone()),
+            cached
+        );
         db.execute(
             "INSERT INTO tiles VALUES(?1, unixepoch(), NULL, ?2)",
             params![format!("{ZOOM}/1/2.png"), png(256)],
