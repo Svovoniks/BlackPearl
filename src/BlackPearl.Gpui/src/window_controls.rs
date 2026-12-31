@@ -49,18 +49,51 @@ pub fn move_video_window(window: &Window) {
     window.start_window_move();
 
     #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, SC_MOVE};
+        post_window_command(window, SC_MOVE | HTCAPTION);
+    }
+}
+
+pub fn resize_window(window: &Window, edge: gpui::ResizeEdge) {
+    #[cfg(not(windows))]
+    window.start_window_resize(edge);
+
+    // GPUI's Windows backend leaves start_window_resize empty. Inside
+    // the client area Windows needs an explicit sizing command.
+    #[cfg(windows)]
+    {
+        use gpui::ResizeEdge::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SC_SIZE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+            WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+        };
+        let direction = match edge {
+            TopLeft => WMSZ_TOPLEFT,
+            Top => WMSZ_TOP,
+            TopRight => WMSZ_TOPRIGHT,
+            Left => WMSZ_LEFT,
+            Right => WMSZ_RIGHT,
+            BottomLeft => WMSZ_BOTTOMLEFT,
+            Bottom => WMSZ_BOTTOM,
+            BottomRight => WMSZ_BOTTOMRIGHT,
+        };
+        post_window_command(window, SC_SIZE | direction);
+    }
+}
+
+#[cfg(windows)]
+fn post_window_command(window: &Window, command: u32) {
     if let Some(hwnd) = hwnd(window) {
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
             UI::{
                 Input::KeyboardAndMouse::ReleaseCapture,
-                WindowsAndMessaging::{
-                    GetMessagePos, HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND,
-                },
+                WindowsAndMessaging::{GetMessagePos, PostMessageW, WM_SYSCOMMAND},
             },
         };
         // SAFETY: GPUI captures this window on mouse down. Release that
-        // capture and post the move so the native modal loop runs only
+        // capture and post the command so the native modal loop runs only
         // after the GPUI input callback returns. No pointers are passed.
         unsafe {
             let position = GetMessagePos();
@@ -68,7 +101,7 @@ pub fn move_video_window(window: &Window) {
             let _ = PostMessageW(
                 Some(hwnd),
                 WM_SYSCOMMAND,
-                WPARAM((SC_MOVE | HTCAPTION) as usize),
+                WPARAM(command as usize),
                 LPARAM(position as isize),
             );
         }
