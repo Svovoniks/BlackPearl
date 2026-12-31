@@ -655,6 +655,28 @@ sleep 3.5
 capture single-photo-idle 1
 move 600 400
 capture single-photo-reveal
+# A clicked button owns keyboard focus until its toolbar goes away. Check
+# navigation, playback and closing after idle in both viewer layouts.
+click 640 816
+move 640 420
+sleep 3.2
+xdotool key Right
+sleep 0.8
+capture single-after-zoom
+click 935 28
+move 640 420
+sleep 3.2
+xdotool key space
+sleep 3
+capture single-after-browse
+click 1080 28
+sleep 0.8
+move 640 420
+xdotool key Tab
+sleep 3.2
+capture slideshow-after-tab
+xdotool key Escape
+capture grid-after-idle
 launch -Stop
 
 python3 - "$data" <<'PY'
@@ -708,6 +730,11 @@ for name in ['single-edge', 'single-pan']:
 assert pixels('single-photo-idle', top)[1] > 220, 'Photo kept the idle toolbar'
 assert pixels('single-photo-idle', '2:2:640:820')[1] > 220, 'Photo kept the idle footer'
 assert pixels('single-photo-reveal', top)[1] < 60, 'Photo toolbar stayed hidden on movement'
+assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom hid'
+assert pixels('single-after-browse', top)[0] < 60, 'Space did not pause after Browse hid'
+assert pixels('slideshow-after-tab', top)[0] > 220, 'Slideshow did not enter the full viewport'
+assert max(pixels('slideshow-after-tab', '120:32:26:794')) < 30, 'Slideshow controls did not hide'
+assert max(pixels('grid-after-idle', center)) < 80, 'Escape stopped working after slideshow controls hid'
 PY
 
 # Move a real file during Up next. The watch folder must be separate from

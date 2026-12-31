@@ -542,7 +542,18 @@ impl Shell {
                 let tick = this.update_in(cx, |s, w, cx| {
                     let c = &mut s.camera;
                     let v = c.viewer.as_mut().filter(|v| v.revision == rev)?;
-                    if v.tick(SECONDS[c.prefs.duration], cx) {
+                    let was_visible = v.visible;
+                    let advance = v.tick(SECONDS[c.prefs.duration], cx);
+                    // Both layouts remove their buttons on idle. Keep the
+                    // key event path alive before the focused button leaves.
+                    if was_visible
+                        && !v.visible
+                        && s.confirmation.is_none()
+                        && s.focus.contains_focused(w, cx)
+                    {
+                        w.focus(&s.focus, cx);
+                    }
+                    if advance {
                         // Keep the outgoing slide, title and position until the next
                         // frame is decoded and validated. No UI thread waits on I/O.
                         let after = if let Some(next) = v.advance.take() {
