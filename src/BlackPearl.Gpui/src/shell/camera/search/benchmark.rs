@@ -3,7 +3,7 @@ use super::{Library, lookup, search};
 use crate::library::LibraryFolder;
 use anyhow::{Result, ensure};
 use serde_json::json;
-use std::{fs, path::PathBuf, sync::atomic::AtomicBool, time::Instant};
+use std::{fs, path::PathBuf, sync::atomic::Ordering, time::Instant};
 
 #[derive(serde::Deserialize)]
 struct Album {
@@ -61,11 +61,20 @@ fn camera_benchmark() -> Result<()> {
         let n = files.len();
         ensure!(n > 0, "Empty fixture directory");
         let start = Instant::now();
-        let refresh = || model.refresh(&db, &AtomicBool::new(false), |_, _| {});
-        ensure!(refresh()? == 0, "Could not index all files");
+        let job = search::SearchJob::default();
+        if std::env::var("BLACKPEARL_BENCHMARK_BOOST").as_deref() == Ok("1") {
+            job.boost.store(true, Ordering::Relaxed);
+        }
+        let mut previous = 0;
+        let mut peak_workers = 0;
+        let skipped = model.refresh(&db, &job, |done, _| {
+            peak_workers = peak_workers.max(done - previous);
+            previous = done;
+        })?;
+        ensure!(skipped == 0, "Could not index all files");
         let index_ms = start.elapsed().as_millis();
         let start = Instant::now();
-        ensure!(refresh()? == 0);
+        ensure!(model.refresh(&db, &job, |_, _| {})? == 0);
         let reuse_ms = start.elapsed().as_millis();
         let mut queries = Vec::new();
         let files: std::sync::Arc<[_]> = files.into();
@@ -82,7 +91,7 @@ fn camera_benchmark() -> Result<()> {
                 .collect::<Vec<_>>();
             queries.push(json!({"q":q,"matches":entries,"ranked":results.ranked,"us":micros}));
         }
-        report.push(json!({"count":n,"index_ms":index_ms,"reuse_ms":reuse_ms,"bytes":fs::metadata(dir.join("frames.db"))?.len(),"queries":queries}));
+        report.push(json!({"count":n,"peak_workers":peak_workers,"index_ms":index_ms,"reuse_ms":reuse_ms,"bytes":fs::metadata(dir.join("frames.db"))?.len(),"queries":queries}));
     }
     let output =
         std::env::var_os("BLACKPEARL_BENCHMARK_OUTPUT").expect("Set BLACKPEARL_BENCHMARK_OUTPUT");

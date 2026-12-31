@@ -2,7 +2,10 @@
 //! the model, its runtime, the index or a network connection.
 use super::*;
 use crate::onnx::Session;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 mod confidence;
 mod download;
@@ -17,6 +20,71 @@ const DIRECTORY: &str = "camera-search-v1";
 // One minimum estimated match percentage for the entire gallery.
 pub(crate) const DEFAULT_CONFIDENCE: u8 = 25;
 pub(crate) const BROAD_CONFIDENCE: u8 = 15;
+
+// One refresh owns its speed setting. A later automatic refresh starts quietly.
+#[derive(Default)]
+pub(crate) struct SearchJob {
+    pub cancel: AtomicBool,
+    pub boost: AtomicBool,
+    parallelism: OnceLock<usize>,
+}
+
+impl SearchJob {
+    // Detect resources on the indexing thread before the first progress update.
+    fn prepare_workers(&self) {
+        self.parallelism.get_or_init(|| {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            worker_limit(cpus, available_mib()).min(rayon::current_num_threads())
+        });
+    }
+
+    pub fn can_boost(&self) -> bool {
+        self.parallelism.get().is_some_and(|&n| n > 1)
+    }
+
+    fn workers(&self) -> usize {
+        if self.boost.load(Ordering::Relaxed) {
+            self.parallelism.get().copied().unwrap_or(1)
+        } else {
+            1
+        }
+    }
+}
+
+fn worker_limit(cpus: usize, available_mib: Option<u64>) -> usize {
+    // Leave about a quarter of larger CPUs for playback, the UI and decoders.
+    let cpu_limit = if cpus <= 4 { cpus } else { cpus - cpus / 4 };
+    // Each worker owns a vision session (~110 MiB) and can run a video
+    // decoder. Budget 512 MiB each and keep the old cap if RAM is unknown.
+    let memory_limit = available_mib.map_or(4, |mib| (mib / 512) as usize);
+    cpu_limit.min(memory_limit).max(1)
+}
+
+#[cfg(target_os = "linux")]
+fn available_mib() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let available = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    Some(available.split_whitespace().next()?.parse::<u64>().ok()? / 1024)
+}
+
+#[cfg(windows)]
+fn available_mib() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is writable for the call and advertises its exact size.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.ullAvailPhys / (1024 * 1024))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn available_mib() -> Option<u64> {
+    None
+}
 
 #[derive(Clone)]
 pub(crate) struct Model {
@@ -42,10 +110,10 @@ impl Model {
     pub fn refresh(
         &self,
         library: &Library,
-        cancel: &AtomicBool,
+        job: &SearchJob,
         progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
-        index::refresh(library, &self.dir, cancel, progress)
+        index::refresh(library, &self.dir, job, progress)
     }
 
     pub fn remove(&self) -> Result<()> {
@@ -163,6 +231,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_indexing_scales_with_cpu_and_memory() {
+        for (cpus, workers) in [(1, 1), (2, 2), (4, 4), (6, 5), (8, 6), (16, 12), (32, 24)] {
+            assert_eq!(worker_limit(cpus, Some(16384)), workers);
+        }
+        assert_eq!(worker_limit(16, Some(3072)), 6);
+        assert_eq!(worker_limit(16, Some(0)), 1);
+        assert_eq!(worker_limit(16, None), 4);
+        assert_eq!(worker_limit(2, None), 2);
+    }
+
+    #[test]
+    fn indexing_speed_is_limited_to_the_current_job_and_available_cpus() {
+        let job = SearchJob {
+            parallelism: 3.into(),
+            ..SearchJob::default()
+        };
+        assert_eq!(job.workers(), 1);
+        job.boost.store(true, Ordering::Relaxed);
+        assert_eq!(job.workers(), 3);
+        assert_eq!(SearchJob::default().workers(), 1);
+        job.boost.store(false, Ordering::Relaxed);
+        assert_eq!(job.workers(), 1);
+        let single = SearchJob {
+            parallelism: 1.into(),
+            ..job
+        };
+        assert!(!single.can_boost());
+    }
+
+    #[test]
     #[ignore = "downloads the pinned 228 MB camera model into an explicit scratch directory"]
     fn download_camera_model() -> Result<()> {
         let dest = std::env::var_os("BLACKPEARL_TEST_CAMERA_MODEL")
@@ -198,7 +296,7 @@ mod tests {
                           PRAGMA user_version=1;",
         )?;
         let model = Model::installed(&library).unwrap();
-        model.refresh(&library, &AtomicBool::new(false), |_, _| {})?;
+        model.refresh(&library, &SearchJob::default(), |_, _| {})?;
         let version = || db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0));
         assert_ne!(version()?, 1);
         Ok(())
@@ -243,8 +341,35 @@ mod tests {
         }])?;
         let model = Model::installed(&library).unwrap();
         let files = library.camera_slides(&library.camera_entries(None)?)?;
-        let skipped = model.refresh(&library, &AtomicBool::new(false), |_, _| {})?;
+        let skipped = model.refresh(&library, &SearchJob::default(), |_, _| {})?;
         assert_eq!(skipped, 0);
+        // Speed changes during a run must preserve the exact vectors, file
+        // associations and video sample times produced by a serial run.
+        {
+            let db = Connection::open(dir.join("frames.db"))?;
+            let rows = || -> rusqlite::Result<Vec<(String, Vec<u8>)>> {
+                db.prepare("SELECT id, vectors FROM frames ORDER BY id")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            };
+            let serial = rows()?;
+            assert_eq!(serial.len(), files.len());
+            db.execute("DELETE FROM frames", [])?;
+            let job = SearchJob {
+                parallelism: 3.into(),
+                ..SearchJob::default()
+            };
+            let mut progress = Vec::new();
+            let skipped = model.refresh(&library, &job, |done, total| {
+                assert_eq!(total, files.len());
+                progress.push(done);
+                job.boost.store((1..7).contains(&done), Ordering::Relaxed);
+            })?;
+            assert_eq!(skipped, 0);
+            assert!(progress.starts_with(&[0, 1, 4, 7, 8]));
+            assert_eq!(progress.last(), Some(&files.len()));
+            assert!(rows()? == serial, "Speed changes altered the index");
+        }
         for (photo, q) in [
             ("camera.png", "man"),
             ("camera.png", "мужчина"),
@@ -306,14 +431,14 @@ mod tests {
         // restart. The vision encoder should not be opened at all.
         fs::remove_file(download::VISION.file(&dir))?;
         let reopened = Model::installed(&library).unwrap();
-        reopened.refresh(&library, &AtomicBool::new(false), |_, _| {})?;
+        reopened.refresh(&library, &SearchJob::default(), |_, _| {})?;
         assert!(
             !reopened
                 .matches(&files, "rain", DEFAULT_CONFIDENCE)?
                 .is_empty()
         );
         library.set_folders(&[])?;
-        reopened.refresh(&library, &AtomicBool::new(false), |_, _| {})?;
+        reopened.refresh(&library, &SearchJob::default(), |_, _| {})?;
         assert!(
             reopened
                 .matches(&files, "rain", DEFAULT_CONFIDENCE)?

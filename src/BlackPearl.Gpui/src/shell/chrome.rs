@@ -410,9 +410,8 @@ impl Shell {
             .child(self.nav_button(Page::Settings, 0xe713, fold, aimed, cx))
     }
 
-    fn caption(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let mut bar = div()
+    fn caption(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        div()
             .h(px(40.))
             .w_full()
             .flex_none()
@@ -424,7 +423,12 @@ impl Shell {
                     .flex_1()
                     .h_full()
                     .map(crate::window_controls::titlebar),
-            );
+            )
+            .child(self.caption_buttons(window, self.theme, cx))
+    }
+
+    pub(super) fn caption_buttons(&self, window: &Window, t: Theme, cx: &Context<Self>) -> Div {
+        let mut bar = div().flex().flex_none().h_full();
         for (id, glyph) in [
             ("minimize", 0xe921),
             (
@@ -446,7 +450,11 @@ impl Shell {
                 div()
                     .id(id)
                     .tab_index(0)
-                    .focus_visible(keyboard_focus(t.accent))
+                    // These buttons are transparent. A focus shadow would
+                    // fill the entire button behind the small caption glyph.
+                    .border_2()
+                    .border_color(transparent_black())
+                    .focus_visible(move |d| d.border_color(t.accent))
                     .h_full()
                     .w(px(46.))
                     .flex()

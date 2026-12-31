@@ -466,8 +466,10 @@ data="$GPUI_CHECK_DIR/camera"
 media="$GPUI_CHECK_DIR/roll"
 mkdir "$data" "$media"
 ffmpeg -v error -f lavfi -i testsrc2=size=480x270:rate=24 \
-    -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an "$media/01.mp4"
+    -vf drawbox=x=210:y=105:w=60:h=60:color=red:t=fill -t 20 -c:v libx264 -preset ultrafast -an \
+    -metadata location="+00.0000+000.0000/" "$media/01.mp4"
 ffmpeg -v error -f lavfi -i color=lime:size=480x270 -frames:v 1 -threads 1 "$media/02-person.png"
+ffmpeg -v error -f lavfi -i color=cyan:size=256x256 -frames:v 1 -threads 1 "$data/map.png"
 python3 - "$data" "$media" <<'PY'
 import json, pathlib, sqlite3, sys
 root, media = map(pathlib.Path, sys.argv[1:])
@@ -475,11 +477,18 @@ with sqlite3.connect(root / 'library.db') as db:
     db.execute('CREATE TABLE media(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, json TEXT NOT NULL)')
     db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.execute("insert into settings values('folders',?)", (json.dumps([dict(path=str(media),kind='Camera')]),))
+# Centre at a tile junction and include enough tiles to pan the larger map.
+with sqlite3.connect(root / 'camera-map-tiles.db') as db:
+    db.execute("CREATE TABLE tiles(id TEXT PRIMARY KEY, fetched INTEGER, etag TEXT, png BLOB)")
+    tile = (root / 'map.png').read_bytes()
+    for x in range(16382, 16386):
+        for y in range(16382, 16386):
+            db.execute("INSERT INTO tiles VALUES(?, strftime('%s','now'), NULL, ?)", (f'15/{x}/{y}.png', tile))
 PY
 keyboard="$GPUI_CHECK_DIR/keyboard"
 mkdir "$keyboard"
 printf '[Shortcuts]\nClear=Alt+Del\n' >"$keyboard/kdeglobals"
-XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$keyboard" XDG_CONFIG_DIRS="$keyboard" launch
+HTTPS_PROXY=http://127.0.0.1:1 XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$keyboard" XDG_CONFIG_DIRS="$keyboard" launch
 focus_app
 click 90 218
 # Clear from the middle using the desktop shortcut, undo, then redo.
@@ -553,14 +562,14 @@ sleep 0.4
 # Browse wraps from the last photo to the video and back. Switching back
 # to Zoom must keep the photo selected on the next wheel event.
 click 530 218
-click 932 28
+click 800 28
 move 490 400
 xdotool click 5
 sleep 0.6
 capture wheel-video
 xdotool click 4
 capture wheel-photo
-click 872 28
+click 740 28
 move 640 424
 xdotool click 5
 capture wheel-zoom
@@ -569,7 +578,7 @@ sleep 0.4
 # Inspect the video in the same panel and use the resized timeline.
 click 330 218
 sleep 0.8
-click 1182 30
+click 1050 30
 click 94 816
 move 240 816
 xdotool mousedown 1
@@ -578,8 +587,25 @@ xdotool mouseup 1
 move 600 730
 capture video-info
 capture video-still
+move 1160 380
+xdotool click --repeat 10 5
+sleep 0.3
+move 600 730
+move 640 730
+capture video-map
+click 1120 420
+move 600 400
+capture map-expanded
+xdotool mousedown 1
+move 655 430
+sleep 0.2
+move 710 460
+xdotool mouseup 1
+capture map-dragged
+xdotool key Escape
+capture map-closed
 # Starting a slideshow here should leave Info and restart playback.
-click 1080 28
+click 948 28
 sleep 0.6
 move 640 28; capture moving 1
 sleep 1; capture idle 1
@@ -617,6 +643,8 @@ launch -Stop
 # pan limit should allow the picture to leave the viewport.
 ffmpeg -v error -f lavfi -i color=red:size=270x480:rate=12 -t 30 -c:v mpeg4 -an "$media/03-upright.mp4"
 ffmpeg -v error -f lavfi -i color=lime:size=1280x850 -frames:v 1 -threads 1 "$media/04-upright.png"
+cp -p "$media/04-upright.png" "$media/05-details.png"
+cp -p "$media/04-upright.png" "$media/06-details.png"
 launch
 focus_app
 click 90 218
@@ -655,21 +683,21 @@ sleep 3.5
 capture single-photo-idle 1
 move 600 400
 capture single-photo-reveal
-# A clicked button owns keyboard focus until its toolbar goes away. Check
-# navigation, playback and closing after idle in both viewer layouts.
+# Check shortcuts after a button has taken focus and the pointer goes idle.
 click 640 816
 move 640 420
 sleep 3.2
 xdotool key Right
 sleep 0.8
 capture single-after-zoom
-click 935 28
+click 800 28
 move 640 420
 sleep 3.2
 xdotool key space
+capture single-paused
 sleep 3
 capture single-after-browse
-click 1080 28
+click 948 28
 sleep 0.8
 move 640 420
 xdotool key Tab
@@ -677,6 +705,20 @@ sleep 3.2
 capture slideshow-after-tab
 xdotool key Escape
 capture grid-after-idle
+# These two files have identical details below their filenames. A short
+# window forces scrolling even without any embedded camera metadata.
+xdotool key ctrl+f ctrl+a
+xdotool type details
+sleep 0.5
+click 330 218
+xdotool windowsize "$wid" 900 480
+xdotool key i
+capture details-top
+move 760 230
+xdotool click --repeat 2 5
+capture details-scrolled
+xdotool key Right
+capture details-next
 launch -Stop
 
 python3 - "$data" <<'PY'
@@ -708,6 +750,16 @@ assert max(pixels('video-info', '140:40:998:76')) > 180, 'Missing video info hea
 assert pixels('video-info', '2:2:492:421')[0] > 220, 'Video does not fit beside Info'
 assert pixels('video-info', '2:2:394:816')[1] > 140, 'Video seek missed the resized timeline'
 assert pixels('video-info', '600:300:200:250') == pixels('video-still', '600:300:200:250'), 'Paused video resumed after seek'
+for name in ['video-map', 'map-closed']:
+    panel = pixels(name, '260:600:1000:124')
+    colors = list(zip(panel[::3], panel[1::3], panel[2::3]))
+    assert sum(r < 30 and g > 220 and b > 220 for r,g,b in colors) > 30000, 'Missing map tiles in Info'
+    assert sum(r > 180 and g < 80 and b < 90 for r,g,b in colors) > 80, 'Missing location marker'
+for name, x, y in [('map-expanded', 640, 434), ('map-dragged', 750, 494)]:
+    r, g, b = pixels(name, f'2:2:{x}:{y}')[:3]
+    assert r > 200 and g < 70 and b < 90, 'Map marker did not follow the drag'
+    r, g, b = pixels(name, '2:2:530:430')[:3]
+    assert r < 30 and g > 220 and b > 220, 'Larger map missing'
 assert pixels('hold', center)[0] > 220, 'Skipped the last video frame hold'
 assert pixels('next', center)[1] > 220, 'Outside seek release stalled the slideshow'
 picture = '960:480:160:160'
@@ -720,18 +772,25 @@ assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'
 assert max(pixels('hover', '130:40:24:788')) > 100, 'Controls disappeared over Pause'
 pointer = '48:50:188:338'
 assert max(pixels('single-moving', pointer)) > 100, 'Missing cursor in single viewer'
-assert max(pixels('single-idle', pointer)) < 30, 'Single viewer kept the idle cursor'
+assert max(pixels('single-idle', pointer)) > 100, 'Single viewer hid the idle cursor'
 top = '2:2:640:28'
-assert pixels('single-idle', top)[0] > 220, 'Video did not reclaim the toolbar area'
-assert pixels('single-reveal', top)[0] < 60, 'Video toolbar stayed hidden on movement'
+for kind in ['single', 'single-photo']:
+    idle = kind + '-idle'
+    assert pixels(idle, '1280:56:0:0') == pixels(kind + '-reveal', '1280:56:0:0'), 'Toolbar changed on movement'
+    for x in (1165, 1211, 1257):
+        assert max(pixels(idle, f'18:18:{x-9}:19')) > 100, f'Missing window control at {x}'
+    zoom = '50:22:904:806' if kind == 'single' else '50:22:562:806'
+    assert pixels(idle, zoom) == pixels(kind + '-reveal', zoom) and max(pixels(idle, zoom)) > 100, 'Missing zoom level'
 for name in ['single-edge', 'single-pan']:
     for x in (150, 640, 1130):
         assert pixels(name, f'2:2:{x}:424')[0] > 220, f'Lost zoomed video in {name}'
-assert pixels('single-photo-idle', top)[1] > 220, 'Photo kept the idle toolbar'
-assert pixels('single-photo-idle', '2:2:640:820')[1] > 220, 'Photo kept the idle footer'
-assert pixels('single-photo-reveal', top)[1] < 60, 'Photo toolbar stayed hidden on movement'
-assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom hid'
-assert pixels('single-after-browse', top)[0] < 60, 'Space did not pause after Browse hid'
+assert pixels('single-after-zoom', center)[0] > 220, 'Right stopped working after Zoom'
+timeline = '460:12:340:810'
+assert pixels('single-paused', timeline) == pixels('single-after-browse', timeline), 'Space did not pause after Browse'
+assert pixels('details-scrolled', '160:36:100:10') != pixels('details-next', '160:36:100:10'), 'Photo did not change'
+details = '240:190:626:126'
+assert pixels('details-top', details) != pixels('details-scrolled', details), 'Info did not scroll'
+assert pixels('details-scrolled', details) == pixels('details-next', details), 'Info lost its position'
 assert pixels('slideshow-after-tab', top)[0] > 220, 'Slideshow did not enter the full viewport'
 assert max(pixels('slideshow-after-tab', '120:32:26:794')) < 30, 'Slideshow controls did not hide'
 assert max(pixels('grid-after-idle', center)) < 80, 'Escape stopped working after slideshow controls hid'

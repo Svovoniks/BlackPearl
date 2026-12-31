@@ -36,6 +36,9 @@ supplies streaming provider data through TMDB.
 Other sources include Wikipedia and [AniDB](https://anidb.net/api/anime-titles.xml.gz).
 Artwork retains its original attribution and license.
 
+My Camera map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+licensed under the Open Database License (ODbL).
+
 ## TizenSdb.Core 1.1.9
 
 The self-contained TV installer uses [TizenSdb.Core](https://github.com/PatrickSt1991/tizen-sdb)

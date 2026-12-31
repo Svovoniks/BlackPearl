@@ -3,10 +3,10 @@
 //! from a fresh, visible gallery listing can contribute a search result.
 use super::*;
 use encoder::{DIM, Vector, Vision};
+use rayon::prelude::*;
 use rusqlite::OpenFlags;
 use scenes::{MAX_SAMPLES, sample_times};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 const DATABASE: &str = "frames.db";
 // Timestamp, whole photo and four quadrants. No pixels or recognized text.
@@ -100,39 +100,71 @@ fn frames(entry: &Entry, vision: &mut Vision, cancel: &AtomicBool) -> Result<Vec
 pub(super) fn refresh(
     library: &Library,
     dir: &Path,
-    cancel: &AtomicBool,
+    job: &SearchJob,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let folders = library.camera_entries(None)?;
     let listing = library.camera_listing(&folders)?;
-    let files = listing.entries;
+    let mut files = listing.entries;
+    let cancel = &job.cancel;
     let db = Connection::open(dir.join(DATABASE))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS frames(id TEXT PRIMARY KEY, vectors BLOB NOT NULL) WITHOUT ROWID;")?;
     let mut old = prepare_index(&db, cancel)?;
-    let mut vision = None;
     let mut skipped = 0;
     let mut insert = db.prepare("INSERT OR REPLACE INTO frames VALUES(?1,?2)")?;
-    progress(0, files.len());
-    for (i, entry) in files.iter().enumerate() {
+    let total = files.len();
+    files.retain(|entry| !old.remove(&entry.id));
+    let mut pending = files.as_slice();
+    if pending.len() > 1 {
+        job.prepare_workers();
+    }
+    progress(total - pending.len(), total);
+
+    // Reuse one encoder per active worker. Recheck the speed between small
+    // batches, keeping all SQLite writes and progress updates on this thread.
+    let mut encoders = Vec::new();
+    let encode = |(encoder, entry): (&mut Vision, &Entry)| {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-        if !old.remove(&entry.id) {
-            if vision.is_none() {
-                vision = Some(Vision::open(dir)?);
+        if entry.validate(library).is_err() {
+            return Ok(Vec::new());
+        }
+        frames(entry, encoder, cancel)
+    };
+    while !pending.is_empty() {
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        let count = job.workers().min(pending.len());
+        let (batch, rest) = pending.split_at(count);
+        encoders.truncate(count);
+        if encoders.len() < count {
+            // Read and verify the weights once for all new sessions.
+            let weights = download::VISION.read(dir)?;
+            while encoders.len() < count {
+                ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                encoders.push(Vision::open(&weights)?);
             }
-            if entry.validate(library).is_ok() {
-                let bytes = frames(entry, vision.as_mut().unwrap(), cancel)?;
-                if !bytes.is_empty() && entry.validate(library).is_ok() {
-                    insert.execute(params![entry.id, bytes])?;
-                } else {
-                    skipped += 1;
-                }
+        }
+        let results = if count == 1 {
+            vec![encode((&mut encoders[0], &batch[0]))?]
+        } else {
+            encoders
+                .par_iter_mut()
+                .zip(batch)
+                .map(encode)
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (entry, bytes) in batch.iter().zip(results) {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            if !bytes.is_empty() && entry.validate(library).is_ok() {
+                insert.execute(params![entry.id, bytes])?;
             } else {
                 skipped += 1;
             }
         }
-        progress(i + 1, files.len());
+        pending = rest;
+        progress(total - pending.len(), total);
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     // An unreadable root, subfolder or file is not evidence of deletion.
     // Queries only use visible IDs. Reconcile removals on the next full walk.
     if listing.complete && !old.is_empty() {
@@ -265,7 +297,7 @@ mod tests {
         let count = || db.query_row("SELECT count(*) FROM frames", [], |r| r.get::<_, i32>(0));
         // There are no model weights here. Reconnecting can only succeed by
         // reusing the stored vectors of both original files.
-        let sync = || refresh(&library, dir.path(), &AtomicBool::new(false), |_, _| {});
+        let sync = || refresh(&library, dir.path(), &SearchJob::default(), |_, _| {});
         sync()?;
         assert_eq!(count()?, 2);
         fs::rename(&drive, &offline)?;

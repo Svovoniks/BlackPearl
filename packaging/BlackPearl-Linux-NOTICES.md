@@ -33,3 +33,6 @@ streaming provider data through TMDB. [TVmaze](https://www.tvmaze.com/api#licens
 provides series data under CC BY-SA. Other sources include Wikipedia and
 [AniDB](https://anidb.net/api/anime-titles.xml.gz). Artwork retains its original
 attribution and license.
+
+My Camera map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+licensed under the Open Database License (ODbL).

@@ -1,9 +1,6 @@
 use super::*;
-use crate::library::camera::search::Model;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use crate::library::camera::search::{Model, SearchJob};
+use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -21,7 +18,7 @@ enum Status {
 pub(super) struct CameraSearch {
     model: Option<Model>,
     status: Status,
-    cancel: Arc<AtomicBool>,
+    job: Arc<SearchJob>,
     refresh_again: bool,
 }
 
@@ -36,7 +33,7 @@ impl CameraSearch {
         Self {
             model,
             status,
-            cancel: Default::default(),
+            job: Default::default(),
             refresh_again: false,
         }
     }
@@ -53,11 +50,40 @@ impl Settings {
     pub fn camera_search_hint(&self) -> &'static str {
         match self.camera_search.status {
             Status::Downloading(_) => "Downloading…",
+            Status::Indexing(..) if self.camera_search.job.boost.load(Ordering::Relaxed) => {
+                "Fast indexing…"
+            }
             Status::Indexing(..) => "Indexing…",
             Status::Ready(_) => "",
             Status::Removing | Status::Cancelling => "Settings",
             Status::DownloadFailed | Status::IndexFailed | Status::RemoveFailed => "Check settings",
             Status::Absent => "Improve search",
+        }
+    }
+
+    pub fn camera_speed_action(&self) -> Option<(&'static str, &'static str)> {
+        let search = &self.camera_search;
+        if !matches!(search.status, Status::Indexing(..)) || !search.job.can_boost() {
+            return None;
+        }
+        let label = if search.job.boost.load(Ordering::Relaxed) {
+            "Normal speed"
+        } else {
+            "Speed up"
+        };
+        Some((
+            label,
+            "Fast indexing uses more CPU and memory for this run.",
+        ))
+    }
+
+    pub fn toggle_camera_speed(&mut self, cx: &mut Context<Self>) {
+        if self.camera_speed_action().is_some() {
+            self.camera_search
+                .job
+                .boost
+                .fetch_xor(true, Ordering::Relaxed);
+            cx.notify();
         }
     }
 
@@ -73,8 +99,8 @@ impl Settings {
 
     fn start_camera_job(&mut self, job: Status, cx: &mut Context<Self>) {
         let controller = &mut self.camera_search;
-        controller.cancel = Arc::default();
-        let cancel = controller.cancel.clone();
+        controller.job = Arc::default();
+        let control = controller.job.clone();
         let model = controller.model.clone();
         controller.status = job;
         let library = self.library.clone();
@@ -86,13 +112,13 @@ impl Settings {
                     *s = status;
                     changed
                 });
-                !cancel.load(Ordering::Relaxed) && !tx.is_closed()
+                !control.cancel.load(Ordering::Relaxed) && !tx.is_closed()
             };
             match job {
                 Status::Downloading(_) => {
                     match Model::install(&library, |n| report(Status::Downloading(n))) {
                         Ok(model) => (Some(model), Status::Ready(0)),
-                        Err(_) if cancel.load(Ordering::Relaxed) => (None, Status::Absent),
+                        Err(_) if control.cancel.load(Ordering::Relaxed) => (None, Status::Absent),
                         Err(_) => (None, Status::DownloadFailed),
                     }
                 }
@@ -101,15 +127,15 @@ impl Settings {
                     Err(_) => (model, Status::RemoveFailed),
                 },
                 _ => {
-                    let mut last = std::time::Instant::now();
+                    let mut last: Option<std::time::Instant> = None;
                     let result =
                         model
                             .as_ref()
                             .unwrap()
-                            .refresh(&library, &cancel, |done, total| {
-                                if done == 0 || last.elapsed() >= Duration::from_millis(200) {
+                            .refresh(&library, &control, |done, total| {
+                                if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
                                     report(Status::Indexing(done, total));
-                                    last = std::time::Instant::now();
+                                    last = Some(std::time::Instant::now());
                                 }
                             });
                     (
@@ -124,7 +150,7 @@ impl Settings {
                 let status = *rx.borrow_and_update();
                 if view
                     .update(cx, |s, cx| {
-                        if !s.camera_search.cancel.load(Ordering::Relaxed) {
+                        if !s.camera_search.job.cancel.load(Ordering::Relaxed) {
                             s.camera_search.status = status;
                             cx.notify();
                         }
@@ -140,7 +166,7 @@ impl Settings {
                 c.model = model;
                 c.status = status;
                 let again = std::mem::take(&mut c.refresh_again);
-                if matches!(job, Status::Indexing(..)) && c.cancel.load(Ordering::Relaxed) {
+                if matches!(job, Status::Indexing(..)) && c.job.cancel.load(Ordering::Relaxed) {
                     s.start_camera_job(Status::Removing, cx);
                 } else if (matches!(job, Status::Downloading(_)) || again)
                     && matches!(status, Status::Ready(_))
@@ -165,6 +191,8 @@ impl Settings {
             Status::Cancelling => "Cancelling download…".into(),
             Status::DownloadFailed => "Download failed. Check your connection, free space and installation. Filename search is still available.".into(),
             Status::Indexing(_,0) => "Checking camera folders…".into(),
+            Status::Indexing(n,total) if self.camera_search.job.boost.load(Ordering::Relaxed) =>
+                format!("Fast indexing · {n} of {total}. Using more CPU and memory until indexing finishes."),
             Status::Indexing(n,total) => format!("Indexing photos and videos on this device · {n} of {total}. You can keep browsing."),
             Status::Ready(0) => "Search by filename or description. Removing the model also clears its local search index.".into(),
             Status::Ready(n) => format!("Search by filename or description. Skipped {n} unreadable files. Refresh My Camera to retry."),
@@ -199,13 +227,22 @@ impl Settings {
             )),
             Status::Downloading(_) => {
                 card.child(self.button("camera-cancel", "Cancel", true, cx, |s, _, _| {
-                    s.camera_search.cancel.store(true, Ordering::Relaxed);
+                    s.camera_search.job.cancel.store(true, Ordering::Relaxed);
                     s.camera_search.status = Status::Cancelling;
                     Ok(())
                 }))
             }
             Status::Cancelling | Status::Removing => card,
             _ => {
+                if let Some((label, tip)) = self.camera_speed_action() {
+                    card = card.child(
+                        self.button("camera-speed", label, true, cx, |s, _, cx| {
+                            s.toggle_camera_speed(cx);
+                            Ok(())
+                        })
+                        .tooltip(crate::theme::hint(tip, self.theme)),
+                    );
+                }
                 if status == Status::IndexFailed {
                     card =
                         card.child(self.button("camera-retry", "Retry", true, cx, |s, _, cx| {
@@ -216,7 +253,7 @@ impl Settings {
                 card.child(
                     self.button("camera-remove", "Remove model", true, cx, |s, _, cx| {
                         if matches!(s.camera_search.status, Status::Indexing(..)) {
-                            s.camera_search.cancel.store(true, Ordering::Relaxed);
+                            s.camera_search.job.cancel.store(true, Ordering::Relaxed);
                             s.camera_search.status = Status::Removing;
                         } else {
                             s.start_camera_job(Status::Removing, cx);
