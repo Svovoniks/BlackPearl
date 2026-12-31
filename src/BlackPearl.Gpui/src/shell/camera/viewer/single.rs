@@ -81,6 +81,19 @@ struct View {
 }
 
 impl View {
+    // Render video into a buffer fitted to the actual picture. Treat a
+    // fitted video as 100% and leave letterboxing outside the zoomable image.
+    fn video(area: Size<Pixels>, aspect: Option<f32>) -> Self {
+        let native = match aspect {
+            Some(ratio) if area.width / area.height > ratio => {
+                size(area.height * ratio, area.height)
+            }
+            Some(ratio) => size(area.width, area.width / ratio),
+            None => area,
+        };
+        Self { area, native }
+    }
+
     fn fit(&self) -> f32 {
         (self.area.width / self.native.width).min(self.area.height / self.native.height)
     }
@@ -126,7 +139,14 @@ impl Zoom {
         let focus = at.map_or_else(Point::default, |p| {
             p - point(px(0.), px(HEADER)) - view.area.center()
         });
-        let pan = focus - (focus - view.limit(self.pan, old)) * (scale / old);
+        // Over a black bar, anchor at the closest edge of the picture.
+        let previous = view.limit(self.pan, old);
+        let half = view.extent(old).center();
+        let focus = point(
+            focus.x.clamp(previous.x - half.x, previous.x + half.x),
+            focus.y.clamp(previous.y - half.y, previous.y + half.y),
+        );
+        let pan = focus - (focus - previous) * (scale / old);
         self.pan = view.limit(pan, scale);
         self.scale = new;
     }
@@ -145,8 +165,15 @@ impl Viewer {
         }
     }
 
+    pub(super) fn single_pinned(&self) -> bool {
+        self.single.info || self.single.drag.is_some() || self.seeking
+    }
+
     fn single_area(&self, w: &Window) -> Size<Pixels> {
         let window = w.viewport_size();
+        if !self.visible {
+            return window;
+        }
         let panel = if self.single.info { DETAILS } else { 0. };
         size(
             (window.width - px(panel)).max(px(1.)),
@@ -159,13 +186,10 @@ impl Viewer {
         self.ready?;
         let pixels = self.frame.as_ref()?.size(0);
         let area = self.single_area(w);
-        // mpv renders into a buffer sized to the stage (including letterboxing).
-        // Use Fit as the video's 100% reference, independent of output resolution.
-        let native = if self.is_video() {
-            area
-        } else {
-            pixels.map(|n| px(u32::from(n) as f32 / w.scale_factor()))
-        };
+        if self.is_video() {
+            return Some(View::video(area, self.aspect));
+        }
+        let native = pixels.map(|n| px(u32::from(n) as f32 / w.scale_factor()));
         Some(View { area, native })
     }
 
@@ -210,6 +234,7 @@ impl Viewer {
 impl Shell {
     fn toggle_single_info(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(v) = self.camera.viewer.as_mut().filter(|v| !v.show) {
+            v.reveal();
             v.single.info = !v.single.info;
             if !v.single.info {
                 // The focused close button is about to leave the focus tree.
@@ -227,10 +252,11 @@ impl Shell {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(v) = self.camera.viewer.as_mut().filter(|v| !v.show)
-            && let Some(view) = v.view(w)
-        {
-            v.single.zoom.change(&view, by, at);
+        if let Some(v) = self.camera.viewer.as_mut().filter(|v| !v.show) {
+            v.reveal();
+            if let Some(view) = v.view(w) {
+                v.single.zoom.change(&view, by, at);
+            }
             cx.notify();
         }
     }
@@ -747,8 +773,10 @@ impl Shell {
     pub(super) fn single_viewer(&self, v: &Viewer, w: &Window, cx: &Context<Self>) -> Div {
         let t = Theme::new("", false);
         let area = v.single_area(w);
+        v.over_controls.clear();
         if let Some(video) = &v.video {
-            let (width, height) = crate::player::output_size_for(w, area);
+            let picture = View::video(area, v.aspect);
+            let (width, height) = crate::player::output_size_for(w, picture.native);
             video.resize(width, height);
         }
         let mut stage = div()
@@ -804,9 +832,13 @@ impl Shell {
                             .object_fit(ObjectFit::Fill),
                     ),
             );
-            column = column
-                .child(stage)
-                .child(self.single_footer(v, &view, t, cx));
+            column = column.child(stage).when(v.visible, |d| {
+                d.child(
+                    self.single_footer(v, &view, t, cx)
+                        .relative()
+                        .child(v.over_controls.area()),
+                )
+            });
         } else {
             column = column.child(stage.child(if v.error {
                 "Could not open this file."
@@ -814,7 +846,7 @@ impl Shell {
                 "Opening…"
             }));
         }
-        if v.order.len() > 1 {
+        if v.visible && v.order.len() > 1 {
             for (id, dir, glyph, tip) in [
                 ("viewer-prev", -1, 0xe76b, "Previous (←)"),
                 ("viewer-next", 1, 0xe76c, "Next (→)"),
@@ -831,6 +863,7 @@ impl Shell {
                         .bg(black().opacity(0.66))
                         .border_1()
                         .border_color(white().opacity(0.22))
+                        .child(v.over_controls.area())
                         .child(icon(glyph, 18., white()))
                         .tooltip(hint(tip, t))
                         .on_click(cx.listener(move |s, _, w, cx| s.camera_step(dir, w, cx))),
@@ -842,9 +875,16 @@ impl Shell {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .relative()
             .bg(rgb(0x090b0a))
             .text_color(t.ink)
-            .child(self.single_header(v, w, t, cx))
+            .when(v.visible, |d| {
+                d.child(
+                    self.single_header(v, w, t, cx)
+                        .relative()
+                        .child(v.over_controls.area()),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -854,17 +894,33 @@ impl Shell {
                     .child(column.relative())
                     .when(v.single.info, |d| d.child(self.single_details(v, t, cx))),
             )
+            .when(
+                v.cursor_idle
+                    && !v.single_pinned()
+                    && w.is_window_hovered()
+                    && cx.is_cursor_visible(),
+                |d| d.child(v.over_controls.idle_cursor()),
+            )
+            .on_mouse_exit(cx.listener(|s, _, _, _| {
+                if let Some(v) = &s.camera.viewer {
+                    v.over_controls.clear();
+                }
+            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
-                if let Some(v) = s.camera.viewer.as_mut()
-                    && v.seeking
-                {
+                let Some(v) = s.camera.viewer.as_mut() else {
+                    return;
+                };
+                if !v.visible || v.cursor_idle {
+                    cx.notify();
+                }
+                v.reveal();
+                if v.seeking {
                     v.seeking = e.dragging();
                     if v.seeking {
                         v.scrub(e.position.x);
                     }
                     cx.notify();
-                } else if let Some(v) = s.camera.viewer.as_mut()
-                    && let Some(previous) = v.single.drag.take()
+                } else if let Some(previous) = v.single.drag.take()
                     && let Some(view) = v.view(w)
                 {
                     if e.dragging() {
@@ -934,6 +990,31 @@ mod tests {
         zoom.change(&view, Change::Fit, None);
         assert_eq!(zoom.pan, Point::default());
         assert_eq!(zoom.scale(&view), 0.5);
+    }
+
+    #[test]
+    fn portrait_video_pan_and_edge_zoom_stay_on_the_picture() {
+        let view = View::video(size(px(1280.), px(726.)), Some(270. / 480.));
+        assert_eq!(view.native, size(px(408.375), px(726.)));
+        let mut zoom = Zoom::default();
+        for _ in 0..7 {
+            zoom.change(
+                &view,
+                Change::By(super::STEP),
+                Some(point(px(1190.), px(320.))),
+            );
+        }
+        let scale = zoom.scale(&view);
+        let max_x = (view.native.width * scale - view.area.width) / 2.;
+        assert!(max_x > px(0.));
+        // After five steps the video is still narrower than the viewport.
+        // Only the last two zooms move the picture around the pointer.
+        let anchor = px(1190.) - view.area.width / 2.;
+        assert_eq!(zoom.pan.x, anchor - anchor * super::STEP.powi(2));
+        assert!(zoom.pan.x.abs() <= max_x);
+        assert_eq!(view.limit(point(px(2100.), px(0.)), scale).x, max_x);
+        let wide = View::video(size(px(800.), px(900.)), Some(2.));
+        assert_eq!(wide.limit(point(px(0.), px(2000.)), 3.).y, px(150.));
     }
 
     #[test]

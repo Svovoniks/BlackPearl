@@ -2,17 +2,37 @@ use super::*;
 use crate::input::{InputEvent, TextInput};
 use crate::library::camera::search::{self, spelling::Suggestions};
 
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+
+type Listing = Shared<BoxFuture<'static, Option<Arc<[Entry]>>>>;
+
 #[derive(Default)]
 pub(super) struct Search {
     pub query: String,
     pub suggestions: Suggestions,
     // Reuse the recursive listing while refining a query. Refresh, clearing
     // the input and navigating all go back to a live directory read.
-    pub files: Option<Arc<[Entry]>>,
+    pub listing: Option<Listing>,
     pub task: Option<Task<()>>,
     pub ranked: Option<Arc<[Entry]>>,
     pub sort: Option<usize>,
     original_scroll: Option<UniformListScrollHandle>,
+}
+
+impl Search {
+    // The shared future owns the background walk, even when a newer query
+    // replaces the waiter. Its completed value is the cache for this scope.
+    pub(super) fn list_once(
+        &mut self,
+        walk: impl Future<Output = Option<Arc<[Entry]>>> + Send + 'static,
+    ) -> Listing {
+        self.listing
+            .get_or_insert_with(|| walk.boxed().shared())
+            .clone()
+    }
 }
 
 impl Shell {
@@ -74,7 +94,7 @@ impl Shell {
             if let Some(scroll) = c.search.original_scroll.take() {
                 c.grid = scroll;
             }
-            c.search.files = None;
+            c.search.listing = None;
             c.search.sort = None;
         } else {
             if c.search.query.is_empty() {
@@ -241,6 +261,14 @@ pub(super) struct Results {
     pub suggestions: Suggestions,
 }
 
+pub(super) fn catalog(db: Library, folder: Option<Entry>) -> anyhow::Result<Arc<[Entry]>> {
+    let roots = match folder {
+        Some(folder) => vec![folder],
+        None => db.camera_entries(None)?,
+    };
+    Ok(db.camera_slides(&roots)?.into())
+}
+
 pub(super) fn lookup(
     db: Library,
     folder: Option<Entry>,
@@ -256,16 +284,7 @@ pub(super) fn lookup(
             ranked: false,
         });
     }
-    let files = match files {
-        Some(files) => files,
-        None => {
-            let roots = match folder {
-                Some(folder) => vec![folder],
-                None => db.camera_entries(None)?,
-            };
-            db.camera_slides(&roots)?.into()
-        }
-    };
+    let files = files.ok_or_else(|| anyhow::anyhow!("Camera folder unavailable"))?;
     // An exact filename takes precedence, including names missing from
     // the dictionary. Otherwise search the same completion with or without CLIP.
     let mut entries = search::filenames(&files, query);
@@ -317,7 +336,31 @@ impl Results {
 
 #[cfg(test)]
 mod tests {
-    use super::{Library, lookup, search};
+    use super::{Library, catalog, lookup, search};
+
+    #[test]
+    fn typing_shares_an_unfinished_listing_until_refresh() {
+        use futures_util::FutureExt;
+        use std::sync::Arc;
+        let mut search = super::Search::default();
+        let (tx, rx) = async_channel::bounded(1);
+        let first = search.list_once(async move { rx.recv().await.ok() });
+        // Dropping the old request must leave the same walk in progress.
+        assert!(first.now_or_never().is_none());
+        let next = search.list_once(async { panic!("started a second walk") });
+        let files: Arc<[super::Entry]> = Arc::from([]);
+        tx.try_send(Arc::clone(&files)).unwrap();
+        assert!(Arc::ptr_eq(&files, &next.now_or_never().unwrap().unwrap()));
+        let cached = search.list_once(async { panic!("walked again after completion") });
+        assert!(Arc::ptr_eq(
+            &files,
+            &cached.now_or_never().unwrap().unwrap()
+        ));
+        search.listing = None;
+        let fresh = search.list_once(async { None });
+        assert!(fresh.now_or_never().unwrap().is_none());
+    }
+
     use crate::library::LibraryFolder;
     use std::fs;
 
@@ -339,7 +382,8 @@ mod tests {
             kind: "Camera".into(),
         }])?;
         db.set_exclusions(&[album.join("Skip").to_string_lossy().into()])?;
-        let search = |query: &str| lookup(db.clone(), None, query, None);
+        let search =
+            |query: &str| lookup(db.clone(), None, query, Some(catalog(db.clone(), None)?));
         let found = search("КОШКА дождь")?;
         assert_eq!(found.entries.len(), 1);
         assert_eq!(found.entries[0].path, album.join("Trips/Кошка в дождь.MP4"));
@@ -355,7 +399,12 @@ mod tests {
         assert_eq!(typo.suggestions.choices(), ["дождь"]);
         let root = db.camera_entries(None)?.remove(0);
         let trips = db.camera_entries(Some(&root))?.remove(0);
-        let scoped = lookup(db.clone(), Some(trips), "дождь", None)?;
+        let scoped = lookup(
+            db.clone(),
+            None,
+            "дождь",
+            Some(catalog(db.clone(), Some(trips))?),
+        )?;
         assert_eq!(scoped.entries.len(), 1);
         assert!(search("unrelated")?.entries.is_empty());
         assert!(search("")?.catalog.is_none());

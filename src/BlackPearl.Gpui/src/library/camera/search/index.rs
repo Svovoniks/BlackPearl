@@ -104,7 +104,8 @@ pub(super) fn refresh(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let folders = library.camera_entries(None)?;
-    let files = library.camera_slides(&folders)?;
+    let listing = library.camera_listing(&folders)?;
+    let files = listing.entries;
     let db = Connection::open(dir.join(DATABASE))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS frames(id TEXT PRIMARY KEY, vectors BLOB NOT NULL) WITHOUT ROWID;")?;
@@ -132,11 +133,15 @@ pub(super) fn refresh(
         }
         progress(i + 1, files.len());
     }
-    let tx = db.unchecked_transaction()?;
-    for id in old {
-        tx.execute("DELETE FROM frames WHERE id=?1", [id])?;
+    // An unreadable root, subfolder or file is not evidence of deletion.
+    // Queries only use visible IDs. Reconcile removals on the next full walk.
+    if listing.complete && !old.is_empty() {
+        let tx = db.unchecked_transaction()?;
+        for id in old {
+            tx.execute("DELETE FROM frames WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(skipped)
 }
 
@@ -228,6 +233,55 @@ mod tests {
             bytes.resize(bytes.len() + stride - RECORD, 0xff);
         }
         bytes
+    }
+
+    #[test]
+    fn disconnected_camera_keeps_vectors_until_a_complete_walk() -> Result<()> {
+        use crate::library::LibraryFolder;
+        let dir = tempfile::tempdir()?;
+        let library = Library::open(&dir.path().join("profile"))?;
+        let online = dir.path().join("online");
+        let drive = dir.path().join("drive");
+        let offline = dir.path().join("offline");
+        let folders = [&online, &drive].map(|root| LibraryFolder {
+            path: root.to_string_lossy().into_owned(),
+            kind: "Camera".into(),
+        });
+        for root in [&online, &drive] {
+            fs::create_dir(root)?;
+            fs::write(root.join("photo.jpg"), [])?;
+        }
+        library.set_folders(&folders)?;
+        let visible = || library.camera_slides(&library.camera_entries(None)?);
+        let db = Connection::open(dir.path().join(DATABASE))?;
+        db.execute_batch("CREATE TABLE frames(id TEXT PRIMARY KEY, vectors BLOB NOT NULL)")?;
+        db.pragma_update(None, "user_version", FORMAT)?;
+        for entry in visible()? {
+            db.execute(
+                "INSERT INTO frames VALUES(?1,?2)",
+                params![entry.id, video(RECORD)],
+            )?;
+        }
+        let count = || db.query_row("SELECT count(*) FROM frames", [], |r| r.get::<_, i32>(0));
+        // There are no model weights here. Reconnecting can only succeed by
+        // reusing the stored vectors of both original files.
+        let sync = || refresh(&library, dir.path(), &AtomicBool::new(false), |_, _| {});
+        sync()?;
+        assert_eq!(count()?, 2);
+        fs::rename(&drive, &offline)?;
+        sync()?;
+        assert_eq!(count()?, 2);
+        assert_eq!(scores(dir.path(), &visible()?, &[0.; DIM])?.len(), 1);
+        fs::rename(&offline, &drive)?;
+        sync()?;
+        assert_eq!(count()?, 2);
+        fs::remove_file(drive.join("photo.jpg"))?;
+        sync()?;
+        assert_eq!(count()?, 1);
+        library.set_folders(&folders[1..])?;
+        sync()?;
+        assert_eq!(count()?, 0);
+        Ok(())
     }
 
     #[test]

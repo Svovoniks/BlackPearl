@@ -22,6 +22,7 @@ fn slide_layers(progress: f32) -> (f32, f32) {
 struct Slide {
     frame: Arc<RenderImage>,
     video: Option<Session>,
+    aspect: Option<f32>,
 }
 
 type Load = Task<Option<Slide>>;
@@ -70,6 +71,7 @@ impl Preloads {
                 Task::ready(Some(Slide {
                     frame: frame.clone(),
                     video: None,
+                    aspect: None,
                 })),
             );
         }
@@ -98,6 +100,7 @@ fn load_slide(
                 return Some(Slide {
                     frame: decode(&entry, &db, true)?,
                     video: None,
+                    aspect: None,
                 });
             }
             // Start paused before loading the file, so no sound or time can leak
@@ -118,6 +121,7 @@ fn load_slide(
             })
             .ok()?;
             let start = Instant::now();
+            let mut aspect = None;
             loop {
                 let updates = session.take();
                 if updates.error.is_some()
@@ -126,10 +130,14 @@ fn load_slide(
                 {
                     return None;
                 }
+                if let Some(state) = updates.state {
+                    aspect = state.aspect.or(aspect);
+                }
                 if let Some(frame) = updates.frame {
                     return Some(Slide {
                         frame: video_frame(frame)?,
                         video: Some(session),
+                        aspect,
                     });
                 }
                 executor.timer(Duration::from_millis(15)).await;
@@ -184,6 +192,7 @@ pub(super) struct Viewer {
     advance: Option<Advance>,
     playback: Option<Task<()>>,
     video: Option<Session>,
+    aspect: Option<f32>,
     position: i64,
     duration: i64,
     seeking: bool,
@@ -266,6 +275,7 @@ impl Viewer {
         }
         self.at = at;
         self.video = None;
+        self.aspect = None;
         self.position = 0;
         self.duration = 0;
         self.seeking = false;
@@ -278,6 +288,7 @@ impl Viewer {
 
     fn present(&mut self, slide: Option<Slide>, volume: u8, cx: &mut Context<Shell>) {
         if let Some(slide) = slide {
+            self.aspect = slide.aspect;
             self.accept(Some(slide.frame), cx);
             if let Some(video) = slide.video {
                 video.send(Command::Volume(volume));
@@ -359,6 +370,10 @@ impl Viewer {
                 if let Some(state) = &changes.state
                     && state.ready
                 {
+                    if state.aspect.is_some() && self.aspect != state.aspect {
+                        self.aspect = state.aspect;
+                        cx.notify();
+                    }
                     if self.duration != state.duration
                         || (!self.seeking && self.position != state.position && !state.ended)
                     {
@@ -388,10 +403,10 @@ impl Viewer {
                 }
             }
         }
-        if !self.show {
+        if !self.show && (self.single_pinned() || self.error || self.ready.is_none()) {
             return false;
         }
-        if (self.ready.is_some() || self.ended) && !self.paused {
+        if self.show && (self.ready.is_some() || self.ended) && !self.paused {
             self.elapsed += self.sample.elapsed();
         }
         let idle = self.controls.elapsed();
@@ -409,7 +424,7 @@ impl Viewer {
             cx.notify();
         }
         self.sample = Instant::now();
-        if self.paused {
+        if !self.show || self.paused {
             return false;
         }
         if self.ended {
@@ -469,6 +484,7 @@ impl Shell {
             advance: None,
             playback: None,
             video: None,
+            aspect: None,
             position: 0,
             duration: 0,
             seeking: false,

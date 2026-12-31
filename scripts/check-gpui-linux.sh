@@ -611,6 +611,52 @@ capture playing
 sleep 0.75; capture later
 sleep 4; capture advanced
 launch -Stop
+
+# Test the single viewer independently of slideshow playback. A portrait
+# video has wide side bars. Neither zooming over a bar nor dragging to a
+# pan limit should allow the picture to leave the viewport.
+ffmpeg -v error -f lavfi -i color=red:size=270x480:rate=12 -t 30 -c:v mpeg4 -an "$media/03-upright.mp4"
+ffmpeg -v error -f lavfi -i color=lime:size=1280x850 -frames:v 1 -threads 1 "$media/04-upright.png"
+launch
+focus_app
+click 90 218
+xdotool key ctrl+f
+xdotool type upright
+sleep 0.5
+click 330 218
+sleep 0.8
+move 200 350
+capture single-moving 1
+sleep 3
+capture single-idle 1
+move 215 350
+capture single-reveal
+xdotool key space
+move 1190 320
+xdotool click --repeat 7 --delay 100 4
+capture single-edge
+xdotool key 0
+sleep 0.4
+move 640 424
+xdotool click --repeat 7 --delay 100 4
+for drag in 1 2; do
+    move 110 315
+    xdotool mousedown 1
+    sleep 0.12
+    move 1110 315
+    sleep 0.12
+    xdotool mouseup 1
+    sleep 0.6
+done
+capture single-pan
+xdotool key Right
+move 640 420
+sleep 3.5
+capture single-photo-idle 1
+move 600 400
+capture single-photo-reveal
+launch -Stop
+
 python3 - "$data" <<'PY'
 import pathlib, subprocess, sys
 def pixels(name, crop):
@@ -650,6 +696,18 @@ pointer = '60:54:620:0'
 assert max(pixels('moving', pointer)) > 100, 'Missing camera cursor after motion'
 assert max(pixels('idle', pointer)) < 10, 'Idle cursor stayed over the picture'
 assert max(pixels('hover', '130:40:24:788')) > 100, 'Controls disappeared over Pause'
+pointer = '48:50:188:338'
+assert max(pixels('single-moving', pointer)) > 100, 'Missing cursor in single viewer'
+assert max(pixels('single-idle', pointer)) < 30, 'Single viewer kept the idle cursor'
+top = '2:2:640:28'
+assert pixels('single-idle', top)[0] > 220, 'Video did not reclaim the toolbar area'
+assert pixels('single-reveal', top)[0] < 60, 'Video toolbar stayed hidden on movement'
+for name in ['single-edge', 'single-pan']:
+    for x in (150, 640, 1130):
+        assert pixels(name, f'2:2:{x}:424')[0] > 220, f'Lost zoomed video in {name}'
+assert pixels('single-photo-idle', top)[1] > 220, 'Photo kept the idle toolbar'
+assert pixels('single-photo-idle', '2:2:640:820')[1] > 220, 'Photo kept the idle footer'
+assert pixels('single-photo-reveal', top)[1] < 60, 'Photo toolbar stayed hidden on movement'
 PY
 
 # Move a real file during Up next. The watch folder must be separate from

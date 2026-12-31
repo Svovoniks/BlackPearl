@@ -377,11 +377,16 @@ fn link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
+struct CameraListing {
+    entries: Vec<Entry>,
+    complete: bool,
+}
+
 impl Library {
     pub fn camera_entries(&self, directory: Option<&Entry>) -> Result<Vec<Entry>> {
         let plan = Plan::read(&self.connect()?)?;
         let mut entries = if let Some(parent) = directory {
-            self.camera_children(parent, &plan)?
+            self.camera_children(parent, &plan)?.entries
         } else {
             plan.folders
                 .iter()
@@ -393,11 +398,16 @@ impl Library {
         Ok(entries)
     }
 
-    fn camera_children(&self, parent: &Entry, plan: &Plan) -> Result<Vec<Entry>> {
+    fn camera_children(&self, parent: &Entry, plan: &Plan) -> Result<CameraListing> {
+        let mut complete = true;
         let mut entries = Vec::new();
         ensure!(parent.kind == Kind::Folder, "Choose a folder");
         parent.validate_in(self, plan)?;
-        for child in fs::read_dir(&parent.path)?.flatten() {
+        for child in fs::read_dir(&parent.path)? {
+            let Ok(child) = child else {
+                complete = false;
+                continue;
+            };
             let path = child.path();
             if path.to_str().is_none()
                 || plan.excluded(&path)
@@ -406,7 +416,10 @@ impl Library {
             {
                 continue;
             }
-            let Ok(meta) = child.metadata() else { continue };
+            let Ok(meta) = child.metadata() else {
+                complete = false;
+                continue;
+            };
             if link(&meta) {
                 continue;
             }
@@ -428,12 +441,17 @@ impl Library {
                 (kind != Kind::Folder).then_some(&meta),
             ));
         }
-        Ok(entries)
+        Ok(CameraListing { entries, complete })
     }
 
     /// Use the gallery's visibility rules at every depth. A directory can be
     /// both an explicit selection and a descendant of another selection.
     pub fn camera_slides(&self, folders: &[Entry]) -> Result<Vec<Entry>> {
+        Ok(self.camera_listing(folders)?.entries)
+    }
+
+    fn camera_listing(&self, folders: &[Entry]) -> Result<CameraListing> {
+        let mut complete = true;
         let plan = Plan::read(&self.connect()?)?;
         let mut files = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -445,8 +463,12 @@ impl Library {
                 continue;
             }
             let children = match self.camera_children(&folder, &plan) {
-                Ok(entries) => entries,
+                Ok(listing) => {
+                    complete &= listing.complete;
+                    listing.entries
+                }
                 Err(error) => {
+                    complete = false;
                     // One disconnected drive or unreadable subfolder should
                     // not prevent playback of the remaining visible files.
                     failure = Some(error);
@@ -466,7 +488,10 @@ impl Library {
             return Err(error);
         }
         sort_by_name(&mut files);
-        Ok(files)
+        Ok(CameraListing {
+            entries: files,
+            complete,
+        })
     }
 }
 

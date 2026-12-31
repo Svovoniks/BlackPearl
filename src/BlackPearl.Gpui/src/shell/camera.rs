@@ -357,7 +357,7 @@ fn button(id: impl Into<ElementId>, t: Theme) -> Stateful<Div> {
 
 impl Shell {
     pub(super) fn load_camera(&mut self, cx: &mut Context<Self>) {
-        self.camera.search.files = None;
+        self.camera.search.listing = None;
         self.request_camera(false, cx);
     }
     fn request_camera(&mut self, typing: bool, cx: &mut Context<Self>) {
@@ -379,19 +379,28 @@ impl Shell {
         c.error = false;
         let db = self.library.clone();
         let folder = c.trail.last().map(|(e, _)| e.clone());
-        let files = c.search.files.clone();
+        let listing = (!c.search.query.is_empty()).then(|| {
+            let executor = cx.background_executor().clone();
+            let db = db.clone();
+            let folder = folder.clone();
+            c.search.list_once(async move {
+                if typing {
+                    executor.timer(Duration::from_millis(55)).await;
+                }
+                executor
+                    .spawn(async move { search::catalog(db, folder).ok() })
+                    .await
+            })
+        });
         let model = self.settings.read(cx).camera_model();
         let query = c.search.query.clone();
         let minimum = c.prefs.minimum_confidence;
         c.search.task = Some(cx.spawn(async move |this, cx| {
             let start = Instant::now();
-            if typing && files.is_none() && !query.is_empty() {
-                // Coalesce the first directory walk. Subsequent filename
-                // searches can use the existing listing on every keystroke.
-                cx.background_executor()
-                    .timer(Duration::from_millis(55))
-                    .await;
-            }
+            let files = match listing {
+                Some(walk) => walk.await,
+                None => None,
+            };
             let term = query.clone();
             let mut result = cx
                 .background_executor()
@@ -412,7 +421,6 @@ impl Shell {
                     if rev != c.revision {
                         return false;
                     }
-                    c.search.files = names.catalog.clone();
                     if !names.suggestions.choices().is_empty() {
                         c.search.suggestions = names.suggestions.clone();
                         cx.notify();
@@ -451,12 +459,11 @@ impl Shell {
                 match result {
                     Ok(search::Results {
                         mut entries,
-                        catalog,
+                        catalog: _,
                         note,
                         ranked,
                         suggestions,
                     }) => {
-                        c.search.files = catalog;
                         c.search.suggestions = suggestions;
                         c.notice = note;
                         if ranked {
@@ -482,7 +489,10 @@ impl Shell {
                             .collect::<Vec<_>>()
                             .join(" · ");
                     }
-                    Err(_) => c.error = true,
+                    Err(_) => {
+                        c.search.listing = None;
+                        c.error = true;
+                    }
                 }
                 cx.notify();
             });
