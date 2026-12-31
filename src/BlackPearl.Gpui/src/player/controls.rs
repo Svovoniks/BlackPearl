@@ -1320,11 +1320,13 @@ impl Player {
                         )
                         .child(
                             self.button(Action::CancelNext, cx)
+                                .occlude()
                                 .size(px(30.))
                                 .child(icon(0xe711, 11., rgb(INK).into())),
                         )
                         .child(
                             self.button(Action::PlayNow, cx)
+                                .occlude()
                                 .h(px(30.))
                                 .px(px(10.))
                                 .rounded(px(8.))
@@ -1556,12 +1558,7 @@ impl Player {
             self.activate(Action::Fullscreen, window, cx);
             cx.stop_propagation();
         } else if self.pip == Some(window.window_handle()) {
-            let edge = resize_edge(event.position, window.viewport_size());
-            if let Some(edge) = edge {
-                window.start_window_resize(edge)
-            } else {
-                crate::window_controls::move_video_window(window)
-            }
+            crate::window_controls::move_video_window(window)
         } else if self.session.is_some() {
             self.pending_click = Some(Instant::now());
         }
@@ -1711,15 +1708,6 @@ impl Render for Player {
             .then(|| resize_edge(window.mouse_position(), viewport))
             .flatten();
         let mut root = crate::window_controls::fill_surface(div(), window)
-            .when_some(edge, |d, edge| {
-                use gpui::{CursorStyle::*, ResizeEdge::*};
-                d.cursor(match edge {
-                    TopLeft | BottomRight => ResizeUpLeftDownRight,
-                    TopRight | BottomLeft => ResizeUpRightDownLeft,
-                    Left | Right => ResizeLeftRight,
-                    Top | Bottom => ResizeUpDown,
-                })
-            })
             .id("player")
             .track_focus(&self.focus)
             .tab_group()
@@ -1754,6 +1742,7 @@ impl Render for Player {
                 .left_0()
                 .top_0()
                 .size_full()
+                .when(pip, |d| pip_resize_area(d, edge))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::surface_press));
             if audio_only {
                 surface = surface.child(self.music_view(layout, pip));
@@ -1825,7 +1814,9 @@ impl Render for Player {
             );
         }
         if pip && self.countdown.is_some() {
-            root = root.child(self.up_next(layout, true, cx));
+            // The countdown covers the bottom edge. Its buttons still take
+            // precedence over the resize area, just like the video controls.
+            root = root.child(pip_resize_area(self.up_next(layout, true, cx), edge));
         }
         if !pip {
             let offer = self.room.offer.as_ref().filter(|_| show_offer);
@@ -1892,25 +1883,46 @@ impl Render for Player {
     }
 }
 
+fn pip_resize_area(area: Div, edge: Option<gpui::ResizeEdge>) -> Div {
+    area.when_some(edge, |d, edge| {
+        use gpui::{CursorStyle::*, ResizeEdge::*};
+        d.cursor(match edge {
+            TopLeft | BottomRight => ResizeUpLeftDownRight,
+            TopRight | BottomLeft => ResizeUpRightDownLeft,
+            Left | Right => ResizeLeftRight,
+            Top | Bottom => ResizeUpDown,
+        })
+    })
+    // A quick second grab is still a resize. Handle it before the video's
+    // double-click action, using the press position even between frames.
+    .capture_any_mouse_down(|event, window, cx| {
+        if event.button == MouseButton::Left
+            && let Some(edge) = resize_edge(event.position, window.viewport_size())
+        {
+            crate::window_controls::resize_window(window, edge);
+            cx.stop_propagation();
+        }
+    })
+}
+
 fn resize_edge(
     p: gpui::Point<gpui::Pixels>,
     view: gpui::Size<gpui::Pixels>,
 ) -> Option<gpui::ResizeEdge> {
     use gpui::ResizeEdge::*;
-    match (
-        p.x < px(8.),
-        p.y < px(8.),
-        p.x > view.width - px(8.),
-        p.y > view.height - px(8.),
-    ) {
-        (true, true, _, _) => Some(TopLeft),
-        (_, true, true, _) => Some(TopRight),
-        (true, _, _, true) => Some(BottomLeft),
-        (_, _, true, true) => Some(BottomRight),
-        (true, _, _, _) => Some(Left),
-        (_, true, _, _) => Some(Top),
-        (_, _, true, _) => Some(Right),
-        (_, _, _, true) => Some(Bottom),
+    // Allow a wider diagonal grab without taking away the move area along
+    // the rest of the window. Even at minimum width the transport fits between corners.
+    let corner = px(16.);
+    let edge = px(8.);
+    match (p.x, p.y) {
+        (x, y) if x < corner && y < corner => Some(TopLeft),
+        (x, y) if x >= view.width - corner && y < corner => Some(TopRight),
+        (x, y) if x < corner && y >= view.height - corner => Some(BottomLeft),
+        (x, y) if x >= view.width - corner && y >= view.height - corner => Some(BottomRight),
+        (x, _) if x < edge => Some(Left),
+        (_, y) if y < edge => Some(Top),
+        (x, _) if x >= view.width - edge => Some(Right),
+        (_, y) if y >= view.height - edge => Some(Bottom),
         _ => None,
     }
 }
@@ -1941,6 +1953,27 @@ impl Render for ControlHint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pip_corners_allow_a_diagonal_grab_inside_the_edge_strips() {
+        use gpui::ResizeEdge::*;
+        for (w, h) in [(480., 270.), (135., 135.), (271., 481.)] {
+            let view = size(px(w), px(h));
+            let edge = |x, y| resize_edge(gpui::point(px(x), px(y)), view);
+            for (x, y) in [(4., 4.), (11., 11.), (15., 3.), (3., 15.)] {
+                assert_eq!(edge(x, h - y), Some(BottomLeft));
+                assert_eq!(edge(w - x, h - y), Some(BottomRight));
+                assert_eq!(edge(x, y), Some(TopLeft));
+                assert_eq!(edge(w - x, y), Some(TopRight));
+            }
+            assert_eq!(edge(20., h - 4.), Some(Bottom));
+            assert_eq!(edge(4., h - 20.), Some(Left));
+            assert_eq!(edge(w - 4., h - 20.), Some(Right));
+            assert_eq!(edge(20., h - 20.), None);
+            assert_eq!(edge(w / 2., h / 2.), None);
+        }
+    }
+
     #[test]
     fn pip_subtitles_clear_the_transport_only_while_visible() {
         for height in [135., 180., 270., 540.] {

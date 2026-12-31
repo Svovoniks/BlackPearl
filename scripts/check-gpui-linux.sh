@@ -408,6 +408,22 @@ for _ in range(50):
 assert position() >= paused + 5000, 'Playback did not retry the missed checkpoint'
 print('Picture kept advancing during a concurrent write and progress recovered.')
 PY
+# Xvfb has no window manager to carry out a resize, but a second grab
+# must stay in PiP. Only a double-click on the video should restore it.
+xdotool key i
+pip=$(timeout 8s xdotool search --sync --onlyvisible --name 'Picture in picture')
+xdotool windowfocus "$pip"
+eval "$(xdotool getwindowgeometry --shell "$pip")"
+for x in 11 "$((WIDTH - 11))"; do
+    xdotool mousemove --window "$pip" "$x" "$((HEIGHT - 11))" click --repeat 2 --delay 100 1
+    sleep 0.35
+    xdotool getwindowgeometry "$pip" >/dev/null || { echo "A corner grab closed the miniplayer"; exit 1; }
+done
+xdotool mousemove --window "$pip" "$((WIDTH / 2))" "$((HEIGHT / 2))" click --repeat 2 --delay 100 1
+sleep 0.6
+if xdotool search --onlyvisible --name 'Picture in picture' >/dev/null; then
+    echo "Double-clicking the video did not restore the full player"; exit 1
+fi
 launch -Stop
 
 # Seek almost to the end, then release outside the window and leave the

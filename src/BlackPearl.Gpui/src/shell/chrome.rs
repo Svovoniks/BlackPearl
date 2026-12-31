@@ -715,7 +715,7 @@ fn resize_handles(el: Div) -> Div {
                 .absolute()
                 .cursor(cursor)
                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    w.start_window_resize(edge);
+                    crate::window_controls::resize_window(w, edge);
                     cx.stop_propagation();
                 });
         let d = match edge {
