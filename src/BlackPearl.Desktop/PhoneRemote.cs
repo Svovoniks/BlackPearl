@@ -488,10 +488,7 @@ public partial class MainWindow
             {
                 var info = remote?.TvInfo(phone.Id);
                 if (info?.Version != null) texts.Children.Add(Line("TV app " + info.Version, size: 12.5));
-                var copyId = new Button { Content = "Copy TV update ID", HorizontalAlignment = HorizontalAlignment.Left };
-                copyId.Click += (_, _) => { try { Clipboard.SetText(phone.Id); } catch (System.Runtime.InteropServices.COMException) { SetStatus("Clipboard busy. Try again."); } };
                 var actions = new WrapPanel();
-                actions.Children.Add(copyId);
                 var check = new Button { Content = "Check for TV update", IsEnabled = remote != null };
                 check.Click += (_, _) => { remote?.CheckTvUpdate(phone.Id); RenderPhoneRemote(force: true); };
                 actions.Children.Add(check);
@@ -519,7 +516,7 @@ public partial class MainWindow
                         finally { automatic.IsEnabled = true; }
                     };
                     texts.Children.Add(automatic);
-                    texts.Children.Add(Line("Updates wait for the TV library to be open and idle for 90 seconds.", size: 12.5));
+                    texts.Children.Add(Line("Open the TV library to update now. Automatic updates wait 90 seconds.", size: 12.5));
                 }
                 foreach (Button button in actions.Children) button.Margin = new Thickness(0, 6, 8, 0);
                 texts.Children.Add(actions);

@@ -1,5 +1,4 @@
 using TizenSdb.SdbClient;
-using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using BlackPearl.Core;
@@ -10,77 +9,43 @@ static class TvReleaseFixture
     {
         using var key = RSA.Create(2048);
         var pem = key.ExportSubjectPublicKeyInfoPem();
-        using var buffer = new MemoryStream();
-        using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, true))
-        {
-            void Add(string name, string content)
-            {
-                using var file = new StreamWriter(archive.CreateEntry(name).Open());
-                file.Write(content);
-            }
-            Add("config.xml", """<widget xmlns:tizen="http://tizen.org/ns/widgets" version="1.2.3"><tizen:application id="BPearlTV01.BlackPearl" package="BPearlTV01"/></widget>""");
-            // The TV validates these signatures. The PC requires their presence.
-            Add("author-signature.xml", "fixture");
-            Add("signature1.xml", "fixture");
-        }
-        var bytes = buffer.ToArray();
-        var offer = new TvRelease(TvRelease.Id, "private", "1.2.3", "0.3.195", DateTimeOffset.UtcNow.AddDays(1),
-            "BlackPearl-1.2.3.wgt", Convert.ToHexString(SHA256.HashData(bytes)));
+        var bytes = TvLocalFixture.Archive();
+        var offer = new TvRelease(TvRelease.Id, "portable", "1.2.3", "0.3.198", DateTimeOffset.UtcNow.AddDays(1),
+            "BlackPearl-1.2.3-portable.zip", Convert.ToHexString(SHA256.HashData(bytes)));
         byte[] Sign(TvRelease release)
         {
             var payload = JsonSerializer.SerializeToUtf8Bytes(release);
             return JsonSerializer.SerializeToUtf8Bytes(new { payload, signature = key.SignData(payload, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1) });
         }
         var manifest = Sign(offer);
-        var verified = TvRelease.Verify(manifest, pem, "private", "0.3.195");
-        verified.ValidatePackage(bytes);
-        check(verified == offer, "the private release matches the TV app, host and package");
-        static bool Refused(Action action)
+        var verified = TvRelease.Verify(manifest, pem, "0.3.198");
+        verified.ValidatePortable(bytes);
+        check(verified == offer, "the portable release matches the TV app, host and archive");
+        bool Refused(TvRelease release, string host = "0.3.198")
         {
-            try { action(); return false; }
-            catch (Exception e) when (e is InvalidDataException or CryptographicException) { return true; }
+            try { TvRelease.Verify(Sign(release), pem, host); return false; }
+            catch (InvalidDataException) { return true; }
         }
-        using var other = RSA.Create(2048);
-        check(Refused(() => TvRelease.Verify(manifest, other.ExportSubjectPublicKeyInfoPem(), "private", "0.3.195"))
-            && Refused(() => TvRelease.Verify(manifest, pem, "other", "0.3.195"))
-            && Refused(() => TvRelease.Verify(manifest, pem, "private", "0.3.194"))
-            && Refused(() => TvRelease.Verify(Sign(offer with { Expires = DateTimeOffset.UtcNow.AddDays(-1) }), pem, "private", "0.3.195")),
-            "a TV release needs the enrolled key, channel, compatible host and unexpired offer");
-        check(Refused(() => verified.ValidatePackage(bytes[..^1])) &&
-            Refused(() => (verified with { Version = "1.2.4" }).ValidatePackage(bytes)),
-            "a changed widget or a different widget version prevents TV installation");
-
-        var readKey = RandomNumberGenerator.GetBytes(32);
-        var encoded = Convert.ToBase64String(readKey);
-        var enrollment = new PhoneRemoteHost.TvEnrollment("192.168.1.2", "https://example.org/manifest.json", pem,
-            "private", Transport: "builtin", FeedKey: encoded);
-        check(enrollment.BuiltIn && Refused(() => _ = (enrollment with { Transport = null }).BuiltIn)
-            && Refused(() => _ = (enrollment with { FeedKey = null }).BuiltIn)
-            && Refused(() => _ = (enrollment with { Tizen = "tizen" }).BuiltIn)
-            && !(enrollment with { Transport = null, FeedKey = null, Tizen = "tizen", Sdb = "sdb" }).BuiltIn,
-            "only explicit built-in enrollment selects private delivery and SDK profiles remain separate");
-
-        var encrypted = offer with { Encrypted = true, Package = offer.Package + ".enc", MinHost = "0.3.196" };
-        var release = TvRelease.Verify(Sign(encrypted), pem, "private", "0.3.196");
-        var blob = new byte[bytes.Length + 28];
-        RandomNumberGenerator.Fill(blob.AsSpan(0, 12));
-        using (var cipher = new AesGcm(readKey, 16))
-            cipher.Encrypt(blob.AsSpan(0, 12), bytes, blob.AsSpan(28), blob.AsSpan(12, 16));
-        check(release.OpenPackage(blob, encoded).SequenceEqual(bytes) &&
-            Refused(() => release.OpenPackage(blob, null)) &&
-            Refused(() => release.OpenPackage(blob, Convert.ToBase64String(new byte[32]))) &&
-            Refused(() => verified.OpenPackage(bytes, encoded)) &&
-            Refused(() => (release with { Sha256 = new string('0', 64) }).OpenPackage(blob, encoded)) &&
-            Refused(() => TvRelease.Verify(Sign(encrypted with { Package = offer.Package }), pem, "private", "0.3.196")),
-            "the private widget requires both the read key and the signed plaintext digest with no plaintext fallback");
-        await CheckGitHub(check, Sign(encrypted), pem, blob, encoded, bytes);
-        blob[^1] ^= 1;
-        check(Refused(() => release.OpenPackage(blob, encoded)) && Refused(() => release.OpenPackage(blob[..12], encoded)),
-            "changed or truncated encrypted widgets fail authentication");
+        check(Refused(offer with { Channel = "private" }) && Refused(offer with { Encrypted = true }) &&
+            Refused(offer with { Package = "BlackPearl-1.2.3.wgt" }) &&
+            Refused(offer with { Package = "BlackPearl-1.2.3.wgt.enc", Channel = "private", Encrypted = true }),
+            "an authentic signature cannot enable a private feed or a pre-signed widget");
+        check(Refused(offer, "0.3.197") && Refused(offer with { Expires = DateTimeOffset.UtcNow.AddDays(-1) }),
+            "a TV release needs a compatible host and an unexpired offer");
+        await CheckGitHub(check, manifest, pem, bytes);
 
         var device = new TvDevice();
-        Task<bool> Install(bool idle) => PhoneRemoteHost.InstallPrivateWidget(device, bytes,
-            () => Task.FromResult(idle && device.Staged.SequenceEqual(bytes)), CancellationToken.None);
+        Task<bool> Install(bool idle) => PhoneRemoteHost.InstallWidget(device, bytes,
+            () => Task.FromResult(idle && device.Staged.SequenceEqual(bytes)), CancellationToken.None, device.DeviceId);
+        try
+        {
+            await PhoneRemoteHost.InstallWidget(device, bytes, () => Task.FromResult(true), CancellationToken.None, "OTHER-TV");
+            check(false, "expected device ID mismatch");
+        }
+        catch (TvSetupException)
+        {
+            check(device.Staged.Length == 0 && device.Installs == 0, "a different TV at the same address receives no widget");
+        }
         check(!await Install(false) && device.Installs == 0, "a busy TV gets no install request");
         check(await Install(true) && device.Installs == 1, "an idle TV receives one in-place install of the staged widget");
         device.Reply = $"app_id[{TvRelease.Id}] installing[22]\r\napp_id[{TvRelease.Id}] install completed\r\ncmd_ret:0\r\n";
@@ -103,62 +68,56 @@ static class TvReleaseFixture
         var count = device.Installs;
         try
         {
-            await PhoneRemoteHost.InstallPrivateWidget(device, bytes, () =>
+            await PhoneRemoteHost.InstallWidget(device, bytes, () =>
             {
                 cancel.Cancel();
                 return Task.FromResult(true);
-            }, cancel.Token);
+            }, cancel.Token, device.DeviceId);
             check(false, "expected cancellation");
         }
         catch (OperationCanceledException) { check(count == device.Installs, "cancellation prevents installation"); }
     }
 
-    private static async Task CheckGitHub(Action<bool, string> check, byte[] signed, string pem, byte[] payload, string key, byte[] widget)
+    private static async Task CheckGitHub(Action<bool, string> check, byte[] signed, string pem, byte[] archive)
     {
         const string tag = "https://github.com/Svovoniks/BlackPearlTizen/releases/download/v1.2.3/";
         const string cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/1512847295/fixture?token=test";
-        const string package = "BlackPearl-1.2.3.wgt.enc";
-        const string custom = "https://updates.example.org/private/manifest.json";
+        const string package = "BlackPearl-1.2.3-portable.zip";
+        const string latest = TvUpdateFeed.Portable;
         static HttpResponseMessage Redirect(string location) => new(System.Net.HttpStatusCode.Found)
             { Headers = { Location = new Uri(location, UriKind.RelativeOrAbsolute) } };
         static HttpResponseMessage Data(byte[] data) => new(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
-        async Task Download(string source, params (string Path, HttpResponseMessage Result)[] responses)
+        async Task Download(params (string Path, HttpResponseMessage Result)[] responses)
         {
             var handler = new FeedHandler(responses);
             using var client = new HttpClient(handler);
-            var feed = new TvUpdateFeed(client, new Uri(source));
-            var offer = await feed.Offer(pem, "private", "0.3.197", CancellationToken.None);
-            var bytes = await feed.Widget(offer, key, CancellationToken.None);
-            if (handler.Sent != responses.Length || !widget.SequenceEqual(bytes)) throw new Exception("Wrong TV download.");
+            var feed = new TvUpdateFeed(client, pem);
+            var offer = await feed.Offer("0.3.198", CancellationToken.None);
+            var bytes = await feed.Archive(offer, CancellationToken.None);
+            if (handler.Sent != responses.Length || !archive.SequenceEqual(bytes)) throw new Exception("Wrong TV download.");
         }
-        foreach (var source in new[] { TvUpdateFeed.Latest, TvUpdateFeed.Previous })
-        {
-            await Download(source, (TvUpdateFeed.Latest, Redirect(tag + "manifest.json")), (tag + "manifest.json", Redirect(cdn)),
-                (cdn, Data(signed)), (tag + package, Redirect(cdn + "2")), (cdn + "2", Data(payload)));
-            check(true, "both official enrollment URLs download the signed version from its exact GitHub release tag");
-        }
-        await Download(custom, (custom, Data(signed)), ("https://updates.example.org/private/" + package, Data(payload)));
-        check(true, "a custom direct feed retains its package location");
+        await Download((latest, Redirect(tag + "portable.json")), (tag + "portable.json", Redirect(cdn)),
+            (cdn, Data(signed)), (tag + package, Redirect(cdn + "2")), (cdn + "2", Data(archive)));
+        check(true, "the portable archive downloads from the signed version's exact release tag");
 
-        async Task Reject(string reason, string source, params (string Path, HttpResponseMessage Result)[] responses)
+        async Task Reject(string reason, params (string Path, HttpResponseMessage Result)[] responses)
         {
-            try { await Download(source, responses); }
+            try { await Download(responses); }
             catch (Exception e) when (e is InvalidDataException or HttpRequestException) { check(true, reason); return; }
             check(false, reason);
         }
-        await Reject("custom feeds may not redirect to GitHub", custom, (custom, Redirect(cdn)));
-        await Reject("a different release tag cannot provide a signed package", TvUpdateFeed.Latest,
-            (TvUpdateFeed.Latest, Redirect(tag.Replace("1.2.3", "1.2.4") + "manifest.json")),
-            (tag.Replace("1.2.3", "1.2.4") + "manifest.json", Data(signed)));
-        await Reject("a manifest over 64 KiB is refused", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Data(new byte[65537])));
-        await Reject("the asset CDN cannot redirect again", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Redirect(cdn)), (cdn, Redirect(cdn)));
-        await Reject("an asset cannot redirect back to latest", TvUpdateFeed.Latest, (TvUpdateFeed.Latest, Data(signed)),
-            (tag + package, Redirect(TvUpdateFeed.Latest)));
-        foreach (var target in new[] { tag.Replace("BlackPearlTizen", "Another") + "manifest.json", tag + "other.json",
+        await Reject("a different release tag cannot provide a signed package",
+            (latest, Redirect(tag.Replace("1.2.3", "1.2.4") + "portable.json")),
+            (tag.Replace("1.2.3", "1.2.4") + "portable.json", Data(signed)));
+        await Reject("a manifest over 64 KiB is refused", (latest, Data(new byte[65537])));
+        await Reject("the asset CDN cannot redirect again", (latest, Redirect(cdn)), (cdn, Redirect(cdn)));
+        await Reject("an asset cannot redirect back to latest", (latest, Data(signed)),
+            (tag + package, Redirect(latest)));
+        foreach (var target in new[] { tag.Replace("BlackPearlTizen", "Another") + "portable.json", tag + "manifest.json",
             cdn.Replace("https:", "http:"), cdn.Replace("1512847295", "123"), cdn.Replace(".com/", ".com.example.org/"),
             cdn.Replace(".com/", ".com:1234/"), cdn.Replace("https://", "https://name@"), cdn + "#fragment", "/elsewhere" })
-            await Reject("a TV release redirect outside the allowlist is rejected", TvUpdateFeed.Latest,
-                (TvUpdateFeed.Latest, Redirect(target)));
+            await Reject("a TV release redirect outside the allowlist is rejected",
+                (latest, Redirect(target)));
     }
 
     private sealed class FeedHandler((string Path, HttpResponseMessage Result)[] replies) : HttpMessageHandler
@@ -174,7 +133,7 @@ static class TvReleaseFixture
 
     private sealed class TvDevice : ISdbDevice
     {
-        public string DeviceId => "fixture";
+        public string DeviceId => "FIXTURE-TV";
         public byte[] Staged = [];
         public int Installs;
         public string Directory = "/opt/usr/apps/tmp";
@@ -200,7 +159,7 @@ static class TvReleaseFixture
         public Task<SdbChannel> OpenAsync(string service, CancellationToken ct) => throw new NotSupportedException();
         public Task<int> ShellCommandAsync(string command, Stream output, CancellationToken ct) => throw new NotSupportedException();
         public Task<Dictionary<string, string>> CapabilityAsync(CancellationToken ct) =>
-            Task.FromResult(new Dictionary<string, string> { ["sdk_toolpath"] = Directory });
+            Task.FromResult(new Dictionary<string, string> { ["sdk_toolpath"] = Directory, ["duid"] = DeviceId });
         public Task PullAsync(string path, Stream stream, IProgress<double>? progress, CancellationToken ct) => throw new NotSupportedException();
         public Task<IAsyncDisposable> ForwardAsync(int local, int remote, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SdbVerbProbeResult>> ProbeShellVerbsAsync(IEnumerable<string>? commands, CancellationToken ct) => throw new NotSupportedException();

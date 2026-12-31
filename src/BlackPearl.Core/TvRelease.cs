@@ -7,7 +7,7 @@ using System.Xml.Linq;
 
 namespace BlackPearl.Core;
 
-// The desktop verifies the pinned release key and the exact WGT. The TV still validates
+// The desktop verifies the pinned release key and the exact portable archive. The TV still validates
 // Samsung's author and distributor signatures, device eligibility and package identity.
 public sealed record TvRelease(string AppId, string Channel, string Version, string MinHost,
     DateTimeOffset Expires, string Package, string Sha256, bool Encrypted = false)
@@ -23,7 +23,7 @@ public sealed record TvRelease(string AppId, string Channel, string Version, str
         return parsed;
     }
 
-    public static TvRelease Verify(byte[] envelope, string publicKey, string channel, string host)
+    public static TvRelease Verify(byte[] envelope, string publicKey, string host)
     {
         var signed = JsonSerializer.Deserialize(envelope, TvReleaseJson.Default.Envelope) ?? throw new InvalidDataException();
         var payload = Convert.FromBase64String(signed.Payload);
@@ -32,40 +32,15 @@ public sealed record TvRelease(string AppId, string Channel, string Version, str
         if (key.KeySize < 2048 || !key.VerifyData(payload, Convert.FromBase64String(signed.Signature),
             HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)) throw new InvalidDataException("Invalid release signature.");
         var offer = JsonSerializer.Deserialize(payload, TvReleaseJson.Default.TvRelease) ?? throw new InvalidDataException();
-        if (offer.AppId != Id || string.IsNullOrWhiteSpace(channel) || offer.Channel != channel ||
+        if (offer.AppId != Id || offer.Channel != "portable" || offer.Encrypted ||
             offer.Expires <= DateTimeOffset.UtcNow || ParseVersion(offer.MinHost) > ParseVersion(host) ||
-            (channel == "portable" && offer.Encrypted) ||
-            offer.Package != $"BlackPearl-{ParseVersion(offer.Version)}" +
-                (channel == "portable" ? "-portable.zip" : offer.Encrypted ? ".wgt.enc" : ".wgt") ||
+            offer.Package != $"BlackPearl-{ParseVersion(offer.Version)}-portable.zip" ||
             offer.Sha256 is not { Length: 64 } || !offer.Sha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("Wrong app, channel, host version, package name or expiry.");
         return offer;
     }
 
-    // Encrypted private feeds keep the Samsung distributor data out of public release storage.
-    // The pinned RSA signature authenticates the *plaintext* digest independently of the read key.
-    public byte[] OpenPackage(byte[] download, string? feedKey)
-    {
-        if (Encrypted != (feedKey != null)) throw new InvalidDataException("Unexpected TV feed format.");
-        var widget = download;
-        if (Encrypted)
-        {
-            var key = Convert.FromBase64String(feedKey!);
-            try
-            {
-                if (key.Length != 32 || download.Length <= 28) throw new InvalidDataException("Invalid private TV package.");
-                using var aes = new AesGcm(key, 16);
-                widget = new byte[download.Length - 28];
-                aes.Decrypt(download.AsSpan(0, 12), download.AsSpan(28), download.AsSpan(12, 16), widget);
-            }
-            finally { CryptographicOperations.ZeroMemory(key); }
-        }
-        if (Channel == "portable") ValidatePortable(widget);
-        else ValidatePackage(widget);
-        return widget;
-    }
-
-    internal void ValidatePortable(byte[] bytes)
+    public void ValidatePortable(byte[] bytes)
     {
         if (Channel != "portable" || Encrypted || bytes.Length > 32 * 1024 * 1024 ||
             !Convert.ToHexString(SHA256.HashData(bytes)).Equals(Sha256, StringComparison.OrdinalIgnoreCase))
@@ -77,17 +52,6 @@ public sealed record TvRelease(string AppId, string Channel, string Version, str
             zip.Entries.Sum(e => e.Length) > 32 * 1024 * 1024)
             throw new InvalidDataException("Unexpected content in portable TV build.");
         ValidateIdentity(zip.GetEntry("config.xml")!);
-    }
-
-    public void ValidatePackage(byte[] wgt)
-    {
-        if (!Convert.ToHexString(SHA256.HashData(wgt)).Equals(Sha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("TV package digest mismatch.");
-        using var zip = new ZipArchive(new MemoryStream(wgt), ZipArchiveMode.Read);
-        var config = zip.Entries.Single(e => e.FullName == "config.xml");
-        if (config.Length > 65536 || zip.GetEntry("author-signature.xml") is not { Length: > 0 } ||
-            zip.GetEntry("signature1.xml") is not { Length: > 0 }) throw new InvalidDataException("Expected a signed widget.");
-        ValidateIdentity(config);
     }
 
     private void ValidateIdentity(ZipArchiveEntry config)

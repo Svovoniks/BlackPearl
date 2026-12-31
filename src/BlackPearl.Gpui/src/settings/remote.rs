@@ -239,33 +239,17 @@ impl Settings {
                 if let Some(version) = &device.info.version {
                     entry = entry.child(self.hint(format!("TV app {version}")));
                 }
-                let copy = device.id.clone();
                 let id = device.id.clone();
-                let mut actions = row()
-                    .mt(px(8.))
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(self.button(
-                        ("copy-tv", index),
-                        "Copy TV update ID",
-                        true,
-                        cx,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                            cx.emit(SettingsEvent::Status("TV update ID copied.".into()));
-                            Ok(())
-                        },
-                    ))
-                    .child(self.button(
-                        ("check-tv", index),
-                        "Check for TV update",
-                        self.remote.active && self.remote.updates_unavailable.is_none(),
-                        cx,
-                        move |_, _, cx| {
-                            cx.emit(SettingsEvent::CheckTvUpdate(id.clone()));
-                            Ok(())
-                        },
-                    ));
+                let mut actions = row().mt(px(8.)).gap(px(8.)).flex_wrap().child(self.button(
+                    ("check-tv", index),
+                    "Check for TV update",
+                    self.remote.active && self.remote.updates_unavailable.is_none(),
+                    cx,
+                    move |_, _, cx| {
+                        cx.emit(SettingsEvent::CheckTvUpdate(id.clone()));
+                        Ok(())
+                    },
+                ));
                 if self.remote.controller.is_some() && self.remote.address.is_some() {
                     let id = device.id.clone();
                     let enabled = !self.remote.saving.contains(&id);
@@ -317,7 +301,7 @@ impl Settings {
                             .mt(px(8.)),
                         )
                         .child(self.hint(
-                            "Updates wait for the TV library to be open and idle for 90 seconds.",
+                            "Open the TV library to update now. Automatic updates wait 90 seconds.",
                         ));
                 }
                 entry = entry.child(actions).when_some(
