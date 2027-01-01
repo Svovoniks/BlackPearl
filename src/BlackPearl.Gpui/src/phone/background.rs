@@ -278,6 +278,13 @@ pub(crate) fn run(root: &Path, signed_in: bool) -> Result<()> {
         for _ in 0..32 {
             let Some(event) = phone.poll() else { break };
             match event {
+                PhoneEvent::SubtitleAccount(reply) => {
+                    #[cfg(windows)]
+                    let account = crate::settings::host_subtitle_account(root);
+                    #[cfg(not(windows))]
+                    let account = Some(crate::settings::SubtitleAccount::default());
+                    let _ = reply.try_send(account);
+                }
                 PhoneEvent::TitleKey(reply) => {
                     #[cfg(windows)]
                     let key = crate::settings::host_tmdb_key(root);

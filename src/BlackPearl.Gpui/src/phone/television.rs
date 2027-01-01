@@ -472,9 +472,11 @@ impl Televisions {
             Some("watch" | "prepare-stream") => msg.get("takeOver").is_none_or(|t| t == false),
             Some(
                 "camera" | "browse" | "queues" | "progress" | "stream-stop" | "discard-stream"
-                | "tv-state" | "tv-result" | "tv-ready",
+                | "tv-state" | "tv-result" | "tv-ready" | "tv-subtitle-cancel",
             ) => true,
-            Some("mark-watched" | "hide-continue") => d.control_tv,
+            Some(
+                "mark-watched" | "hide-continue" | "tv-subtitle-search" | "tv-subtitle-download",
+            ) => d.control_tv,
             _ => false,
         }
     }
@@ -896,6 +898,19 @@ mod tests {
                 .await?;
             let hello = client.next("welcome").await?;
             assert_eq!(hello["app"], crate::VERSION);
+            assert_eq!(
+                hello["subtitleLanguages"]
+                    .as_array()
+                    .is_some_and(|codes| codes.contains(&json!("en"))),
+                tv
+            );
+            assert_eq!(
+                hello["features"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("tv-subtitles-v1")),
+                tv
+            );
             assert!(
                 hello["features"]
                     .as_array()
@@ -973,10 +988,26 @@ mod tests {
             json!({"type":"tv-enroll"}),
             json!({"type":"tv-targets"}),
             json!({"type":"mark-watched"}),
+            json!({"type":"tv-subtitle-search"}),
+            json!({"type":"tv-subtitle-download"}),
         ] {
             tv.send(denied).await?;
             assert_eq!(tv.next("error").await?["code"], "not-allowed");
         }
+        let search = json!({"type":"tv-subtitle-search","id":"missing","request":10});
+        controller.send(search.clone()).await?;
+        assert_eq!(controller.next("error").await?["code"], "not-allowed");
+        phone.allow_tv_control(id, true)?;
+        tv.send(search).await?;
+        let missing = tv.next("error").await?;
+        assert_eq!(missing["request"], 10);
+        assert_eq!(missing["code"], "subtitles");
+        assert!(
+            missing["message"]
+                .as_str()
+                .unwrap()
+                .contains("no longer available")
+        );
         controller
             .send(json!({"type":"tv-targets","request":3}))
             .await?;
@@ -1204,7 +1235,12 @@ mod tests {
         }
         for edits in [false, true] {
             host.tv.registry.lock().unwrap().change("tv", Some(edits));
-            for kind in ["mark-watched", "hide-continue"] {
+            for kind in [
+                "mark-watched",
+                "hide-continue",
+                "tv-subtitle-search",
+                "tv-subtitle-download",
+            ] {
                 assert_eq!(allowed(json!({"type":kind})), edits);
             }
             for kind in [

@@ -11,6 +11,7 @@ mod media;
 mod peer;
 mod protocol;
 mod sound;
+mod subtitles;
 mod television;
 mod titles;
 mod transport;
@@ -45,6 +46,7 @@ fn phone_state(mut state: Value) -> Value {
 
 pub enum PhoneEvent {
     TitleKey(ui::SyncSender<String>),
+    SubtitleAccount(ui::SyncSender<Option<crate::settings::SubtitleAccount>>),
     Rescan,
     Changed,
     Paired {
