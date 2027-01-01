@@ -203,6 +203,7 @@ struct Session {
     ping: bool,
     last_state: Option<(Instant, Value)>,
     sound: watch::Sender<Option<Value>>,
+    subtitles: subtitles::Worker,
 }
 
 impl Drop for Session {
@@ -245,6 +246,7 @@ impl Session {
             ping: false,
             last_state: None,
             sound: watch::channel(None).0,
+            subtitles: Default::default(),
         }
     }
     fn select(&mut self, route: television::Route) -> Result<()> {
@@ -382,8 +384,14 @@ impl Session {
                 "pcId":self.host.id,"canStart":self.host.can_start,
                 "features":["library","watch","queues","unwatched","mark-watched","hide-continue","missing","versions","tv-targets-v1","shuffle","tracks","acquire","add-title","sound","ping","media-links"]});
             if self.television {
+                welcome["subtitleLanguages"] = json!(
+                    crate::lookup::subs::languages()
+                        .map(|(code, _)| code)
+                        .collect::<Vec<_>>()
+                );
                 welcome["features"].as_array_mut().unwrap().extend([
                     json!("tv-stream-v1"),
+                    json!("tv-subtitles-v1"),
                     json!("camera-v1"),
                     json!("camera-folders-v1"),
                     json!("camera-warm-v1"),
@@ -481,6 +489,14 @@ impl Session {
                 }
             }
             "media-link" => self.media_link(&msg, ice).await?,
+            "tv-subtitle-search" | "tv-subtitle-download" | "tv-subtitle-cancel" => {
+                if !self.television {
+                    self.send(denied(&msg)).await?;
+                } else {
+                    self.subtitles
+                        .submit(&self.host, &phone.unwrap(), &self.session, msg);
+                }
+            }
             "camera" | "prepare-stream" | "discard-stream" if !self.television => {
                 self.send(denied(&msg)).await?
             }
@@ -541,8 +557,16 @@ impl Session {
 }
 
 fn denied(msg: &Value) -> Value {
+    let message = if matches!(
+        msg["type"].as_str(),
+        Some("tv-subtitle-search" | "tv-subtitle-download")
+    ) {
+        "Allow subtitle downloads for this TV in Settings → Profile on the PC."
+    } else {
+        "Enable this TV action in PC settings."
+    };
     json!({"type":"error","code":"not-allowed","request":msg["request"].as_i64().unwrap_or_default(),
-        "message":"Enable this TV action in PC settings."})
+        "message":message})
 }
 
 pub(super) fn state_changed(old: &Value, new: &Value, elapsed: Duration) -> bool {

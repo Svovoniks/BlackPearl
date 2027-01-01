@@ -31,9 +31,9 @@ mod remote;
 mod system;
 pub(crate) mod thread;
 mod voice;
-#[cfg(windows)]
-pub(crate) use accounts::host_tmdb_key;
 pub use accounts::{SubtitleAccount, subtitle_account, tmdb_key};
+#[cfg(windows)]
+pub(crate) use accounts::{host_subtitle_account, host_tmdb_key};
 use controls::*;
 use playback::Rule;
 use preferences::{FollowSettings, Metadata};

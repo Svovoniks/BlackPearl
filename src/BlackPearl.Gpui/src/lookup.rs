@@ -6,7 +6,7 @@ pub(crate) mod matching;
 pub(crate) mod providers;
 mod seasons;
 mod snapshot;
-mod subs;
+pub(crate) mod subs;
 mod view;
 
 use crate::{
@@ -269,43 +269,7 @@ impl Lookup {
                 let item = items.iter().find(|i| Path::new(&i.path) == path);
                 let search = subs::Search::new(path, item);
                 search.check()?;
-                let preferences = library.setting("subtitleLanguages")?.unwrap_or_default();
-                let rules: serde_json::Value = serde_json::from_str(
-                    &library
-                        .setting("subtitleLanguageRules")?
-                        .unwrap_or_default(),
-                )
-                .unwrap_or_default();
-                let codes = preferences.split([',', ';', ' ']).chain(
-                    rules.as_array().into_iter().flatten().flat_map(|rule| {
-                        rule["languages"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str())
-                    }),
-                );
-                let mut mine = Vec::new();
-                for code in codes {
-                    if let Some(code) = crate::library::language(code)
-                        && code.len() == 2
-                        && !mine.iter().any(|v| v == code)
-                    {
-                        mine.push(code.to_owned());
-                    }
-                }
-                if mine.is_empty() {
-                    let fallback = std::env::var("LANG").unwrap_or_default();
-                    let code = fallback.split(['_', '-', '.']).next().unwrap_or("");
-                    mine.push(
-                        if subs::languages().any(|(c, _)| c == code) {
-                            code
-                        } else {
-                            "en"
-                        }
-                        .into(),
-                    );
-                }
+                let mine = subs::preferred_languages(&library)?;
                 let mut languages = vec![(
                     mine.iter()
                         .map(|s| subs::language_name(s))
@@ -612,8 +576,8 @@ impl Lookup {
                     Pending::Save,
                     settings::subtitle_account(&self.root, cx),
                     false,
-                    move |library, root, account, stop| {
-                        subs::download(&session, account, &row, &search, &library, &root, stop)
+                    move |library, _, account, stop| {
+                        subs::download(&session, account, &row, &search, &library, stop, || true)
                     },
                     |this, (path, status), cx| {
                         cx.emit(LookupEvent::LoadSubtitles(path));

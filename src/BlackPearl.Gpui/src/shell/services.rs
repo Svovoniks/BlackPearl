@@ -141,6 +141,13 @@ impl Shell {
                     self.queues
                         .update(cx, |q, cx| q.update_progress(&progress, cx));
                 }
+                PhoneEvent::SubtitleAccount(reply) => {
+                    let account = crate::settings::subtitle_account(self.phone.profile(), cx);
+                    cx.spawn(async move |_, _| {
+                        let _ = reply.try_send(account.await.ok());
+                    })
+                    .detach();
+                }
                 PhoneEvent::TitleKey(reply) => {
                     // Provider credentials never enter the phone protocol.
                     // Resolve on the platform keychain outside the UI tick.

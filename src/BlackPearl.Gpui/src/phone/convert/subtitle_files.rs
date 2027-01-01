@@ -10,8 +10,22 @@ fn external_metadata(path: &Path) -> Option<Metadata> {
         .filter(|meta| meta.is_file() && (1..=8_388_608).contains(&meta.len()))
 }
 
-pub(super) fn append(video: &Path, tracks: &mut Vec<Track>) {
-    for path in crate::library::shareable_subtitles(video) {
+// Resolve selection against this video's allowed files after each rescan.
+// Adding a new sidecar can move every external track index.
+pub(in crate::phone) fn subtitle_key(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))[..32].to_owned()
+}
+
+pub(super) fn append(video: &Path, root: &Path, tracks: &mut Vec<Track>) {
+    let mut files = crate::library::shareable_subtitles(video);
+    let fallback = crate::lookup::subs::fallback_dir(root, video);
+    if let Some(name) = video.file_name()
+        && fallback.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        files.extend(crate::library::shareable_subtitles(&fallback.join(name)));
+    }
+    for path in files {
         if tracks.len() >= 64 {
             break;
         }

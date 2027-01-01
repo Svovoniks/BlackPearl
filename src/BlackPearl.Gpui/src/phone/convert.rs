@@ -4,7 +4,7 @@
 mod languages;
 mod probe;
 mod subtitle_files;
-pub(super) use subtitle_files::{Busy, SubtitleFiles};
+pub(super) use subtitle_files::{Busy, SubtitleFiles, subtitle_key};
 
 pub(super) use probe::Probes;
 
@@ -345,9 +345,14 @@ impl Conversion {
         let path = std::path::absolute(&m.path).ok()?;
         // Append after matching embedded ordinals, before applying preferences.
         if m.kind != "Camera" {
-            subtitle_files::append(&path, &mut subtitles);
+            subtitle_files::append(&path, &host.db.root, &mut subtitles);
         }
         let (chosen, mut subtitle) = languages::choose(&audio, &subtitles, msg, &reply["tracks"]);
+        if television && let Some(key) = msg["subtitleKey"].as_str() {
+            subtitle = subtitles
+                .iter()
+                .position(|t| t.external.as_ref().is_some_and(|p| subtitle_key(p) == key));
+        }
         let mut directory = None;
         let mut draw = None;
         if let Some(index) = subtitle

@@ -72,7 +72,7 @@ For diagnostics, `BLACKPEARL_TURN_TLS=off` disables the bridge. With `BLACKPEARL
 
 ### Samsung TV
 
-On Windows and Linux, enable **Settings → Profile → Phone remote**. Use the address in **Samsung TV** on the television, then enter its pairing code on the PC. To let a paired phone manage TVs at home, enable that permission beside the phone. The permission beside a TV covers manual edits to watched status and Continue watching. Playback progress is saved automatically.
+On Windows and Linux, enable **Settings → Profile → Phone remote**. Use the address in **Samsung TV** on the television, then enter its pairing code on the PC. To let a paired phone manage TVs at home, enable that permission beside the phone. The permission beside a TV covers manual edits to watched status, Continue watching and online subtitle downloads. On a compatible TV, use **Subtitles → Search online** during playback or the subtitle icon on the video page. The PC handles OpenSubtitles.com searches, account access and saving. Downloads use the PC’s daily allowance. Open the main app on Linux to use a personal account. Playback progress is saved automatically.
 
 TV playback needs FFmpeg with H.264 and AAC encoding. The PC converts video even on a fast home network. If conversion fails, check the FFmpeg installation and free disk space. Remote TV access requires a direct home-network connection. For development testing, `dev-launch.ps1 -Gpui` defaults to loopback and `-PhoneLan` explicitly enables the network listener.
 

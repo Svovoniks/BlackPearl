@@ -79,6 +79,18 @@ pub(crate) fn host_tmdb_key(root: &Path) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+pub(crate) fn host_subtitle_account(root: &Path) -> Option<SubtitleAccount> {
+    if crate::profile::STABLE
+        && let Some(value) = windows::load(&target(root, "OpenSubtitles"))
+            .ok()?
+            .filter(|v| !v.is_empty())
+    {
+        return serde_json::from_str(&value).ok();
+    }
+    Some(SubtitleAccount::default())
+}
+
 pub fn tmdb_key(root: &Path, cx: &App) -> Task<Result<String>> {
     let read = read_account(root, "TMDB", cx);
     cx.spawn(async move |_| Ok(String::from_utf8(read.await?.unwrap_or_default())?))

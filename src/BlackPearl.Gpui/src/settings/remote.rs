@@ -315,7 +315,7 @@ impl Settings {
                     self.switch(
                         ("tv-permission", index),
                         if device.television {
-                            "Allow watched and Continue watching changes"
+                            "Allow watch history edits and subtitle downloads"
                         } else {
                             "Allow pairing and controlling TVs at home"
                         },

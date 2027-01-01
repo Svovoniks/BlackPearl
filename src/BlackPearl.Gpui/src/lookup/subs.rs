@@ -18,10 +18,52 @@ use std::{
 };
 use url::Url;
 
-pub(super) fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(crate) fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
     track_languages().filter(|(code, _)| code.len() == 2)
 }
-pub(super) fn language_name(code: &str) -> String {
+pub(crate) fn preferred_languages(library: &Library) -> Result<Vec<String>> {
+    let preferences = library.setting("subtitleLanguages")?.unwrap_or_default();
+    let rules: serde_json::Value = serde_json::from_str(
+        &library
+            .setting("subtitleLanguageRules")?
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let codes =
+        preferences
+            .split([',', ';', ' '])
+            .chain(rules.as_array().into_iter().flatten().flat_map(|rule| {
+                rule["languages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+            }));
+    let mut mine = Vec::new();
+    for code in codes {
+        if let Some(code) = crate::library::language(code)
+            && code.len() == 2
+            && !mine.iter().any(|v| v == code)
+        {
+            mine.push(code.to_owned());
+        }
+    }
+    if mine.is_empty() {
+        let fallback = std::env::var("LANG").unwrap_or_default();
+        let code = fallback.split(['_', '-', '.']).next().unwrap_or("");
+        mine.push(
+            if languages().any(|(c, _)| c == code) {
+                code
+            } else {
+                "en"
+            }
+            .into(),
+        );
+    }
+    Ok(mine)
+}
+
+pub(crate) fn language_name(code: &str) -> String {
     match code {
         "pt-BR" => "Portuguese (Brazil)".into(),
         "pt-PT" => "Portuguese (Portugal)".into(),
@@ -42,7 +84,7 @@ fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
 }
 
 #[derive(Clone)]
-pub(super) struct Search {
+pub(crate) struct Search {
     pub path: PathBuf,
     pub default_query: String,
     stamp: Option<(u64, SystemTime)>,
@@ -234,7 +276,7 @@ fn movie_hash(path: &Path) -> Option<String> {
 }
 
 #[derive(Clone)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub variant: String,
     pub release: String,
     pub detail: String,
@@ -373,7 +415,7 @@ fn rank(rows: &mut Vec<Row>, languages: &[String], video: &Path) {
 // Scoped to this lookup entity. Credentials stay in the OS keychain and a
 // changed account cannot reuse the previous account's token.
 #[derive(Default, Clone)]
-pub(super) struct Session(Arc<Mutex<Option<Login>>>);
+pub(crate) struct Session(Arc<Mutex<Option<Login>>>);
 struct Login {
     account: String,
     host: String,
@@ -562,7 +604,7 @@ impl Service {
     }
 }
 
-pub(super) fn search(
+pub(crate) fn search(
     session: &Session,
     account: SubtitleAccount,
     search: &Search,
@@ -590,14 +632,14 @@ pub(super) fn search(
     Ok(rows)
 }
 
-pub(super) fn download(
+pub(crate) fn download(
     session: &Session,
     account: SubtitleAccount,
     row: &Row,
     search: &Search,
     library: &Library,
-    root: &Path,
     stop: Stop,
+    can_save: impl Fn() -> bool,
 ) -> Result<(PathBuf, String)> {
     search.check()?;
     let path = &search.path;
@@ -617,7 +659,8 @@ pub(super) fn download(
     service.stop.check()?;
     let name = result["file_name"].as_str().unwrap_or_default();
     search.check()?;
-    let (saved, beside) = save(path, row, name, &data, root, &service.stop)?;
+    ensure!(can_save(), "This TV no longer has permission.");
+    let (saved, beside) = save(path, row, name, &data, &library.root, &service.stop)?;
     let mut status = if beside {
         format!(
             "Saved as {} beside the video.",
@@ -636,6 +679,11 @@ pub(super) fn download(
         );
     }
     Ok((saved, status))
+}
+
+pub(crate) fn fallback_dir(root: &Path, absolute_video: &Path) -> PathBuf {
+    root.join("subtitles/online")
+        .join(hash(&absolute_video.to_string_lossy().to_uppercase()))
 }
 
 fn save(
@@ -716,19 +764,24 @@ fn save(
         return Ok((file, true));
     }
     stop.check()?;
-    let fallback = root
-        .join("subtitles/online")
-        .join(hash(&full.to_string_lossy().to_uppercase()));
+    let fallback = fallback_dir(root, &full);
     fs::create_dir_all(&fallback)?;
     Ok((write(&fallback)?, false))
 }
 
 #[cfg(test)]
+pub(crate) fn sample_row() -> Row {
+    parse(&sample(12001, "pt-br", true)).unwrap()
+}
+
+#[cfg(test)]
+fn sample(id: u64, lang: &str, matched: bool) -> Value {
+    json!({"attributes":{"language":lang,"moviehash_match":matched,"files":[{"file_id":id}],"release":"Film.2025.HD"}})
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn sample(id: u64, lang: &str, matched: bool) -> Value {
-        json!({"attributes":{"language":lang,"moviehash_match":matched,"files":[{"file_id":id}],"release":"Film.2025.HD"}})
-    }
     #[test]
     fn release_hash_identity_and_custom_queries() {
         let temp = tempfile::tempdir().unwrap();

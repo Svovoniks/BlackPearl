@@ -588,3 +588,51 @@ fn subtitle_pack_reaches_phone_and_tv_after_embedded_tracks() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn downloaded_subtitle_is_selected_by_file_even_after_reordering_or_fallback() -> Result<()> {
+    if !has_conversion_tools(&[])? {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let root = f.root.path();
+    f.video(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=160x90:r=1:d=2",
+        "-c:v",
+        "mpeg4",
+        "-threads",
+        "1",
+        "Film.mkv",
+    ])?;
+    let _out = f.host.test_tv("tv", "first");
+    let cue = "1\n00:00:00,000 --> 00:00:01,000\n";
+    fs::write(root.join("Film.en.srt"), format!("{cue}Original\n\n"))?;
+    let fallback = crate::lookup::subs::fallback_dir(root, &root.join("Film.mkv"));
+    fs::create_dir_all(&fallback)?;
+    let watch = |key: &str| {
+        f.watch(
+            "tv",
+            json!({"type":"watch","id":"Film.mkv","quality":"480p",
+        "convertAnyway":true,"subtitle":0,"subtitleKey":key}),
+        )
+    };
+    for (folder, suffix) in [(root, "fr"), (fallback.as_path(), "es")] {
+        let path = folder.join(format!("Film.{suffix}.srt"));
+        fs::write(&path, format!("{cue}Downloaded {suffix}\n\n"))?;
+        let reply = watch(&convert::subtitle_key(&path));
+        let index = reply["subtitleTrack"].as_u64().expect("downloaded track") as usize;
+        assert_eq!(reply["subtitleTracks"][index]["language"], suffix);
+        let id = reply["streamId"].as_str().unwrap();
+        let (_, bytes) = f
+            .host
+            .media
+            .read("tv", &format!("subtitle/{id}/{index}"), 0, 1024)
+            .unwrap();
+        assert!(String::from_utf8(bytes)?.contains(&format!("Downloaded {suffix}")));
+    }
+    assert!(watch("unknown")["subtitleTrack"].is_null());
+    Ok(())
+}
