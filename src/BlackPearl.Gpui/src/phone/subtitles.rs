@@ -66,7 +66,8 @@ impl Worker {
 
 // Don't forward filesystem, database or HTTP errors (which may contain paths or links).
 fn safe_message(error: &anyhow::Error) -> String {
-    if error.is::<String>() || error.is::<&str>() {
+    // anyhow also matches String contexts wrapped around lower-level errors.
+    if error.source().is_none() && (error.is::<String>() || error.is::<&str>()) {
         error.to_string().chars().take(240).collect()
     } else {
         "The PC couldn't get these subtitles. Try again.".to_owned()
@@ -129,18 +130,14 @@ impl Lookup {
             authorized(),
             "Allow subtitle downloads for this TV on the PC."
         );
-        let item = host
-            .db
-            .all()?
-            .into_iter()
-            .find(|m| {
-                msg["id"] == m.id
-                    && m.available
-                    && !m.is_virtual
-                    && !m.is_music()
-                    && m.kind != "Camera"
-            })
-            .ok_or_else(|| anyhow::anyhow!("This video is no longer available on the PC."))?;
+        let item = store::item_with_hierarchy(
+            &host.db.connect()?,
+            msg["id"].as_str().unwrap_or_default(),
+        )?
+        .filter(|m| {
+            msg["id"] == m.id && m.available && !m.is_virtual && !m.is_music() && m.kind != "Camera"
+        })
+        .ok_or_else(|| anyhow::anyhow!("This video is no longer available on the PC."))?;
         let account = || -> Result<_> {
             stop.check()?;
             let (tx, rx) = ui::sync_channel(1);
@@ -212,6 +209,44 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_lookup_reads_only_the_requested_video_and_its_hierarchy() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let library = Library::open(profile.path())?;
+        let db = library.connect()?;
+        db.execute_batch(
+            r#"INSERT INTO shows VALUES('show', '{"title":"Updated show","providerIds":{"tmdb":"123"}}');
+               INSERT INTO seasons VALUES('season','show','{"title":"Premiere"}');
+               INSERT INTO media VALUES('ep','ep.mkv','{"id":"ep","path":"ep.mkv","series":"Old title","showId":"show","seasonId":"season","season":1,"episode":2}');
+               INSERT INTO media VALUES('film','film.mkv','{"id":"film","title":"Film","year":2024}');
+               INSERT INTO media VALUES('unrelated','other.mkv','{"title":42}');"#,
+        )?;
+        let ep = store::item_with_hierarchy(&db, "ep")?.unwrap();
+        assert_eq!(ep.series.as_deref(), Some("Updated show"));
+        assert_eq!(ep.season_title.as_deref(), Some("Premiere"));
+        assert_eq!(ep.provider_id("tmdb").as_deref(), Some("123"));
+        let film = store::item_with_hierarchy(&db, "film")?.unwrap();
+        assert_eq!(film.year, Some(2024));
+        assert!(store::item_with_hierarchy(&db, "missing")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tv_errors_hide_database_paths_and_keep_actionable_messages() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let library = Library::open(profile.path())?;
+        profile.close()?;
+        let error = library.setting("subtitleLanguages").unwrap_err();
+        assert!(error.to_string().contains("library.db"));
+        let generic = "The PC couldn't get these subtitles. Try again.";
+        assert_eq!(safe_message(&error), generic);
+        assert_eq!(safe_message(&error.context("Private profile")), generic);
+        let message = "Choose a different language.";
+        assert_eq!(safe_message(&anyhow::anyhow!(message)), message);
+        Ok(())
+    }
+
     #[test]
     fn subtitle_choices_stay_bounded_and_belong_to_one_search_and_file() {
         let path = Path::new("/private/Film.mkv");

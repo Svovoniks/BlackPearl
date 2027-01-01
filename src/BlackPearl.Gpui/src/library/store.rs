@@ -1090,6 +1090,31 @@ pub(crate) fn raw_item(db: &Connection, id: &str) -> Result<Option<MediaItem>> {
     Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
+// Read one video's current metadata, including corrected episode information,
+// without loading unrelated titles or playback settings.
+pub(crate) fn item_with_hierarchy(db: &Connection, id: &str) -> Result<Option<MediaItem>> {
+    let mut query = db.prepare(
+        "SELECT m.json, s.json, e.json FROM media m
+         LEFT JOIN shows s ON s.id=json_extract(m.json, '$.showId')
+         LEFT JOIN seasons e ON e.id=json_extract(m.json, '$.seasonId')
+         WHERE m.id=?1",
+    )?;
+    let mut rows = query.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut item: MediaItem = serde_json::from_str(&row.get::<_, String>(0)?)?;
+    let metadata = |column: usize| -> Result<Option<Value>> {
+        Ok(row
+            .get::<_, Option<String>>(column)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?)
+    };
+    item.apply_hierarchy(metadata(1)?.as_ref(), metadata(2)?.as_ref());
+    Ok(Some(item))
+}
+
 fn current_hierarchy(db: &Connection, sql: &str, id: &str, reset: bool) -> Result<Value> {
     if !reset {
         let raw = db
